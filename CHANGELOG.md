@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file.
 ## [0.13.0] - Unreleased candidate
 
 ### Dependency security
+- Raise the Rustls security floor to 0.23.46 for the October 14 advisories;
+  both native Core and the optional blocking helper enforce the patched floor.
 - Resolve patched Rustls, Quinn Proto and Faster-Hex versions without advisory
   suppression. The helper blocking TLS backend no longer uses Rustls 0.21 or
   WebPKI 0.101.

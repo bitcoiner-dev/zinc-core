@@ -78,7 +78,7 @@ hex = "0.4.3"
 web-sys = { version = "=0.3.95", features = ["console"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustls = { version = "0.23.45", default-features = false, features = ["std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 # This floor does not enable Reqwest HTTP/3. It also protects consumers that
 # activate that transport through feature unification in their own workspace.
 quinn-proto = { version = "0.11.18", default-features = false }
