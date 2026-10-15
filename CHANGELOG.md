@@ -6,6 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ## [0.13.0] - Unreleased candidate
 
+### Signing security
+- Authenticate supplied previous transactions against their outpoints and declared
+  outputs, including foreign, finalized and unselected inputs. Selected non-Taproot
+  wallet signing now requires authenticated amounts for every transaction input,
+  with the same policy used for external-signing preparation.
+- Reject contradictory supplied proofs during wallet review while preserving
+  witness-only multiparty requests when only Taproot wallet inputs are signed.
+
 ### Dependency security
 - Raise the Rustls security floor to 0.23.46 for the October 14 advisories;
   both native Core and the optional blocking helper enforce the patched floor.

@@ -6559,6 +6559,32 @@ impl ZincWallet {
 
         for i in 0..psbt.inputs.len() {
             let outpoint = psbt.unsigned_tx.input[i].previous_output;
+            // A full previous transaction is proof only after it is bound to
+            // this outpoint. Check foreign, finalized and unselected inputs too:
+            // their values still determine fees and every later ordinal offset.
+            if let Some(previous) = psbt.inputs[i].non_witness_utxo.as_ref() {
+                let Some(proven) = previous
+                    .output
+                    .get(outpoint.vout as usize)
+                    .filter(|_| previous.compute_txid() == outpoint.txid)
+                else {
+                    return Err(format!(
+                        "Security Violation: Input #{i} previous transaction does not match its outpoint"
+                    ));
+                };
+                if psbt.inputs[i]
+                    .witness_utxo
+                    .as_ref()
+                    .is_some_and(|declared| declared != proven)
+                {
+                    return Err(format!(
+                        "Security Violation: Input #{i} witness value or script differs from its previous transaction"
+                    ));
+                }
+                if psbt.inputs[i].witness_utxo.is_none() {
+                    psbt.inputs[i].witness_utxo = Some(proven.clone());
+                }
+            }
             let Some(ours) = known_utxos.get(&outpoint) else {
                 continue;
             };
@@ -6605,6 +6631,44 @@ impl ZincWallet {
             }
         }
 
+        Ok(())
+    }
+
+    /// ECDSA signatures do not commit to other inputs' amounts. Therefore a
+    /// selected non-Taproot wallet signer needs authenticated values for the
+    /// entire transaction, even for foreign Taproot or already-finalized inputs.
+    /// Call only after enrichment has checked every supplied previous transaction.
+    fn require_authenticated_prevouts_for_non_taproot(
+        &self,
+        psbt: &Psbt,
+        input_scope: Option<&[usize]>,
+    ) -> Result<(), String> {
+        let signs_non_taproot = psbt.inputs.iter().enumerate().any(|(index, input)| {
+            input_scope.is_none_or(|scope| scope.contains(&index))
+                && input.final_script_witness.is_none()
+                && input.final_script_sig.is_none()
+                && Self::declared_prevout(psbt, index)
+                    .is_some_and(|prevout| !prevout.script_pubkey.is_p2tr())
+                && self.owns_psbt_prevout(psbt, index)
+        });
+        if !signs_non_taproot {
+            return Ok(());
+        }
+
+        let mut known_outpoints = std::collections::HashSet::new();
+        for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.iter()) {
+            known_outpoints.extend(self.current_unspent(wallet).map(|utxo| utxo.outpoint));
+        }
+        known_outpoints.extend(self.cancellation_txouts().map(|(outpoint, _)| *outpoint));
+        for (index, input) in psbt.inputs.iter().enumerate() {
+            if input.non_witness_utxo.is_none()
+                && !known_outpoints.contains(&psbt.unsigned_tx.input[index].previous_output)
+            {
+                return Err(format!(
+                    "Security Violation: Input #{index} needs its previous transaction to verify fees and asset flow for non-taproot signing"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -6823,6 +6887,7 @@ impl ZincWallet {
             }
         }
 
+        self.require_authenticated_prevouts_for_non_taproot(psbt, inputs_to_sign)?;
         let analysis = self.analyze_psbt_with_wallet_context(psbt)?;
         if !selected_wallet_outpoints.is_empty() && !analysis.sat_flow_reliable {
             return Err(
@@ -7988,7 +8053,6 @@ impl ZincWallet {
     pub fn analyze_psbt(&self, psbt_base64: &str) -> Result<String, String> {
         // Use explicit path to avoid re-export issues if any
         use base64::Engine;
-        use std::collections::HashMap;
 
         // Decode PSBT
         let psbt_bytes = base64::engine::general_purpose::STANDARD
@@ -8002,29 +8066,11 @@ impl ZincWallet {
             }
         };
 
-        // ENRICHMENT STEP: Fill in missing witness_utxo from our own wallet if possible
-        // This solves "Plain PSBT" issues where dApps don't include UTXO info
-        let mut known_utxos = HashMap::new();
-
-        let collect_utxos = |w: &Wallet, map: &mut HashMap<bitcoin::OutPoint, bitcoin::TxOut>| {
-            for utxo in self.current_unspent(w) {
-                map.insert(utxo.outpoint, utxo.txout);
-            }
-        };
-
-        collect_utxos(&self.vault_wallet, &mut known_utxos);
-        if let Some(w) = &self.payment_wallet {
-            collect_utxos(w, &mut known_utxos);
-        }
-
-        for (i, input) in psbt.inputs.iter_mut().enumerate() {
-            if input.witness_utxo.is_none() && input.non_witness_utxo.is_none() {
-                let outpoint = psbt.unsigned_tx.input[i].previous_output;
-                if let Some(txout) = known_utxos.get(&outpoint) {
-                    input.witness_utxo = Some(txout.clone());
-                }
-            }
-        }
+        // Review rejects contradictory supplied proofs just as signing does.
+        // This diagnostic API has no signing scope: the additional requirement
+        // for missing foreign proofs belongs to the final selected signer policy,
+        // so an unselected ECDSA input cannot block a Taproot-only request here.
+        self.enrich_and_validate_prevouts(&mut psbt)?;
 
         let result = self.analyze_psbt_with_wallet_context(&psbt)?;
 
