@@ -1749,6 +1749,9 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                // Accepted sockets inherit O_NONBLOCK on macOS. The handlers
+                // use blocking reads with a deadline on every platform.
+                socket.set_nonblocking(false).unwrap();
                 let shared = shared.clone();
                 handlers.push(std::thread::spawn(move || {
                     socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -1810,6 +1813,8 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                // Match the blocking handler contract on macOS as well as Linux.
+                socket.set_nonblocking(false).unwrap();
                 let shared = shared.clone();
                 handlers.push(std::thread::spawn(move || {
                     socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
