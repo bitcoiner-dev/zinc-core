@@ -1,5 +1,38 @@
 # zinc-core
 
+## Generic transaction requests (unreleased)
+
+`psbt_batch::PsbtBatchRequestV1` carries ordered, uniquely identified entries,
+base64 PSBTs, exact per-entry options and optional descriptor key/path/address
+constraints. `preflight_psbt_batch_plan` returns the actual selected keys,
+paths, addresses, amounts, sighashes and review binding. Attach that binding
+before `sign_psbt_batch`; a changed request or wallet state is refused. Every
+entry is preflighted before key access. Selected wallet signatures are strictly
+ALL/DEFAULT; foreign partial input records remain unchanged. These APIs return
+signatures only and never submit a transaction or retry signing.
+
+WASM exposes `preflightPsbtBatch`, `signPsbtBatch`, `getDappUtxos`,
+`preparePurchaseReview`, `getPurchaseReview` and
+`invalidateInteroperabilityReviews` with bounded JSON contracts.
+`dapp_cardinal_utxos` returns fresh confirmed cardinal candidates only. The
+host must limit addresses to its current connected-origin grant, bind pagination
+to that grant and revalidate context before releasing results. A read is not
+spend approval or an output reservation; stale/unavailable states are errors.
+
+Purchase declarations are untrusted until Core resolves hash-checked confirmed
+prevouts and current inscription/coasset facts through the configured chain
+and Ord sources. Sealed evidence is bound to the exact request and current
+wallet/source generations. Incoming inscriptions and their full input postage
+must stay in owned Ordinals outputs. The review distinguishes item, input-lot
+and distinct-sat counts, output value and wallet contribution; seller/platform
+allocation stays unknown. A verified purchase request is not proof of broadcast
+or settlement. Hosts must show these facts and bind consent to the exact origin,
+grant, profile, account, network, request and review state.
+
+This slice supports software descriptor key spends, PSBT v0, transaction
+versions 1/2 and confirmed foreign parents. It does not authorize seller partial
+signing, generic scripts, unconfirmed packages or hardware batch signing.
+
 ## Message proofs (unreleased)
 
 `ZincWallet::sign_message_simple` accepts `SimpleMessageRequestV1`. The WASM

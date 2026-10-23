@@ -227,7 +227,7 @@ impl CancellationInputSnapshot {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn test_with_assets(self, assets: ResolvedAssets) -> VerifiedCancellationInputs {
         VerifiedCancellationInputs {
             snapshot: self,

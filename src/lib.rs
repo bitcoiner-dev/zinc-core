@@ -46,6 +46,7 @@ pub mod cancellation;
 pub mod crypto;
 /// Current UTXO synchronization, separate from paginated Activity history.
 pub mod current_state;
+pub mod dapp_utxos;
 #[cfg(any(target_arch = "wasm32", test))]
 mod discovery_activity_memo;
 pub mod error;
@@ -77,6 +78,8 @@ pub mod offer_nostr;
 pub mod offer_relay;
 /// Ordinals data models, HTTP client, and protection analysis.
 pub mod ordinals;
+pub mod psbt_batch;
+pub mod purchase;
 /// Signed pairing + sign-intent protocol primitives.
 pub mod sign_intent;
 mod startup_diagnostics;
@@ -686,7 +689,7 @@ enum AccountDiscoveryProbeError {
     #[cfg(target_arch = "wasm32")]
     RetiredScope,
     /// Retained for pure helper tests that do not construct a transport error.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     Backend,
     #[cfg(target_arch = "wasm32")]
     BackendFailure(BackendFailureV1),
@@ -2259,6 +2262,20 @@ impl ZincWasmWallet {
 
     /// List all wallet UTXOs across keychains, annotated with inscription/rune info and an estimate
     /// of salvageable cardinal sats (for the Sparrow full-screen coin-control view).
+    #[wasm_bindgen(js_name = getDappUtxos)]
+    pub fn get_dapp_utxos(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::dapp_utxos::DappUtxoRequestV1::from_json(request_json)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let page = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("utxos.unavailable"))?
+            .dapp_cardinal_utxos(&request)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        serde_json::to_string(&page).map_err(|_| JsValue::from_str("utxos.unavailable"))
+    }
+
     #[wasm_bindgen(js_name = getUtxos)]
     pub fn get_utxos(&self) -> Result<JsValue, JsValue> {
         self.check_vitality()?;
@@ -2914,7 +2931,7 @@ impl ZincWasmWallet {
                         stop_reason = AccountDiscoveryStopReasonV1::Deadline;
                         break;
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, not(target_arch = "wasm32")))]
                     Err(AccountDiscoveryProbeError::Backend) => {
                         return Err(JsValue::from_str(
                             "Account discovery backend request failed",
@@ -3221,7 +3238,7 @@ impl ZincWasmWallet {
                         stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
                         break;
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, not(target_arch = "wasm32")))]
                     Err(AccountDiscoveryProbeError::Backend) => {
                         return Err(JsValue::from_str("Import discovery backend request failed"));
                     }
@@ -3716,6 +3733,109 @@ impl ZincWasmWallet {
 
     /// Sign a PSBT using the wallet's internal keys.
     /// Returns the signed PSBT as a base64-encoded string.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = preparePurchaseReview)]
+    pub fn prepare_purchase_review(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let request_json = format!("{{\"version\":1,\"entries\":[{entry_json}]}}");
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(&request_json)
+            .map_err(JsValue::from)?;
+        let capture = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .capture_purchase_review(&request.entries[0])
+            .map_err(JsValue::from)?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let ord = crate::ordinals::OrdClient::new(ord_url);
+            let ord = if bulk_inscriptions == Some(true) {
+                ord.with_bulk_inscriptions()
+            } else {
+                ord
+            };
+            let resolved = reads
+                .run(capture.resolve(&ord, &esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("purchase.stale_review"))?
+                .map_err(JsValue::from)?;
+            let review = inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?
+                .apply_purchase_review(resolved)
+                .map_err(JsValue::from)?;
+            serde_json::to_string(&review)
+                .map(JsValue::from)
+                .map_err(|_| JsValue::from_str("Purchase serialization failed"))
+        }))
+    }
+
+    #[wasm_bindgen(js_name = invalidateInteroperabilityReviews)]
+    pub fn invalidate_interoperability_reviews(&self) -> Result<(), JsValue> {
+        self.check_vitality()?;
+        self.inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .invalidate_interoperability_reviews();
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = getPurchaseReview)]
+    pub fn get_purchase_review(
+        &self,
+        entry_json: &str,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request_json = format!("{{\"version\":1,\"entries\":[{entry_json}]}}");
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(&request_json)
+            .map_err(JsValue::from)?;
+        let review = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .purchase_review_for_sources(&request.entries[0], ord_url, esplora_url)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&review)
+            .map_err(|_| JsValue::from_str("Purchase serialization failed"))
+    }
+
+    #[wasm_bindgen(js_name = preflightPsbtBatch)]
+    pub fn preflight_psbt_batch(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let plan = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .preflight_psbt_batch_plan(&request)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&plan).map_err(|_| JsValue::from_str("Plan serialization failed"))
+    }
+
+    #[wasm_bindgen(js_name = signPsbtBatch)]
+    pub fn sign_psbt_batch(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let results = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .sign_psbt_batch(&request)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&results).map_err(|_| JsValue::from_str("Batch serialization failed"))
+    }
+
     #[wasm_bindgen(js_name = signPsbt)]
     pub fn sign_psbt(&self, psbt_base64: &str, options: JsValue) -> Result<String, JsValue> {
         self.check_vitality()?;
@@ -4482,3 +4602,9 @@ impl ZincWasmWallet {
 // `tests/wasm_*.rs`.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub mod tests;
+
+// Execute the same selected-signature and batch invariants in actual WASM.
+#[cfg(all(test, target_arch = "wasm32"))]
+pub mod tests {
+    pub mod scoped_signing;
+}

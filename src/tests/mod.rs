@@ -37,3 +37,5 @@ pub mod wasm_wallet_state;
 pub mod watch_and_xpub;
 
 pub mod index_account_scope;
+
+pub mod scoped_signing;

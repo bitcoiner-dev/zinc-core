@@ -497,7 +497,7 @@ mod tests {
             .expect_err("foreign requested input should be rejected");
 
         assert!(
-            err.contains("was not signed by this wallet"),
+            err.contains("not owned by this wallet"),
             "unexpected error message: {err}"
         );
     }

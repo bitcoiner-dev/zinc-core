@@ -126,7 +126,9 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
     }
 
     for (pubkey, signature) in &input.partial_sigs {
-        let signing_script = if prevout.script_pubkey.is_p2wpkh() {
+        let signing_script = if prevout.script_pubkey.is_p2wpkh()
+            || prevout.script_pubkey.is_p2pkh()
+        {
             &prevout.script_pubkey
         } else if prevout.script_pubkey.is_p2sh()
             && input
@@ -146,11 +148,13 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
                 "Security Violation: input #{input_index} uses unsupported external ECDSA script type"
             ));
         };
-        let expected_script = bitcoin::ScriptBuf::new_p2wpkh(
-            &pubkey
-                .wpubkey_hash()
-                .map_err(|e| format!("Security Violation: uncompressed external pubkey: {e}"))?,
-        );
+        let expected_script = if signing_script.is_p2pkh() {
+            bitcoin::ScriptBuf::new_p2pkh(&pubkey.pubkey_hash())
+        } else {
+            bitcoin::ScriptBuf::new_p2wpkh(&pubkey.wpubkey_hash().map_err(|error| {
+                format!("Security Violation: uncompressed external pubkey: {error}")
+            })?)
+        };
         if expected_script.as_script() != signing_script.as_script() {
             return Err(format!(
                 "Security Violation: input #{input_index} ECDSA pubkey is not authorized by the prevout"
@@ -254,12 +258,14 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
 }
 
 /// Optional controls for PSBT signing behavior.
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignOptions {
     /// Restrict signing to specific input indices.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_inputs: Option<Vec<usize>>,
     /// Override the PSBT sighash type as raw `u8`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sighash: Option<u8>,
     /// If true, finalize the PSBT after signing (for internal wallet use).
     /// Defaults to false for dApp/marketplace compatibility.
@@ -1258,6 +1264,9 @@ pub struct ZincWallet {
     pub(crate) activity_first_page: Option<crate::history::TransactionPage>,
     pub(crate) activity_pages: std::collections::BTreeMap<String, crate::history::TransactionPage>,
     pub(crate) current_state: Option<crate::current_state::CurrentStateSnapshot>,
+    pub(crate) dapp_read_generation: u64,
+    pub(crate) purchase_reviews:
+        std::collections::BTreeMap<String, crate::purchase::VerifiedPurchaseReview>,
     // We use Option for payment_wallet to support Unified mode (where only taproot exists)
     // In Unified mode, payment calls are routed to taproot.
     /// Taproot wallet (always present).
@@ -3672,6 +3681,18 @@ impl ZincWallet {
         out
     }
 
+    pub fn invalidate_interoperability_reviews(&mut self) {
+        self.purchase_reviews.clear();
+        self.dapp_read_generation = self.dapp_read_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn owns_dapp_read_address(&self, address: &str) -> bool {
+        Address::from_str(address)
+            .ok()
+            .and_then(|address| address.require_network(self.network()).ok())
+            .is_some_and(|address| self.owns_output_script(&address.script_pubkey()))
+    }
+
     /// Return address-level candidates for dApp payment/ordinals role selection.
     ///
     /// External receive addresses are scanned for unused ordinals slots; internal/change
@@ -5973,7 +5994,7 @@ impl ZincWallet {
         Ok(())
     }
 
-    fn owns_output_script(&self, script: &bitcoin::ScriptBuf) -> bool {
+    pub(crate) fn owns_output_script(&self, script: &bitcoin::ScriptBuf) -> bool {
         self.vault_wallet.is_mine(script.clone())
             || self
                 .payment_wallet
@@ -6404,7 +6425,7 @@ impl ZincWallet {
         crate::listing::create_listing_purchase(self, request)
     }
 
-    fn encode_psbt_base64(psbt: &Psbt) -> String {
+    pub(crate) fn encode_psbt_base64(psbt: &Psbt) -> String {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(psbt.serialize())
     }
@@ -6540,7 +6561,7 @@ impl ZincWallet {
     /// the real one is the fee-inflation attack: the surplus is burned to
     /// miners. Any mismatch on an outpoint we own is now a hard refusal,
     /// regardless of how the input is later signed.
-    fn enrich_and_validate_prevouts(&self, psbt: &mut Psbt) -> Result<(), String> {
+    pub(crate) fn enrich_and_validate_prevouts(&self, psbt: &mut Psbt) -> Result<(), String> {
         use std::collections::HashMap;
         let mut known_utxos: HashMap<bitcoin::OutPoint, bitcoin::TxOut> = HashMap::new();
 
@@ -6557,8 +6578,12 @@ impl ZincWallet {
 
         known_utxos.extend(self.cancellation_txouts().cloned());
 
+        let purchase_prevouts = self.authenticated_purchase_prevouts(psbt);
         for i in 0..psbt.inputs.len() {
             let outpoint = psbt.unsigned_tx.input[i].previous_output;
+            if psbt.inputs[i].non_witness_utxo.is_none() {
+                psbt.inputs[i].non_witness_utxo = purchase_prevouts.get(&outpoint.txid).cloned();
+            }
             // A full previous transaction is proof only after it is bound to
             // this outpoint. Check foreign, finalized and unselected inputs too:
             // their values still determine fees and every later ordinal offset.
@@ -6758,26 +6783,6 @@ impl ZincWallet {
             ));
         }
         Ok(())
-    }
-
-    /// Whether BDK's `trust_witness_utxo` must be relaxed for this PSBT.
-    ///
-    /// BDK classifies an input as taproot by the presence of `tap_internal_key`
-    /// or `tap_merkle_root`. Inscription reveal inputs spending a not-yet-
-    /// broadcast commit often carry neither, so BDK's blanket check would
-    /// reject the whole PSBT. This classifies by the actual scriptPubKey, so
-    /// trust is granted only when every input that would trip BDK is genuinely
-    /// taproot — where BIP341 makes trusting the `witness_utxo` safe anyway.
-    fn needs_witness_utxo_trust(psbt: &Psbt) -> bool {
-        psbt.inputs.iter().enumerate().any(|(i, input)| {
-            input.final_script_witness.is_none()
-                && input.final_script_sig.is_none()
-                && input.tap_internal_key.is_none()
-                && input.tap_merkle_root.is_none()
-                && input.non_witness_utxo.is_none()
-                && Self::declared_prevout(psbt, i)
-                    .is_some_and(|prevout| prevout.script_pubkey.is_p2tr())
-        })
     }
 
     fn analyze_psbt_with_wallet_context(
@@ -6993,196 +6998,475 @@ impl ZincWallet {
         self.sign_psbt_with_policy(psbt_base64, options, false)
     }
 
-    #[allow(deprecated)]
+    /// Resolve the input scope before attaching any private signer. A supplied
+    /// index never grants ownership, and an empty selection is not signing.
+    fn selected_signing_inputs(
+        &self,
+        psbt: &Psbt,
+        options: Option<&SignOptions>,
+    ) -> Result<Vec<usize>, String> {
+        let requested = options.and_then(|options| options.sign_inputs.as_ref());
+        let indices = requested.cloned().unwrap_or_else(|| {
+            (0..psbt.inputs.len())
+                .filter(|index| {
+                    let input = &psbt.inputs[*index];
+                    input.final_script_sig.is_none()
+                        && input.final_script_witness.is_none()
+                        && (self.owns_psbt_prevout(psbt, *index)
+                            || self.is_active_reveal_input(psbt, *index))
+                })
+                .collect()
+        });
+        if indices.is_empty() {
+            return Err("Security Violation: No wallet signing operations selected".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &index in &indices {
+            let input = psbt.inputs.get(index).ok_or_else(|| {
+                format!("Security Violation: sign_inputs index {index} is out of bounds")
+            })?;
+            if !seen.insert(index) {
+                return Err(format!(
+                    "Security Violation: sign_inputs index {index} is duplicated"
+                ));
+            }
+            if Self::declared_prevout(psbt, index).is_none() {
+                return Err(format!(
+                    "Security Violation: Requested input #{index} is missing UTXO metadata"
+                ));
+            }
+            if input.final_script_sig.is_some() || input.final_script_witness.is_some() {
+                return Err(format!(
+                    "Security Violation: Requested input #{index} is already finalized"
+                ));
+            }
+            if !self.owns_psbt_prevout(psbt, index) && !self.is_active_reveal_input(psbt, index) {
+                return Err(format!(
+                    "Security Violation: Requested input #{index} is not owned by this wallet"
+                ));
+            }
+        }
+        Ok(indices)
+    }
+
+    fn is_active_reveal_input(&self, psbt: &Psbt, index: usize) -> bool {
+        let Ok(key) = self.derive_public_key_internal(
+            86,
+            self.network(),
+            self.active_derivation_account(),
+            self.active_receive_index(),
+        ) else {
+            return false;
+        };
+        let Ok(key) = bitcoin::secp256k1::XOnlyPublicKey::from_str(&key) else {
+            return false;
+        };
+        let input = &psbt.inputs[index];
+        Self::declared_prevout(psbt, index).is_some_and(|prevout| {
+            input
+                .tap_key_origins
+                .get(&key)
+                .is_some_and(|(_, origin)| *origin.0.as_bytes() == [0; 4])
+                && Self::is_committed_reveal_for_key(input, &prevout.script_pubkey, key)
+        })
+    }
+
+    pub(crate) fn prepare_selected_psbt(
+        &self,
+        psbt_base64: &str,
+        options: Option<&SignOptions>,
+        allow_validated_rune_default_transfer: bool,
+    ) -> Result<(Psbt, Psbt, Vec<usize>), String> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(psbt_base64)
+            .map_err(|error| format!("Invalid base64: {error}"))?;
+        let original =
+            Psbt::deserialize(&bytes).map_err(|error| format!("Invalid PSBT: {error}"))?;
+        if original.version != 0 {
+            return Err("Security Violation: Only PSBT version 0 is supported".into());
+        }
+        let mut psbt = original.clone();
+        // All supplied proofs are authenticated, including foreign/finalized
+        // records. Their amounts still determine fees and every sat destination.
+        self.enrich_and_validate_prevouts(&mut psbt)?;
+        let indices = self.selected_signing_inputs(&psbt, options)?;
+        self.require_prevout_proof_for_non_taproot(&psbt)?;
+        let input_total = (0..psbt.inputs.len())
+            .try_fold(0_u64, |total, index| {
+                Self::declared_prevout(&psbt, index)
+                    .and_then(|prevout| total.checked_add(prevout.value.to_sat()))
+                    .filter(|value| *value <= 2_100_000_000_000_000)
+            })
+            .ok_or("Security Violation: Missing input value or MoneyRange overflow")?;
+        let output_total = psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .try_fold(0_u64, |total, output| {
+                total
+                    .checked_add(output.value.to_sat())
+                    .filter(|value| *value <= 2_100_000_000_000_000)
+            })
+            .ok_or("Security Violation: Output MoneyRange overflow")?;
+        if output_total > input_total {
+            return Err("Security Violation: PSBT outputs exceed inputs".into());
+        }
+
+        for &index in &indices {
+            let input = &mut psbt.inputs[index];
+            if let Some(value) = options.and_then(|options| options.sighash) {
+                let requested = bitcoin::psbt::PsbtSighashType::from_u32(u32::from(value));
+                if input
+                    .sighash_type
+                    .is_some_and(|existing| existing != requested)
+                {
+                    return Err(format!(
+                        "Security Violation: Conflicting sighash on input #{index}"
+                    ));
+                }
+                input.sighash_type = Some(requested);
+            }
+            let value = input
+                .sighash_type
+                .map(bitcoin::psbt::PsbtSighashType::to_u32);
+            let taproot = Self::declared_prevout(&psbt, index)
+                .is_some_and(|prevout| prevout.script_pubkey.is_p2tr());
+            if value.is_some_and(|value| value != 1 && !(taproot && value == 0)) {
+                return Err(format!(
+                    "Security Violation: Sighash type is not allowed on input #{index}"
+                ));
+            }
+        }
+        self.audit_rare_sat_flow(&psbt)?;
+        self.authorize_psbt_for_signing(
+            &psbt,
+            Some(&indices),
+            allow_validated_rune_default_transfer,
+        )?;
+        let enriched = self.enrich_psbt_key_origins(&Self::encode_psbt_base64(&psbt))?;
+        let enriched = base64::engine::general_purpose::STANDARD
+            .decode(enriched)
+            .map_err(|error| format!("Invalid enrichment: {error}"))?;
+        psbt =
+            Psbt::deserialize(&enriched).map_err(|error| format!("Invalid enrichment: {error}"))?;
+        Ok((original, psbt, indices))
+    }
+
+    /// Unlike BDK's transaction-wide signer, this calls `InputSigner` only for
+    /// the approved indices. Its per-input ALL/DEFAULT guard stays enabled.
+    fn sign_selected_with_temporary_signers(
+        &self,
+        wallet: &Wallet,
+        branch: crate::layout::BranchSpec,
+        psbt: &mut Psbt,
+        indices: &[usize],
+    ) -> Result<(), String> {
+        use bdk_wallet::miniscript::descriptor::DescriptorSecretKey;
+        use bdk_wallet::signer::{InputSigner, SignerContext, SignerWrapper};
+        let context = match branch.script {
+            crate::layout::ScriptKind::Tr => SignerContext::Tap {
+                is_internal_key: true,
+            },
+            crate::layout::ScriptKind::Wpkh | crate::layout::ScriptKind::ShWpkh => {
+                SignerContext::Segwitv0
+            }
+            crate::layout::ScriptKind::Pkh => SignerContext::Legacy,
+        };
+        let (external, internal) = self.temporary_signers(wallet, branch)?;
+        let options = bdk_wallet::SignOptions {
+            try_finalize: false,
+            ..Default::default()
+        };
+        for signer in [&external, &internal]
+            .into_iter()
+            .flat_map(SignersContainer::signers)
+        {
+            let secret = signer
+                .descriptor_secret_key()
+                .ok_or("Temporary signer key unavailable")?;
+            for &index in indices {
+                let result = match &secret {
+                    DescriptorSecretKey::XPrv(key) => SignerWrapper::new(key.clone(), context)
+                        .sign_input(psbt, index, &options, wallet.secp_ctx()),
+                    DescriptorSecretKey::MultiXPrv(key) => SignerWrapper::new(key.clone(), context)
+                        .sign_input(psbt, index, &options, wallet.secp_ctx()),
+                    DescriptorSecretKey::Single(key) => SignerWrapper::new(key.key, context)
+                        .sign_input(psbt, index, &options, wallet.secp_ctx()),
+                };
+                result.map_err(|error| format!("Input #{index} signing failed: {error}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_selected_software_signatures(&self, psbt: &Psbt, index: usize) -> Result<(), String> {
+        use bitcoin::secp256k1::Message;
+        use bitcoin::sighash::{Prevouts, SighashCache};
+        let input = &psbt.inputs[index];
+        if input.tap_script_sigs.is_empty() {
+            return verify_external_input_signatures(psbt, index);
+        }
+        let prevout = psbt.spend_utxo(index).map_err(|error| error.to_string())?;
+        let output_key =
+            Self::p2tr_output_key(&prevout.script_pubkey).ok_or("Invalid script-path prevout")?;
+        let prevouts = (0..psbt.inputs.len())
+            .map(|index| psbt.spend_utxo(index))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let secp = self.vault_wallet.secp_ctx();
+        for ((key, leaf), signature) in &input.tap_script_sigs {
+            if !matches!(
+                signature.sighash_type,
+                bitcoin::TapSighashType::Default | bitcoin::TapSighashType::All
+            ) || !input
+                .tap_scripts
+                .iter()
+                .any(|(control, (script, version))| {
+                    control.leaf_version == *version
+                        && control.verify_taproot_commitment(secp, output_key, script)
+                        && bitcoin::TapLeafHash::from_script(script, *version) == *leaf
+                        && Self::tapscript_pushes_x_only_key(script, *key)
+                })
+            {
+                return Err(
+                    "Security Violation: Script signature is not bound to the selected prevout"
+                        .into(),
+                );
+            }
+            let hash = SighashCache::new(&psbt.unsigned_tx)
+                .taproot_script_spend_signature_hash(
+                    index,
+                    &Prevouts::All(&prevouts),
+                    *leaf,
+                    signature.sighash_type,
+                )
+                .map_err(|error| error.to_string())?;
+            secp.verify_schnorr(
+                &signature.signature,
+                &Message::from_digest(hash.to_byte_array()),
+                key,
+            )
+            .map_err(|_| "Security Violation: Invalid software script signature".to_string())?;
+        }
+        if input.tap_key_sig.is_some() || !input.partial_sigs.is_empty() {
+            let mut other = psbt.clone();
+            other.inputs[index].tap_script_sigs.clear();
+            verify_external_input_signatures(&other, index)?;
+        }
+        Ok(())
+    }
+
+    fn finalize_selected_inputs(&self, psbt: &mut Psbt, indices: &[usize]) -> Result<(), String> {
+        // Finalization has no private signers. Mark every unselected record as
+        // complete in this private working copy so no foreign witness is built
+        // or its metadata cleaned. Only selected results are copied back.
+        let mut scoped = psbt.clone();
+        for (index, input) in scoped.inputs.iter_mut().enumerate() {
+            if !indices.contains(&index) {
+                input.final_script_witness = Some(bitcoin::Witness::new());
+            }
+        }
+        for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.iter()) {
+            wallet
+                .finalize_psbt(&mut scoped, bdk_wallet::SignOptions::default())
+                .map_err(|error| format!("Finalization failed: {error}"))?;
+        }
+        for &index in indices {
+            psbt.inputs[index] = scoped.inputs[index].clone();
+        }
+        Ok(())
+    }
+
     fn sign_psbt_with_policy(
         &mut self,
         psbt_base64: &str,
         options: Option<SignOptions>,
         allow_validated_rune_default_transfer: bool,
     ) -> Result<String, String> {
-        use base64::Engine;
-
-        let (WalletKind::Seed { .. }, Some(signing_layout)) = (&self.kind, self.signing_layout)
-        else {
+        let (WalletKind::Seed { .. }, Some(layout)) = (&self.kind, self.signing_layout) else {
             return Err(ZincError::CapabilityMissing.to_string());
         };
-
-        // Decode PSBT from base64
-        let psbt_bytes = base64::engine::general_purpose::STANDARD
-            .decode(psbt_base64)
-            .map_err(|e| format!("Invalid base64: {e}"))?;
-
-        let mut psbt = Psbt::deserialize(&psbt_bytes).map_err(|e| format!("Invalid PSBT: {e}"))?;
-
-        // ENRICHMENT STEP: fill in missing prevout metadata from our own wallet,
-        // and reject any input that describes a UTXO we own differently to how
-        // we know it. See enrich_and_validate_prevouts.
-        self.enrich_and_validate_prevouts(&mut psbt)?;
-
-        // A prevout value we cannot corroborate is a fee-inflation risk: for
-        // legacy P2PKH the sighash does not commit to the input amount, so a
-        // falsified witness_utxo value yields an on-chain-valid signature and
-        // the difference is burned to miners. Taproot is exempt because BIP341
-        // commits to every prevout amount and scriptPubKey.
-        self.require_prevout_proof_for_non_taproot(&psbt)?;
-
-        // Prepare BDK SignOptions and Apply Overrides (SIGHASH, etc.)
-        // We do this BEFORE audit to ensuring we check the actual state being signed.
-        let should_finalize = options.as_ref().is_some_and(|o| o.finalize);
-        let bdk_options = bdk_wallet::SignOptions {
-            // BDK defaults this to false specifically to block fee inflation,
-            // and we keep that default wherever we can. It has to be relaxed
-            // only for genuinely-taproot inputs that BDK cannot recognise:
-            // BDK decides "is taproot" from the presence of tap_internal_key /
-            // tap_merkle_root, and an inscription reveal input spending a
-            // not-yet-broadcast commit often carries neither, so BDK would
-            // reject the whole PSBT. See needs_witness_utxo_trust, which
-            // classifies by the actual scriptPubKey instead of by which PSBT
-            // fields happen to be populated, and require_prevout_proof_for_
-            // non_taproot above, which is the real gate.
-            trust_witness_utxo: Self::needs_witness_utxo_trust(&psbt),
-            // Finalize if explicitly requested (internal wallet use).
-            // Default is false for dApp/marketplace compatibility.
-            try_finalize: should_finalize,
-            ..Default::default()
-        };
-        let mut inputs_to_sign: Option<Vec<usize>> = None;
-
-        if let Some(opts) = &options {
-            if let Some(sighash_u8) = opts.sighash {
-                // Use PsbtSighashType to match psbt.inputs type
-                let target_sighash =
-                    bitcoin::psbt::PsbtSighashType::from_u32(u32::from(sighash_u8));
-                for input in &mut psbt.inputs {
-                    input.sighash_type = Some(target_sighash);
-                }
-            }
-            inputs_to_sign.clone_from(&opts.sign_inputs);
-        }
-
-        if let Some(indices) = inputs_to_sign.as_ref() {
-            let mut seen = std::collections::HashSet::new();
-            for index in indices {
-                if *index >= psbt.inputs.len() {
-                    return Err(format!(
-                        "Security Violation: sign_inputs index {} is out of bounds for {} inputs",
-                        index,
-                        psbt.inputs.len()
-                    ));
-                }
-                if !seen.insert(*index) {
-                    return Err(format!(
-                        "Security Violation: sign_inputs index {index} is duplicated"
-                    ));
-                }
-                let input = &psbt.inputs[*index];
-                if input.witness_utxo.is_none() && input.non_witness_utxo.is_none() {
-                    return Err(format!(
-                        "Security Violation: Requested input #{index} is missing UTXO metadata"
-                    ));
-                }
-            }
-        }
-
-        for (index, input) in psbt.inputs.iter().enumerate() {
-            if let Some(sighash) = input.sighash_type {
-                let value = sighash.to_u32();
-                let base_type = value & 0x1f;
-                let anyone_can_pay = (value & 0x80) != 0;
-                let is_allowed_base = base_type == 0 || base_type == 1; // DEFAULT or ALL
-
-                if anyone_can_pay || !is_allowed_base {
-                    return Err(format!(
-                        "Security Violation: Sighash type is not allowed on input #{index} (value={value})"
-                    ));
-                }
-            }
-        }
-
-        self.audit_rare_sat_flow(&psbt)?;
-        self.authorize_psbt_for_signing(
-            &psbt,
-            inputs_to_sign.as_deref(),
+        let (original, mut psbt, indices) = self.prepare_selected_psbt(
+            psbt_base64,
+            options.as_ref(),
             allow_validated_rune_default_transfer,
         )?;
-
-        // Keep a copy if we need to revert signatures for specific inputs
-        let original_psbt = if inputs_to_sign.is_some() {
-            Some(psbt.clone())
-        } else {
-            None
-        };
-
-        // The live BDK wallets are watch-only. Build signer containers from the
-        // master key for this authorized operation only, use them explicitly,
-        // and drop them before returning.
-        self.sign_with_temporary_signers(
+        self.sign_selected_with_temporary_signers(
             &self.vault_wallet,
-            signing_layout.vault,
+            layout.vault,
             &mut psbt,
-            bdk_options.clone(),
-        )
-        .map_err(|e| format!("Vault signing failed: {e}"))?;
-
-        if let Some(payment_wallet) = &self.payment_wallet {
-            let payment_branch = signing_layout.payment.ok_or_else(|| {
-                "Payment wallet exists without matching signer metadata".to_string()
-            })?;
-            self.sign_with_temporary_signers(
-                payment_wallet,
-                payment_branch,
+            &indices,
+        )?;
+        if let Some(wallet) = &self.payment_wallet {
+            self.sign_selected_with_temporary_signers(
+                wallet,
+                layout
+                    .payment
+                    .ok_or("Payment signer metadata unavailable")?,
                 &mut psbt,
-                bdk_options,
-            )
-            .map_err(|e| format!("Payment signing failed: {e}"))?;
+                &indices,
+            )?;
         }
-
-        // CUSTOM SCRIPT-PATH SIGNING for Inscription Reveal Inputs
-        // BDK's standard signer only signs inputs where the key's fingerprint matches the wallet.
-        // For inscription reveals, the backend sets tap_key_origins with an empty fingerprint,
-        // so BDK skips them. We manually sign these inputs if the key matches our ordinals key.
-        self.sign_inscription_script_paths(&mut psbt, should_finalize, inputs_to_sign.as_deref())?;
-
-        // If specific inputs were requested, revert the others
-        if let Some(indices) = inputs_to_sign.as_ref() {
-            // Safe unwrap because we created it above if inputs_to_sign is Some
-            let original = original_psbt
-                .as_ref()
-                .ok_or_else(|| "Security Violation: missing original PSBT snapshot".to_string())?;
-            for (i, input) in psbt.inputs.iter_mut().enumerate() {
-                if !indices.contains(&i) {
-                    *input = original.inputs[i].clone();
-                }
+        self.sign_inscription_script_paths(&mut psbt, false, Some(&indices))?;
+        for &index in &indices {
+            let before = &original.inputs[index];
+            let after = &psbt.inputs[index];
+            if before.tap_key_sig == after.tap_key_sig
+                && before.tap_script_sigs == after.tap_script_sigs
+                && before.partial_sigs == after.partial_sigs
+            {
+                return Err(format!(
+                    "Security Violation: Requested input #{index} was not signed by this wallet"
+                ));
+            }
+            self.verify_selected_software_signatures(&psbt, index)?;
+        }
+        if options.as_ref().is_some_and(|options| options.finalize) {
+            self.finalize_selected_inputs(&mut psbt, &indices)?;
+        }
+        for (index, input) in psbt.inputs.iter_mut().enumerate() {
+            if !indices.contains(&index) {
+                *input = original.inputs[index].clone();
             }
         }
+        psbt.outputs = original.outputs;
+        Ok(Self::encode_psbt_base64(&psbt))
+    }
 
-        if let Some(indices) = inputs_to_sign.as_ref() {
-            let original = original_psbt
-                .as_ref()
-                .ok_or_else(|| "Security Violation: missing original PSBT snapshot".to_string())?;
+    /// Complete preflight for every entry before any temporary signer exists.
+    pub fn preflight_psbt_batch(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<(), String> {
+        request.validate()?;
+        if self.is_syncing {
+            return Err("Wallet busy preparing signing review".into());
+        }
+        if !matches!(self.kind, WalletKind::Seed { .. }) || self.signing_layout.is_none() {
+            return Err(ZincError::CapabilityMissing.to_string());
+        }
+        for entry in &request.entries {
+            self.require_purchase_review(entry)?;
+            let options = entry.effective_options()?;
+            let (_, psbt, indices) =
+                self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
+            entry.verify_prepared_operations(&psbt, &indices, self.network())?;
+        }
+        Ok(())
+    }
+
+    pub fn preflight_psbt_batch_plan(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
+        use crate::psbt_batch::{
+            input_key_sources, PsbtBatchSigningPlanV1, PsbtEntrySigningPlanV1,
+            ResolvedPsbtOperationV1,
+        };
+        self.preflight_psbt_batch(request)?;
+        let mut entries = Vec::with_capacity(request.entries.len());
+        for entry in &request.entries {
+            let options = entry.effective_options()?;
+            let (_, psbt, indices) =
+                self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
+            let mut operations = Vec::with_capacity(indices.len());
             for index in indices {
-                let before = &original.inputs[*index];
-                let after = &psbt.inputs[*index];
-
-                let signature_changed = before.tap_key_sig != after.tap_key_sig
-                    || before.tap_script_sigs != after.tap_script_sigs
-                    || before.partial_sigs != after.partial_sigs
-                    || before.final_script_witness != after.final_script_witness;
-
-                if !signature_changed {
-                    return Err(format!(
-                        "Security Violation: Requested input #{index} was not signed by this wallet"
-                    ));
+                let keys = input_key_sources(&psbt, index)?;
+                if keys.len() != 1 {
+                    return Err("Ambiguous or unsupported signing key".into());
                 }
+                let (public_key, derivation_path) =
+                    keys.into_iter().next().ok_or("Signing key unavailable")?;
+                let prevout = psbt
+                    .spend_utxo(index)
+                    .map_err(|_| "Missing signing prevout")?;
+                let taproot = prevout.script_pubkey.is_p2tr();
+                let sighash = psbt.inputs[index]
+                    .sighash_type
+                    .map_or(u8::from(!taproot), |value| value.to_u32() as u8);
+                operations.push(ResolvedPsbtOperationV1 {
+                    input_index: index,
+                    public_key,
+                    derivation_path,
+                    address: bitcoin::Address::from_script(&prevout.script_pubkey, self.network())
+                        .map_err(|_| "Unsupported signing address")?
+                        .to_string(),
+                    outpoint: psbt.unsigned_tx.input[index].previous_output.to_string(),
+                    value_sats: prevout.value.to_sat(),
+                    kind: if taproot {
+                        "p2tr-key-path"
+                    } else {
+                        "ecdsa-key"
+                    }
+                    .into(),
+                    sighash,
+                });
             }
+            entries.push(PsbtEntrySigningPlanV1 {
+                id: entry.id.clone(),
+                unsigned_txid: psbt.unsigned_tx.compute_txid().to_string(),
+                input_count: psbt.inputs.len(),
+                operations,
+                finalize: options.finalize,
+            });
         }
+        let mut unbound = request.clone();
+        unbound.review = None;
+        let bytes = serde_json::to_vec(&unbound).map_err(|_| "Invalid batch")?;
+        let state = serde_json::to_vec(&(
+            self.vault_wallet
+                .public_descriptor(KeychainKind::External)
+                .to_string(),
+            self.account_generation(),
+            self.chain_state_generation(),
+            self.asset_data_generation(),
+            self.wallet_data_generation(),
+            self.dapp_read_generation,
+        ))
+        .map_err(|_| "Invalid review state")?;
+        let plan = PsbtBatchSigningPlanV1 {
+            version: 1,
+            request_sha256: bitcoin::hashes::sha256::Hash::hash(&bytes).to_string(),
+            state_sha256: bitcoin::hashes::sha256::Hash::hash(&state).to_string(),
+            entries,
+        };
+        plan.validate()?;
+        if request.review.as_ref().is_some_and(|review| {
+            review.request_sha256 != plan.request_sha256 || review.state_sha256 != plan.state_sha256
+        }) {
+            return Err("Security Violation: Signing review is stale or changed".into());
+        }
+        Ok(plan)
+    }
 
-        // Validation: Verify all requested inputs were signed
-
-        let signed_bytes = psbt.serialize();
-        let signed_base64 = base64::engine::general_purpose::STANDARD.encode(&signed_bytes);
-
-        Ok(signed_base64)
+    /// Sign-only, synchronous and all-or-nothing at the result boundary. No
+    /// transaction is broadcast and no callback receives a partial result.
+    pub fn sign_psbt_batch(
+        &mut self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<Vec<crate::psbt_batch::SignedPsbtEntryV1>, String> {
+        if request.review.is_none() {
+            return Err("Security Violation: Batch signing review is required".into());
+        }
+        self.preflight_psbt_batch_plan(request)?;
+        let mut results = Vec::with_capacity(request.entries.len());
+        for entry in &request.entries {
+            let psbt = self.sign_psbt(&entry.psbt, Some(entry.effective_options()?))?;
+            results.push(crate::psbt_batch::SignedPsbtEntryV1 {
+                id: entry.id.clone(),
+                psbt,
+                encoding: "base64".into(),
+            });
+        }
+        if serde_json::to_vec(&results)
+            .map_err(|_| "Batch response serialization failed")?
+            .len()
+            > 2 * 1024 * 1024
+        {
+            return Err("Batch response exceeds size bound".into());
+        }
+        Ok(results)
     }
 
     /// Sign an internally constructed Rune transfer after revalidating the
@@ -7340,109 +7624,18 @@ impl ZincWallet {
         options: Option<SignOptions>,
         allow_validated_rune_default_transfer: bool,
     ) -> Result<String, String> {
-        use base64::Engine;
-
-        let psbt_bytes = base64::engine::general_purpose::STANDARD
-            .decode(psbt_base64)
-            .map_err(|e| format!("Invalid base64: {e}"))?;
-
-        let mut psbt = Psbt::deserialize(&psbt_bytes).map_err(|e| format!("Invalid PSBT: {e}"))?;
-
-        // Same prevout enrichment and mismatch refusal as sign_psbt: a device
-        // signs what we hand it, so a falsified amount has to be caught here.
-        self.enrich_and_validate_prevouts(&mut psbt)?;
-        self.require_prevout_proof_for_non_taproot(&psbt)?;
-
-        use std::collections::HashMap;
-        let mut known_utxos = HashMap::new();
-
-        let collect_utxos = |w: &Wallet, map: &mut HashMap<bitcoin::OutPoint, bitcoin::TxOut>| {
-            for utxo in self.current_unspent(w) {
-                map.insert(utxo.outpoint, utxo.txout);
-            }
-        };
-
-        collect_utxos(&self.vault_wallet, &mut known_utxos);
-        if let Some(w) = &self.payment_wallet {
-            collect_utxos(w, &mut known_utxos);
-        }
-
-        for (i, input) in psbt.inputs.iter_mut().enumerate() {
-            if input.witness_utxo.is_none() && input.non_witness_utxo.is_none() {
-                let outpoint = psbt.unsigned_tx.input[i].previous_output;
-                if let Some(txout) = known_utxos.get(&outpoint) {
-                    input.witness_utxo = Some(txout.clone());
-                }
-            }
-        }
-
-        // Populate descriptor metadata without attaching any software signer.
-        let _ =
-            self.vault_wallet
-                .sign_with_signers(&mut psbt, &[], bdk_wallet::SignOptions::default());
-        if let Some(w) = &self.payment_wallet {
-            let _ = w.sign_with_signers(&mut psbt, &[], bdk_wallet::SignOptions::default());
-        }
-
-        if let Some(opts) = &options {
-            if let Some(sighash_u8) = opts.sighash {
-                let target_sighash =
-                    bitcoin::psbt::PsbtSighashType::from_u32(u32::from(sighash_u8));
-                for input in &mut psbt.inputs {
-                    input.sighash_type = Some(target_sighash);
-                }
-            }
-        }
-
-        let inputs_to_sign = options.as_ref().and_then(|o| o.sign_inputs.clone());
-        if let Some(indices) = inputs_to_sign.as_ref() {
-            let mut seen = std::collections::HashSet::new();
-            for index in indices {
-                if *index >= psbt.inputs.len() {
-                    return Err(format!(
-                        "Security Violation: sign_inputs index {} is out of bounds for {} inputs",
-                        index,
-                        psbt.inputs.len()
-                    ));
-                }
-                if !seen.insert(*index) {
-                    return Err(format!(
-                        "Security Violation: sign_inputs index {index} is duplicated"
-                    ));
-                }
-                let input = &psbt.inputs[*index];
-                if input.witness_utxo.is_none() && input.non_witness_utxo.is_none() {
-                    return Err(format!(
-                        "Security Violation: Requested input #{index} is missing UTXO metadata"
-                    ));
-                }
-            }
-        }
-
-        for (index, input) in psbt.inputs.iter().enumerate() {
-            if let Some(sighash) = input.sighash_type {
-                let value = sighash.to_u32();
-                let base_type = value & 0x1f;
-                let anyone_can_pay = (value & 0x80) != 0;
-                let is_allowed_base = base_type == 0 || base_type == 1; // DEFAULT or ALL
-
-                if anyone_can_pay || !is_allowed_base {
-                    return Err(format!(
-                        "Security Violation: Sighash type is not allowed on input #{index} (value={value})"
-                    ));
-                }
-            }
-        }
-
-        self.audit_rare_sat_flow(&psbt)?;
-        self.authorize_psbt_for_signing(
-            &psbt,
-            inputs_to_sign.as_deref(),
+        let (original, mut psbt, indices) = self.prepare_selected_psbt(
+            psbt_base64,
+            options.as_ref(),
             allow_validated_rune_default_transfer,
         )?;
-
-        let prepared_bytes = psbt.serialize();
-        Ok(base64::engine::general_purpose::STANDARD.encode(&prepared_bytes))
+        for (index, input) in psbt.inputs.iter_mut().enumerate() {
+            if !indices.contains(&index) {
+                *input = original.inputs[index].clone();
+            }
+        }
+        // Output enrichment is public metadata for device change recognition.
+        Ok(Self::encode_psbt_base64(&psbt))
     }
 
     /// Prepare a PSBT and enforce an adapter-supplied signer capability set.
@@ -7845,8 +8038,47 @@ impl ZincWallet {
             );
         }
 
-        let check_indices: Vec<usize> = required_input_indices
-            .map_or_else(|| (0..signed.inputs.len()).collect(), <[usize]>::to_vec);
+        let check_indices = match required_input_indices {
+            Some(indices) => indices.to_vec(),
+            None => self.selected_signing_inputs(&original, None)?,
+        };
+        let selected: std::collections::HashSet<_> = check_indices.iter().copied().collect();
+        if selected.len() != check_indices.len() {
+            return Err("Security Violation: Duplicate required input index".into());
+        }
+        for (index, (before, after)) in original.inputs.iter().zip(&signed.inputs).enumerate() {
+            if !selected.contains(&index) && before != after {
+                return Err(format!("Security Violation: Input #{index} received an unauthorized signature or metadata change (not in required_input_indices)"));
+            }
+            if before
+                .tap_key_sig
+                .is_some_and(|signature| after.tap_key_sig != Some(signature))
+                || before
+                    .partial_sigs
+                    .iter()
+                    .any(|(key, signature)| after.partial_sigs.get(key) != Some(signature))
+                || before
+                    .tap_script_sigs
+                    .iter()
+                    .any(|(key, signature)| after.tap_script_sigs.get(key) != Some(signature))
+                || before
+                    .final_script_sig
+                    .as_ref()
+                    .is_some_and(|script| after.final_script_sig.as_ref() != Some(script))
+                || before
+                    .final_script_witness
+                    .as_ref()
+                    .is_some_and(|witness| after.final_script_witness.as_ref() != Some(witness))
+            {
+                return Err(
+                    "Security Violation: Existing signature or witness was removed or changed"
+                        .into(),
+                );
+            }
+        }
+        if check_indices.is_empty() {
+            return Err("Security Violation: No wallet signing operations selected".into());
+        }
 
         // Verify signatures against the caller-approved PSBT metadata, never metadata
         // returned by the untrusted device. A signer may add signatures/final witnesses,
@@ -7895,69 +8127,17 @@ impl ZincWallet {
             verify_external_input_signatures(&verification_psbt, idx)?;
         }
 
-        if required_input_indices.is_some() {
-            let required_set: std::collections::HashSet<usize> =
-                check_indices.iter().copied().collect();
-
-            for (i, (orig_input, signed_input)) in
-                original.inputs.iter().zip(signed.inputs.iter()).enumerate()
-            {
-                if required_set.contains(&i) {
-                    continue;
-                }
-
-                let signatures_changed = orig_input.tap_key_sig != signed_input.tap_key_sig
-                    || orig_input.tap_script_sigs != signed_input.tap_script_sigs
-                    || orig_input.partial_sigs != signed_input.partial_sigs
-                    || orig_input.final_script_witness != signed_input.final_script_witness
-                    || orig_input.final_script_sig != signed_input.final_script_sig;
-
-                if signatures_changed {
-                    return Err(format!(
-                        "Security Violation: Input #{i} received an unauthorized signature \
-                         (not in required_input_indices)"
-                    ));
-                }
-            }
-        }
-
-        if !finalize {
-            // External multi-pass hardware signing can reuse the signed PSBT as input
-            // for a subsequent pass (e.g. payment first, then taproot). Some device
-            // SDKs infer "internal" inputs from derivation metadata and can be
-            // confused by derivations added in prior passes. Clearing derivation
-            // metadata here keeps the collected signatures while preventing
-            // cross-pass account-type contamination.
-            for input in &mut signed.inputs {
-                input.bip32_derivation.clear();
-                input.tap_key_origins.clear();
-            }
-        }
-
+        // Return approved metadata, with only the selected signature fields
+        // copied from the device. Foreign records and output metadata survive
+        // byte-for-byte; a signer cannot redefine the transaction's facts.
+        signed = verification_psbt;
         if finalize {
-            for input in &mut signed.inputs {
-                if let Some(sig) = input.tap_key_sig {
-                    let mut witness = bitcoin::Witness::new();
-                    witness.push(sig.to_vec());
-                    input.final_script_witness = Some(witness);
-                    input.tap_key_sig = None;
-                    input.tap_internal_key = None;
-                    input.tap_merkle_root = None;
-                    input.tap_key_origins.clear();
-                    input.witness_utxo = None;
-                    input.sighash_type = None;
-                } else if !input.partial_sigs.is_empty() {
-                    if let Some((pubkey, sig)) = input.partial_sigs.iter().next() {
-                        let mut witness = bitcoin::Witness::new();
-                        witness.push(sig.to_vec());
-                        witness.push(pubkey.to_bytes());
-                        input.final_script_witness = Some(witness);
-                        input.partial_sigs.clear();
-                        input.bip32_derivation.clear();
-                        input.witness_utxo = None;
-                        input.sighash_type = None;
-                    }
-                }
+            self.finalize_selected_inputs(&mut signed, &check_indices)?;
+        } else {
+            // Retain the established selected-input hardware multi-pass cleanup.
+            for &index in &check_indices {
+                signed.inputs[index].bip32_derivation.clear();
+                signed.inputs[index].tap_key_origins.clear();
             }
         }
 
@@ -7993,7 +8173,7 @@ impl ZincWallet {
     /// true `is_mine` on inputs and `is_change` on outputs, rune display
     /// metadata from the cache, and the "runes default-transfer to a foreign
     /// output" Danger escalation the shield cannot decide without ownership.
-    fn apply_wallet_context_to_analysis(
+    pub(crate) fn apply_wallet_context_to_analysis(
         &self,
         analysis: &mut crate::ordinals::shield::AnalysisResult,
     ) {
@@ -9005,6 +9185,8 @@ impl WalletBuilder {
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            purchase_reviews: Default::default(),
+            dapp_read_generation: 0,
             vault_wallet,
             payment_wallet,
             scheme: self.scheme,
@@ -9164,6 +9346,8 @@ impl WalletBuilder {
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            purchase_reviews: Default::default(),
+            dapp_read_generation: 0,
             vault_wallet,
             payment_wallet,
             scheme,

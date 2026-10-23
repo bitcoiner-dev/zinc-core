@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Generic signing interoperability
+- Sign only selected owned inputs with ALL/DEFAULT, retaining foreign partial
+  sighashes, signatures, witnesses and metadata. Scope finalization and external
+  result verification to approved inputs; authenticate all input amounts.
+- Add bounded versioned batches with per-entry input/key/path constraints,
+  Core-derived signing plans, exact request/state review binding and full
+  preflight before signing. No broadcast or partial result callback.
+- Add current, confirmed cardinal candidate pages for explicitly supplied owned
+  addresses. Hosts must enforce current connected-origin grants; these reads
+  neither reserve an output nor approve spending it.
+- Add sealed purchase evidence from configured Esplora and Ord sources, preserving
+  incoming inscription identity, coassets and complete foreign-input postage.
+  Expose exact item/lot/same-sat counts and mark payment roles unknown.
+- The current subset is standard descriptor key spends, PSBT v0, transaction
+  versions 1/2 and confirmed foreign parents. Generic scripts, unconfirmed
+  packages, seller partial signing and hardware batches are outside this slice.
+
 ## [0.13.0] - Unreleased candidate
 
 ### Signing security

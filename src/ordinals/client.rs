@@ -637,6 +637,10 @@ fn parse_runes_balances_value(value: &serde_json::Value) -> Vec<RuneBalance> {
 
 impl OrdClient {
     /// Create a new client with the given base URL.
+    pub(crate) fn configured_base_url(&self) -> &str {
+        &self.base_url
+    }
+
     pub fn new(base_url: String) -> Self {
         Self {
             base_url,
@@ -730,7 +734,7 @@ impl OrdClient {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     async fn get_inscriptions_bounded(&self, ids: &[String]) -> Result<Vec<Inscription>, OrdError> {
         self.get_inscriptions_bounded_with_concurrency(ids, 8).await
     }
@@ -1024,7 +1028,7 @@ impl OrdClient {
             .await
     }
 
-    pub(super) async fn resolve_assets_for_owned_utxos(
+    pub(crate) async fn resolve_assets_for_owned_utxos(
         &self,
         utxos: &[(String, u64)],
         scripts: &HashMap<String, bitcoin::ScriptBuf>,
