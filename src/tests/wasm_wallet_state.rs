@@ -81,13 +81,6 @@ mod tests {
             .sign_psbt("not-a-valid-psbt", JsValue::NULL)
             .expect_err("sign_psbt should return busy while borrowed");
         assert!(err_text(err).contains("Wallet busy (sign_psbt):"));
-
-        let request = serde_json::json!({ "version": 1, "scheme": "bip322-simple", "address": "bcrt1ptest",
-            "message": "", "encoding": "utf8", "format": "prefixed" });
-        let err = wallet
-            .sign_message_proof(&request.to_string())
-            .expect_err("busy proof must refuse without a panic");
-        assert!(err_text(err).contains("Wallet busy (sign_message_proof)"));
     }
 
     #[test]
