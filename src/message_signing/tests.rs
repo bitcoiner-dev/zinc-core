@@ -302,6 +302,18 @@ fn proofs_reject_malformed_encoding_extra_stack_and_forbidden_sighashes() {
             assert!(verify_simple(&req, Network::Regtest, &bad).is_err());
         }
         let original = witness(&proof);
+        for hostile in [
+            vec![0xfe, 0xff, 0xff, 0x3f, 0],
+            vec![1, 0xfe, 0xff, 0xff, 0x3f, 0],
+            vec![2, 1, 0, 0xfe, 0xff, 0xff, 0x3f, 0],
+        ] {
+            assert!(verify_simple(
+                &req,
+                Network::Regtest,
+                &format!("smp{}", STANDARD.encode(hostile))
+            )
+            .is_err());
+        }
         let mut extra = original.clone();
         extra.push(vec![]);
         assert!(verify_simple(&req, Network::Regtest, &encode(&extra)).is_err());

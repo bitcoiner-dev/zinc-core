@@ -218,6 +218,28 @@ pub fn verify_simple(
     if bytes.len() > MAX_PROOF_BYTES || STANDARD.encode(&bytes) != encoded {
         return Err(MessageSigningError::InvalidProof);
     }
+    // These qualified witnesses have one or two short elements. Check their
+    // lengths before the generic consensus decoder can allocate from hostile
+    // CompactSize counts/lengths (its general Bitcoin limits are much larger).
+    let count = if address.script_pubkey().is_p2wpkh() {
+        2
+    } else {
+        1
+    };
+    if bytes.first().copied() != Some(count) {
+        return Err(MessageSigningError::InvalidProof);
+    }
+    let mut cursor = 1;
+    for _ in 0..count {
+        let length = usize::from(*bytes.get(cursor).ok_or(MessageSigningError::InvalidProof)?);
+        if length >= 253 || length > bytes.len().saturating_sub(cursor + 1) {
+            return Err(MessageSigningError::InvalidProof);
+        }
+        cursor += 1 + length;
+    }
+    if cursor != bytes.len() {
+        return Err(MessageSigningError::InvalidProof);
+    }
     let witness: Witness =
         consensus::deserialize(&bytes).map_err(|_| MessageSigningError::InvalidProof)?;
     let stack: Vec<&[u8]> = witness.iter().collect();
