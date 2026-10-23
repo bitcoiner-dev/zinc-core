@@ -1,5 +1,28 @@
 # zinc-core
 
+## Message proofs (unreleased)
+
+`ZincWallet::sign_message_simple` accepts `SimpleMessageRequestV1`. The WASM
+equivalent is `sign_message_proof`, taking the same exact JSON schema: version
+`1`, scheme `bip322-simple`, encoding `utf8`, an active owned `address`, exact
+`message`, and format `prefixed` or `bare-base64`. Messages are bounded to 4096
+UTF-8 bytes, including empty messages; bytes are never trimmed or normalized.
+The standard representation starts with `smp`; bare base64 must be explicitly
+selected for older consumers. Legacy `sign_message` remains a separate API.
+
+Only P2WPKH and BIP86 P2TR key-path proofs are supported here. Other scripts,
+full proofs and proofs of funds are refused. Watch-only/hardware wallets gain
+no local signing authority. Virtual transactions are constructed internally;
+there is no caller PSBT, additional spending input/output or policy bypass.
+This API never broadcasts or enumerates UTXOs. Hosts separately bind consent
+to the exact origin, grant, profile, account, network, message and proof format,
+and revalidate the context before returning a proof.
+
+`message_signing::verify_simple` verifies that qualified subset. Official CC0
+vectors and pinned provenance are in `assets/bip322/`. The synthetic
+`message_proof_vectors` example emits public proofs for an independent verifier
+without reading persisted wallets or adding recovery phrases.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/zinc-mark.svg">

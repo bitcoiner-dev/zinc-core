@@ -63,6 +63,7 @@ pub mod listing_nostr;
 /// Native Nostr relay publish/discovery transport for listing events.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod listing_relay;
+pub mod message_signing;
 /// Offer envelope models and deterministic offer hashing/signature helpers.
 pub mod offer;
 /// Offer acceptance safety checks and signing plan derivation.
@@ -4139,6 +4140,25 @@ impl ZincWasmWallet {
     }
 
     /// Sign a message using the private key corresponding to the address.
+    /// Exact BIP-322 request JSON; no PSBT or secret crosses this boundary.
+    pub fn sign_message_proof(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        if request_json.len() > 32_768 {
+            return Err(JsValue::from_str("message.invalid_request"));
+        }
+        let request: crate::message_signing::SimpleMessageRequestV1 =
+            serde_json::from_str(request_json)
+                .map_err(|_| JsValue::from_str("message.invalid_request"))?;
+        let inner = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (sign_message_proof)"))?;
+        inner
+            .sign_message_simple(&request)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Sign a legacy recoverable ECDSA message.
     /// Returns signature string (base64).
     pub fn sign_message(&self, address: &str, message: &str) -> Result<String, JsValue> {
         self.check_vitality()?;

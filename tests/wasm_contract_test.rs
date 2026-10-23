@@ -32,6 +32,54 @@ fn wallet() -> ZincWasmWallet {
     .expect("seed wallet")
 }
 
+#[wasm_bindgen_test]
+fn message_proof_wasm_contract_and_lock_revocation() {
+    let mut w = wallet();
+    let address = to_json(w.get_addresses().unwrap())["taproot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut req = serde_json::json!({ "version": 1, "scheme": "bip322-simple", "address": address,
+        "message": "UTF-8: 测试 😄", "encoding": "utf8", "format": "prefixed" });
+    let proof = w.sign_message_proof(&req.to_string()).unwrap();
+    let parsed = serde_json::from_value(req.clone()).unwrap();
+    zinc_core::message_signing::verify_simple(&parsed, bitcoin::Network::Regtest, &proof).unwrap();
+    req["format"] = serde_json::json!("bare-base64");
+    assert_eq!(
+        w.sign_message_proof(&req.to_string()).unwrap(),
+        proof.strip_prefix("smp").unwrap()
+    );
+    req["encoding"] = serde_json::json!("hex");
+    assert!(w.sign_message_proof(&req.to_string()).is_err());
+    req["encoding"] = serde_json::json!("utf8");
+    w.lock_private_material().unwrap();
+    assert!(w.sign_message_proof(&req.to_string()).is_err());
+}
+
+#[wasm_bindgen_test]
+fn message_proof_wasm_rejects_extra_options_versions_and_duplicate_fields() {
+    let w = wallet();
+    let address = to_json(w.get_addresses().unwrap())["taproot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let req = serde_json::json!({ "version": 1, "scheme": "bip322-simple", "address": address,
+        "message": "", "encoding": "utf8", "format": "prefixed" });
+    assert!(w.sign_message_proof(&req.to_string()).is_ok());
+    for (key, value) in [
+        ("version", serde_json::json!(2)),
+        ("isMessage", serde_json::json!(true)),
+        ("scheme", serde_json::json!("bip322-full")),
+        ("message", serde_json::json!("x".repeat(4097))),
+    ] {
+        let mut changed = req.clone();
+        changed[key] = value;
+        assert!(w.sign_message_proof(&changed.to_string()).is_err());
+    }
+    let duplicate = req.to_string().replacen('{', "{\"version\":1,", 1);
+    assert!(w.sign_message_proof(&duplicate).is_err());
+}
+
 // ---------------- crypto free functions ----------------
 
 #[wasm_bindgen_test]

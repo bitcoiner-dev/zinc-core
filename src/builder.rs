@@ -8112,6 +8112,28 @@ impl ZincWallet {
             .map_err(|failure| serialize_backend_failure(&failure))
     }
 
+    /// BIP-322 simple proofs for an explicitly selected, active-account address.
+    /// No caller-provided PSBT enters this message-only signing domain.
+    pub fn sign_message_simple(
+        &self,
+        request: &crate::message_signing::SimpleMessageRequestV1,
+    ) -> Result<String, crate::message_signing::MessageSigningError> {
+        use crate::message_signing::MessageSigningError;
+        let address = request.validate(self.network())?;
+        let owned = self
+            .find_owned_address(&request.address, DAPP_SIGN_ADDRESS_SEARCH_DEPTH)
+            .ok_or(MessageSigningError::AddressNotOwned)?;
+        let key = self
+            .derive_private_key_internal(
+                owned.purpose,
+                self.active_derivation_account(),
+                u32::from(owned.keychain != KeychainKind::External),
+                owned.absolute_index,
+            )
+            .map_err(|_| MessageSigningError::CapabilityMissing)?;
+        crate::message_signing::sign_simple(request, &address, self.network(), key)
+    }
+
     /// Sign a message with the private key corresponding to the given address.
     /// Supports both Vault (Taproot) and Payment (`SegWit`) addresses.
     pub fn sign_message(&self, address: &str, message: &str) -> Result<String, String> {
