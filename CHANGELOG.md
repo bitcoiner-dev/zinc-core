@@ -15,6 +15,10 @@ All notable changes to this project will be documented in this file.
   witness-only multiparty requests when only Taproot wallet inputs are signed.
 
 ### Dependency security
+- Require ctutils 0.4.4 or newer for the constant-time mask and 32-bit u128
+  comparison fixes, including consumers with their own lockfiles.
+- Require Tokio 1.53.3 or newer for its I/O-safety API correction. Existing
+  transport behavior and wallet/vault formats remain unchanged.
 - Raise the Rustls security floor to 0.23.46 for the October 14 advisories;
   both native Core and the optional blocking helper enforce the patched floor.
 - Resolve patched Rustls, Quinn Proto and Faster-Hex versions without advisory
