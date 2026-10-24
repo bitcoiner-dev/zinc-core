@@ -315,6 +315,10 @@ fn ordinary_async_fixed_payout_can_burn_postage_at_an_ordinary_fee() {
     let mut completion = original.clone();
     completion.unsigned_tx.input.pop();
     completion.inputs.pop();
+    // This is a different, larger funded prefix UTXO, not a false amount
+    // assertion for the original outpoint. ACP leaves this replacement free.
+    completion.unsigned_tx.input[0].previous_output =
+        OutPoint::new(Txid::from_byte_array([9; 32]), 0);
     completion.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(40_000);
     leaf.verify_signature(&completion, 1, keys[0].x_only_public_key().0, &sig)
         .unwrap();
