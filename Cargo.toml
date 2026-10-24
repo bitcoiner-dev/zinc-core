@@ -25,6 +25,7 @@ include = [
     "assets/**",
     "src/**",
     "tests/**",
+    "test-vectors/**",
     "examples/**",
 ]
 

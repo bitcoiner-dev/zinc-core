@@ -8,7 +8,7 @@
 
 use bitcoin::psbt::Psbt;
 use bitcoin::script::{Instruction, Script};
-use bitcoin::{Address, Network};
+use bitcoin::{Address, Network, ScriptBuf};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -188,6 +188,12 @@ pub struct ExternalSignerCompatibilityV2 {
 /// Typed failures encountered while deriving requirements from a PSBT.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RequirementsDerivationError {
+    #[error("external signing needs between one and 256 explicit key operations")]
+    OperationScopeUnsupported,
+    #[error("input #{input_index} has no unique script-bound signing origin")]
+    SigningOriginUnavailable { input_index: usize },
+    #[error("input #{input_index} requires a qualified non-standard policy")]
+    OperationUnsupported { input_index: usize },
     #[error("required input index {input_index} is out of bounds for {input_count} inputs")]
     RequiredInputOutOfBounds {
         input_index: usize,
@@ -239,6 +245,51 @@ pub struct PreparedExternalSigningRequestV2 {
     pub prepared_psbt_base64: String,
     pub requirements: ExternalSigningRequirementsV2,
     pub signing_plan: ExternalSigningPlanV2,
+    /// Exact selected key operations; family capabilities alone do not bind a key.
+    pub operation_plan: ExternalSigningOperationPlanV1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSigningDomainV1 {
+    Transaction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSigningKeyTweakV1 {
+    None,
+    Bip86,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalSigningOperationV1 {
+    pub input_index: usize,
+    pub input_type: ExternalSigningInputTypeV1,
+    /// Compressed ECDSA key or untweaked x-only Taproot internal key.
+    pub public_key_hex: String,
+    pub derivation: ExternalSigningDerivationV1,
+    pub sighash_type: u32,
+    pub key_tweak: ExternalSigningKeyTweakV1,
+    pub output_key_hex: Option<String>,
+    pub leaf_hash_hex: Option<String>,
+}
+
+/// Exact-operation contract for the existing standard-policy route. Proof and
+/// registered script policies need their own qualified preparers; they cannot
+/// be relabeled as ordinary transaction operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalSigningOperationPlanV1 {
+    pub schema_version: u16,
+    pub domain: ExternalSigningDomainV1,
+    pub network: Network,
+    pub psbt_sha256: String,
+    pub unsigned_tx_sha256: String,
+    pub operations: Vec<ExternalSigningOperationV1>,
+    pub finalize: bool,
+    pub requires_policy_registration: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,34 +488,178 @@ fn input_derivation(
     input_index: usize,
     input_type: ExternalSigningInputTypeV1,
 ) -> Option<ExternalSigningDerivationV1> {
-    let input = &psbt.inputs[input_index];
-    match input_type {
-        ExternalSigningInputTypeV1::P2trKeyPath => input
+    let keys = input_key_bindings(psbt, input_index, input_type);
+    (keys.len() == 1).then(|| keys[0].1.clone())
+}
+
+fn ecdsa_key_matches(
+    script: &Script,
+    redeem: Option<&ScriptBuf>,
+    key: bitcoin::secp256k1::PublicKey,
+) -> bool {
+    let key = bitcoin::PublicKey::new(key);
+    if ScriptBuf::new_p2pkh(&key.pubkey_hash()).as_script() == script {
+        return true;
+    }
+    let Ok(hash) = key.wpubkey_hash() else {
+        return false;
+    };
+    let wpkh = ScriptBuf::new_p2wpkh(&hash);
+    wpkh.as_script() == script
+        || redeem.is_some_and(|redeem| *redeem == wpkh && redeem.to_p2sh().as_script() == script)
+}
+
+fn input_key_bindings(
+    psbt: &Psbt,
+    index: usize,
+    input_type: ExternalSigningInputTypeV1,
+) -> Vec<(String, ExternalSigningDerivationV1)> {
+    let Some(input) = psbt.inputs.get(index) else {
+        return Vec::new();
+    };
+    let Ok(script) = input_script_pubkey(psbt, index) else {
+        return Vec::new();
+    };
+    if input_type == ExternalSigningInputTypeV1::P2trKeyPath {
+        if input.tap_merkle_root.is_some() || !input.tap_scripts.is_empty() {
+            return Vec::new();
+        }
+        input
             .tap_key_origins
-            .values()
-            .find(|(leaf_hashes, _)| leaf_hashes.is_empty())
-            .map(|(_, key_source)| key_source_to_derivation(key_source)),
-        _ => input
+            .iter()
+            .filter(|(key, (leaves, _))| {
+                leaves.is_empty()
+                    && input.tap_internal_key.as_ref() == Some(*key)
+                    && ScriptBuf::new_p2tr(
+                        &bitcoin::secp256k1::Secp256k1::verification_only(),
+                        **key,
+                        None,
+                    )
+                    .as_script()
+                        == script
+            })
+            .map(|(key, (_, source))| (key.to_string(), key_source_to_derivation(source)))
+            .collect()
+    } else {
+        input
             .bip32_derivation
-            .values()
-            .next()
-            .map(key_source_to_derivation),
+            .iter()
+            .filter(|(key, _)| ecdsa_key_matches(script, input.redeem_script.as_ref(), **key))
+            .map(|(key, source)| (key.to_string(), key_source_to_derivation(source)))
+            .collect()
     }
 }
 
-fn output_derivation(output: &bitcoin::psbt::Output) -> Option<ExternalSigningDerivationV1> {
-    output
+fn output_derivation(
+    output: &bitcoin::psbt::Output,
+    script: &Script,
+) -> Option<ExternalSigningDerivationV1> {
+    let mut keys: Vec<_> = output
         .tap_key_origins
-        .values()
-        .find(|(leaf_hashes, _)| leaf_hashes.is_empty())
-        .map(|(_, key_source)| key_source_to_derivation(key_source))
-        .or_else(|| {
-            output
-                .bip32_derivation
-                .values()
-                .next()
-                .map(key_source_to_derivation)
+        .iter()
+        .filter(|(key, (leaves, _))| {
+            leaves.is_empty()
+                && output.tap_internal_key.as_ref() == Some(*key)
+                && output.tap_tree.is_none()
+                && ScriptBuf::new_p2tr(
+                    &bitcoin::secp256k1::Secp256k1::verification_only(),
+                    **key,
+                    None,
+                )
+                .as_script()
+                    == script
         })
+        .map(|(_, (_, source))| key_source_to_derivation(source))
+        .collect();
+    keys.extend(
+        output
+            .bip32_derivation
+            .iter()
+            .filter(|(key, _)| ecdsa_key_matches(script, output.redeem_script.as_ref(), **key))
+            .map(|(_, source)| key_source_to_derivation(source)),
+    );
+    (keys.len() == 1).then(|| keys[0].clone())
+}
+
+/// Bind standard-policy key operations to the exact canonical PSBT. Origin
+/// records are search hints: a key must reproduce the actual spent script.
+pub fn derive_external_signing_operation_plan_v1(
+    psbt: &Psbt,
+    indices: &[usize],
+    finalize: bool,
+    network: Network,
+) -> Result<ExternalSigningOperationPlanV1, RequirementsDerivationError> {
+    use bitcoin::hashes::{sha256, Hash};
+    use std::str::FromStr;
+    if indices.is_empty() || indices.len() > 256 {
+        return Err(RequirementsDerivationError::OperationScopeUnsupported);
+    }
+    let requirements = derive_external_signing_requirements_v2(psbt, Some(indices))?;
+    let mut operations = Vec::with_capacity(indices.len());
+    for required in requirements.required_inputs {
+        let index = required.index;
+        if !matches!(
+            required.input_type,
+            ExternalSigningInputTypeV1::P2pkh
+                | ExternalSigningInputTypeV1::P2sh
+                | ExternalSigningInputTypeV1::P2wpkh
+                | ExternalSigningInputTypeV1::P2trKeyPath
+        ) {
+            return Err(RequirementsDerivationError::OperationUnsupported { input_index: index });
+        }
+        let keys = input_key_bindings(psbt, index, required.input_type);
+        if keys.len() != 1 {
+            return Err(RequirementsDerivationError::SigningOriginUnavailable {
+                input_index: index,
+            });
+        }
+        let (public_key_hex, derivation) = keys
+            .into_iter()
+            .next()
+            .ok_or(RequirementsDerivationError::SigningOriginUnavailable { input_index: index })?;
+        let source = bitcoin::bip32::DerivationPath::from_str(&derivation.path).map_err(|_| {
+            RequirementsDerivationError::SigningOriginUnavailable { input_index: index }
+        })?;
+        let purpose = match required.input_type {
+            ExternalSigningInputTypeV1::P2pkh => 44,
+            ExternalSigningInputTypeV1::P2sh => 49,
+            ExternalSigningInputTypeV1::P2wpkh => 84,
+            _ => 86,
+        };
+        use bitcoin::bip32::ChildNumber::{Hardened, Normal};
+        let coin = u32::from(network != Network::Bitcoin);
+        if !matches!(source.as_ref(), [Hardened { index: p }, Hardened { index: c }, Hardened { .. }, Normal { index: 0 | 1 }, Normal { .. }] if *p == purpose && *c == coin)
+        {
+            return Err(RequirementsDerivationError::OperationUnsupported { input_index: index });
+        }
+        let taproot = required.input_type == ExternalSigningInputTypeV1::P2trKeyPath;
+        let script = input_script_pubkey(psbt, index)?;
+        operations.push(ExternalSigningOperationV1 {
+            input_index: index,
+            input_type: required.input_type,
+            public_key_hex,
+            derivation,
+            sighash_type: required.sighash_type,
+            key_tweak: if taproot {
+                ExternalSigningKeyTweakV1::Bip86
+            } else {
+                ExternalSigningKeyTweakV1::None
+            },
+            output_key_hex: taproot.then(|| hex::encode(&script.as_bytes()[2..34])),
+            leaf_hash_hex: None,
+        });
+    }
+    Ok(ExternalSigningOperationPlanV1 {
+        schema_version: 1,
+        domain: ExternalSigningDomainV1::Transaction,
+        network,
+        psbt_sha256: sha256::Hash::hash(&psbt.serialize()).to_string(),
+        unsigned_tx_sha256: sha256::Hash::hash(&bitcoin::consensus::serialize(&psbt.unsigned_tx))
+            .to_string(),
+        operations,
+        finalize,
+        requires_policy_registration: false,
+    })
 }
 
 fn single_push_op_return_data(script: &Script) -> Option<String> {
@@ -539,7 +734,7 @@ pub fn derive_external_signing_plan_v2(
                 .ok()
                 .map(|address| address.to_string()),
             op_return_data_hex: single_push_op_return_data(txout.script_pubkey.as_script()),
-            derivation: output_derivation(&psbt.outputs[index]),
+            derivation: output_derivation(&psbt.outputs[index], txout.script_pubkey.as_script()),
         })
         .collect();
 

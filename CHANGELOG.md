@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Generic signing interoperability
+- Bind standard external-signing preparation to exact script-matching key
+  operations, purpose/network paths, selected inputs, sighashes and canonical
+  PSBT/transaction hashes. Default device selection uses wallet ownership;
+  foreign output origins do not establish device change. Preserve canonical
+  foreign metadata and require separate qualification for other domains.
 - Sign only selected owned inputs with ALL/DEFAULT, retaining foreign partial
   sighashes, signatures, witnesses and metadata. Scope finalization and external
   result verification to approved inputs; authenticate all input amounts.

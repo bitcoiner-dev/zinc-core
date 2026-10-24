@@ -7836,13 +7836,14 @@ impl ZincWallet {
         crate::external_signing::PrepareExternalSigningErrorV2,
     > {
         use crate::external_signing::{
-            check_external_signer_compatibility_v2, derive_external_signing_plan_v2,
-            derive_external_signing_requirements_v2, PrepareExternalSigningErrorV2,
-            PreparedExternalSigningRequestV2, EXTERNAL_SIGNING_SCHEMA_V2,
+            check_external_signer_compatibility_v2, derive_external_signing_operation_plan_v1,
+            derive_external_signing_plan_v2, derive_external_signing_requirements_v2,
+            PrepareExternalSigningErrorV2, PreparedExternalSigningRequestV2,
+            EXTERNAL_SIGNING_SCHEMA_V2,
         };
         use base64::Engine;
 
-        let required_input_indices = options.as_ref().and_then(|opts| opts.sign_inputs.clone());
+        let selected_options = options.clone();
         let prepared_psbt_base64 = self
             .prepare_external_sign_psbt_with_policy(
                 psbt_base64,
@@ -7863,13 +7864,16 @@ impl ZincWallet {
                 message: format!("prepared PSBT is invalid: {error}"),
             }
         })?;
-        let requirements = derive_external_signing_requirements_v2(
-            &prepared_psbt,
-            required_input_indices.as_deref(),
-        )
-        .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
-            message: error.to_string(),
-        })?;
+        // Selection comes from wallet ownership, even when the caller omitted
+        // sign_inputs. A foreign input is never a requested device operation.
+        let required_input_indices = self
+            .selected_signing_inputs(&prepared_psbt, selected_options.as_ref())
+            .map_err(|message| PrepareExternalSigningErrorV2::PreparationFailed { message })?;
+        let requirements =
+            derive_external_signing_requirements_v2(&prepared_psbt, Some(&required_input_indices))
+                .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
+                    message: error.to_string(),
+                })?;
         let compatibility = check_external_signer_compatibility_v2(&requirements, capabilities);
         if !compatibility.compatible {
             return Err(PrepareExternalSigningErrorV2::CapabilityRejected {
@@ -7877,18 +7881,44 @@ impl ZincWallet {
                 compatibility,
             });
         }
-        let signing_plan =
+        let mut signing_plan =
             derive_external_signing_plan_v2(&prepared_psbt, self.vault_wallet.network()).map_err(
                 |error| PrepareExternalSigningErrorV2::RequirementsInvalid {
                     message: error.to_string(),
                 },
             )?;
+        // Public PSBT origins do not prove change ownership. Preserve those
+        // records in the canonical PSBT, but never turn a foreign output into
+        // path-based device change merely because it carries an origin hint.
+        for output in &mut signing_plan.outputs {
+            let script = prepared_psbt.unsigned_tx.output[output.index]
+                .script_pubkey
+                .clone();
+            if !std::iter::once(&self.vault_wallet)
+                .chain(self.payment_wallet.iter())
+                .any(|wallet| wallet.derivation_of_spk(script.clone()).is_some())
+            {
+                output.derivation = None;
+            }
+        }
+        let operation_plan = derive_external_signing_operation_plan_v1(
+            &prepared_psbt,
+            &required_input_indices,
+            selected_options
+                .as_ref()
+                .is_some_and(|options| options.finalize),
+            self.network(),
+        )
+        .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
+            message: error.to_string(),
+        })?;
 
         Ok(PreparedExternalSigningRequestV2 {
             schema_version: EXTERNAL_SIGNING_SCHEMA_V2,
             prepared_psbt_base64,
             requirements,
             signing_plan,
+            operation_plan,
         })
     }
 

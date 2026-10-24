@@ -51,6 +51,8 @@ pub mod dapp_utxos;
 mod discovery_activity_memo;
 pub mod error;
 #[cfg(test)]
+mod external_operation_tests;
+#[cfg(test)]
 mod external_return_tests;
 /// Vendor-neutral capability negotiation for hardware and other external signers.
 pub mod external_signing;
@@ -125,10 +127,12 @@ pub use external_signing::{
     derive_external_signing_plan_v2, derive_external_signing_requirements_v2,
     CapabilityRejectionCodeV2, CapabilityRejectionV2, ExternalSignerCapabilitiesV2,
     ExternalSignerCompatibilityV2, ExternalSignerInputPolicyV2, ExternalSignerLimitsV1,
-    ExternalSigningDerivationV1, ExternalSigningInputRequirementV2, ExternalSigningInputTypeV1,
-    ExternalSigningOutputTypeV1, ExternalSigningPlanInputV2, ExternalSigningPlanOutputV1,
-    ExternalSigningPlanV2, ExternalSigningRequirementsV2, PrepareExternalSigningErrorV2,
-    PreparedExternalSigningRequestV2, RequirementsDerivationError, EXTERNAL_SIGNING_SCHEMA_V2,
+    ExternalSigningDerivationV1, ExternalSigningDomainV1, ExternalSigningInputRequirementV2,
+    ExternalSigningInputTypeV1, ExternalSigningKeyTweakV1, ExternalSigningOperationPlanV1,
+    ExternalSigningOperationV1, ExternalSigningOutputTypeV1, ExternalSigningPlanInputV2,
+    ExternalSigningPlanOutputV1, ExternalSigningPlanV2, ExternalSigningRequirementsV2,
+    PrepareExternalSigningErrorV2, PreparedExternalSigningRequestV2, RequirementsDerivationError,
+    EXTERNAL_SIGNING_SCHEMA_V2,
 };
 pub use history::{TransactionPage, TxItem, MAX_TRANSACTION_PAGE_SIZE};
 pub use keys::{taproot_descriptors, DescriptorPair, ZincMnemonic};
