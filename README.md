@@ -251,7 +251,8 @@ leaves only. Explicit operations select the key, leaf, key form and sighash.
 Raw active-account keys and BIP86-tweaked keys are verified by bounded derivation;
 only key families in the active signing layout are searched. Origins must match
 when supplied. Missing origins search indices 0–19 of external/internal chains;
-explicit valid active-account paths are bounded below index 1000. Sibling
+explicit valid active-account paths are bounded below index 1000. Fixed-index
+profiles resolve only their selected index, using watch-only public descriptors. Sibling
 accounts and identity branches are excluded. Signers do not fall back to a key
 path, sign other leaves or expose private keys. Temporary signer keypairs are
 erased on drop, subject to normal process/compiler memory-copy limitations.

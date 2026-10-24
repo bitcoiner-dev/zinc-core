@@ -374,6 +374,8 @@ impl ZincWallet {
         psbt: &Psbt,
         op: &SaleScriptOperationV1,
     ) -> Result<ResolvedSaleKey, String> {
+        use bdk_wallet::miniscript::ForEachKey;
+        use bdk_wallet::KeychainKind;
         use bitcoin::bip32::{ChildNumber, DerivationPath};
         let requested =
             XOnlyPublicKey::from_str(&op.public_key).map_err(|_| "signing.invalid_key")?;
@@ -383,6 +385,8 @@ impl ZincWallet {
             .ok_or("signing.invalid_input")?;
         let coin = u32::from(self.network() != bitcoin::Network::Bitcoin);
         let account = self.active_derivation_account();
+        let fixed_index = (self.derivation_mode == crate::builder::DerivationMode::Index)
+            .then_some(self.account_index);
         let layout = self.signing_layout.ok_or("signing.capability_missing")?;
         let purposes: BTreeSet<_> = std::iter::once(layout.vault.purpose)
             .chain(layout.payment.map(|branch| branch.purpose))
@@ -422,7 +426,7 @@ impl ZincWallet {
             }
             match (parts[3], parts[4]) {
                 (ChildNumber::Normal { index: chain }, ChildNumber::Normal { index })
-                    if chain <= 1 && index < 1000 =>
+                    if chain <= 1 && fixed_index.map_or(index < 1000, |fixed| index == fixed) =>
                 {
                     let ChildNumber::Hardened { index: purpose } = parts[0] else {
                         return Err("signing.invalid_origin".into());
@@ -435,8 +439,10 @@ impl ZincWallet {
             purposes
                 .iter()
                 .flat_map(|purpose| {
-                    (0..=1)
-                        .flat_map(move |chain| (0..20).map(move |index| (*purpose, chain, index)))
+                    (0..=1).flat_map(move |chain| {
+                        let indices = fixed_index.map_or(0..20, |index| index..index + 1);
+                        indices.map(move |index| (*purpose, chain, index))
+                    })
                 })
                 .collect()
         };
@@ -444,17 +450,32 @@ impl ZincWallet {
             if op.key_form == "bip86" && purpose != 86 {
                 continue;
             }
-            let encoded =
-                self.derive_public_key_for_chain_internal(purpose, account, chain, index)?;
-            let raw = if encoded.len() == 66 {
-                bitcoin::PublicKey::from_str(&encoded)
-                    .map_err(|_| "signing.key_unavailable")?
-                    .inner
-                    .x_only_public_key()
-                    .0
+            let wallet = if purpose == layout.vault.purpose {
+                &self.vault_wallet
             } else {
-                XOnlyPublicKey::from_str(&encoded).map_err(|_| "signing.key_unavailable")?
+                self.payment_wallet
+                    .as_ref()
+                    .ok_or("signing.key_unavailable")?
             };
+            let descriptor = wallet
+                .public_descriptor(if chain == 0 {
+                    KeychainKind::External
+                } else {
+                    KeychainKind::Internal
+                })
+                .at_derivation_index(index)
+                .map_err(|_| "signing.key_unavailable")?
+                .derived_descriptor(wallet.secp_ctx())
+                .map_err(|_| "signing.key_unavailable")?;
+            let mut keys = BTreeSet::new();
+            descriptor.for_each_key(|key| {
+                keys.insert(key.inner.x_only_public_key().0);
+                true
+            });
+            if keys.len() != 1 {
+                return Err("signing.key_unavailable".into());
+            }
+            let raw = *keys.first().ok_or("signing.key_unavailable")?;
             let key = if op.key_form == "bip86" {
                 raw.tap_tweak(&bitcoin::secp256k1::Secp256k1::verification_only(), None)
                     .0

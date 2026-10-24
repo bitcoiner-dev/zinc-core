@@ -2096,7 +2096,7 @@ impl ZincWallet {
         self.derive_public_key_for_chain_internal(purpose, account, 0, index)
     }
 
-    pub(crate) fn derive_public_key_for_chain_internal(
+    fn derive_public_key_for_chain_internal(
         &self,
         purpose: u32,
         account: u32,

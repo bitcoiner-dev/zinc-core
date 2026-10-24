@@ -126,11 +126,31 @@ fn script_fixture_keys(
     origins: bool,
     dual: bool,
 ) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
-    let (mut wallet, p, foreign) = setup(if dual {
+    script_fixture_profile(tweaked, origins, dual, None)
+}
+fn script_fixture_profile(
+    tweaked: bool,
+    origins: bool,
+    dual: bool,
+    fixed: Option<u32>,
+) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    let scheme = if dual {
         AddressScheme::Dual
     } else {
         AddressScheme::Unified
-    });
+    };
+    let (mut wallet, p, foreign) = setup(scheme);
+    if let Some(index) = fixed {
+        wallet = crate::builder::WalletBuilder::from_seed(
+            bitcoin::Network::Regtest,
+            crate::builder::Seed64::from_array([42; 64]),
+        )
+        .with_scheme(scheme)
+        .with_derivation_mode(crate::builder::DerivationMode::Index)
+        .with_account_index(index)
+        .build()
+        .unwrap();
+    }
     ready_utxos(&mut wallet);
     let secp = Secp256k1::new();
     let second = if dual {
@@ -220,9 +240,13 @@ fn script_fixture_keys(
                     (
                         fp,
                         if dual && i == 1 {
-                            "m/84'/1'/0'/0/0".parse().unwrap()
+                            format!("m/84'/1'/0'/0/{}", fixed.unwrap_or(0))
+                                .parse()
+                                .unwrap()
                         } else {
-                            format!("m/86'/1'/0'/0/{i}").parse().unwrap()
+                            format!("m/86'/1'/0'/0/{}", fixed.unwrap_or(i as u32))
+                                .parse()
+                                .unwrap()
                         },
                     ),
                 ),
@@ -936,4 +960,75 @@ fn overlapping_backend_resolutions_retain_only_one_completed_sale_authority() {
     assert_eq!(wallet.sale_reviews.len(), 1);
     assert!(wallet.preflight_psbt_batch(&request).is_err());
     wallet.preflight_psbt_batch(&second_request).unwrap();
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn fixed_index_profile_cannot_sign_a_sibling_index_custom_script() {
+    let (_, mut request, assets) = script_fixture(false, false);
+    let mut wallet = crate::builder::WalletBuilder::from_seed(
+        bitcoin::Network::Regtest,
+        crate::builder::Seed64::from_array([42; 64]),
+    )
+    .with_scheme(AddressScheme::Unified)
+    .with_derivation_mode(crate::builder::DerivationMode::Index)
+    .with_account_index(3)
+    .build()
+    .unwrap();
+    ready_utxos(&mut wallet);
+    let mut psbt = decode(&request.entries[0].psbt);
+    psbt.unsigned_tx.output[1].script_pubkey = wallet.peek_taproot_address(0).script_pubkey();
+    request.entries[0].psbt = encode(&psbt);
+    let proof = resolved(&mut wallet, &request, assets);
+    assert!(
+        wallet.apply_sale_review(proof).is_err(),
+        "the fixed index must not authorize sibling index keys"
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn fixed_index_custom_script_signing_stays_within_public_descriptors() {
+    for index in [3, 1001] {
+        for origins in [false, true] {
+            let (mut wallet, mut request, assets) =
+                script_fixture_profile(false, origins, true, Some(index));
+            authorize(&mut wallet, &mut request, assets);
+            let result = wallet.sign_psbt_batch(&request).unwrap();
+            let signed = decode(&result[0].psbt);
+            assert_eq!(signed.inputs[0].tap_script_sigs.len(), 2);
+            for op in &wallet.preflight_psbt_batch_plan(&request).unwrap().entries[0].operations {
+                assert!(op.derivation_path.ends_with(&format!("/0/{index}")));
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn fixed_index_custom_script_refuses_sibling_origin_and_explicit_path() {
+    for origins in [false, true] {
+        let (mut wallet, mut request, assets) =
+            script_fixture_profile(false, origins, true, Some(3));
+        if origins {
+            let mut psbt = decode(&request.entries[0].psbt);
+            for (_, (_, (_, path))) in psbt.inputs[0].tap_key_origins.iter_mut() {
+                *path = "m/86'/1'/0'/0/4".parse().unwrap();
+            }
+            request.entries[0].psbt = encode(&psbt);
+        } else {
+            request.entries[0]
+                .sale
+                .as_mut()
+                .unwrap()
+                .script_operations
+                .as_mut()
+                .unwrap()[0]
+                .derivation_path = Some("m/86'/1'/0'/0/4".into());
+        }
+        let proof = resolved(&mut wallet, &request, assets);
+        assert!(wallet.apply_sale_review(proof).is_err());
+        assert!(wallet.sale_reviews.is_empty());
+        assert!(wallet.sign_psbt_batch(&request).is_err());
+    }
 }
