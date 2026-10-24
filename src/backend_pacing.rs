@@ -675,12 +675,20 @@ mod tests {
             .await;
         let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
         client.get_height().await.unwrap();
-        let start = Instant::now();
+        // HTTP response latency may already consume part of the next interval.
+        // Verify that the raw transport reserves the same shared schedule,
+        // rather than requiring a fixed residual wall-clock sleep after BDK.
+        let bdk_deadline = origin(&server.url()).schedule.lock().unwrap().next.unwrap();
         let result = send(reqwest::Client::new().get(format!("{}/address/a", server.url())))
             .await
             .unwrap();
         assert_eq!(result.status(), 503);
-        assert!(start.elapsed() >= Duration::from_millis(45));
+        assert!(origin(&server.url())
+            .schedule
+            .lock()
+            .unwrap()
+            .next
+            .is_some_and(|deadline| deadline >= bdk_deadline + SPACING));
         assert!(
             origin(&server.url())
                 .schedule

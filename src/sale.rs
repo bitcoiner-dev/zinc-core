@@ -47,16 +47,46 @@ pub struct SaleDeclarationV1 {
     pub parent_entry_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script_operations: Option<Vec<SaleScriptOperationV1>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<crate::sale_package::PackageDeclarationV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offer: Option<crate::generic_offer::OfferDeclarationV1>,
 }
 impl SaleDeclarationV1 {
     pub fn validate(&self) -> Result<(), String> {
-        crate::purchase::PurchaseDeclarationV1 {
-            inscription_ids: self.inscription_ids.clone(),
-            review_id: None,
+        let offer_action = [
+            "fund-offer",
+            "accept-offer",
+            "authorize-counter",
+            "recover-funds",
+        ]
+        .contains(&self.action.as_str());
+        if offer_action != self.offer.is_some() {
+            return Err("offer.invalid_action".into());
         }
-        .validate()
-        .map_err(|_| "sale.invalid_asset_set")?;
-        if !["sale", "move-into-sale-script", "recover-piece"].contains(&self.action.as_str())
+        if let Some(offer) = &self.offer {
+            offer.validate()?;
+        }
+        if !self.inscription_ids.is_empty()
+            || !["fund-offer", "recover-funds"].contains(&self.action.as_str())
+        {
+            crate::purchase::PurchaseDeclarationV1 {
+                inscription_ids: self.inscription_ids.clone(),
+                review_id: None,
+            }
+            .validate()
+            .map_err(|_| "sale.invalid_asset_set")?;
+        }
+        if ![
+            "sale",
+            "move-into-sale-script",
+            "recover-piece",
+            "fund-offer",
+            "accept-offer",
+            "authorize-counter",
+            "recover-funds",
+        ]
+        .contains(&self.action.as_str())
             || (self.action == "sale") != self.payout.is_some()
             || self.miner_fee_sats > 2_100_000_000_000_000
             || self.max_cardinal_contribution_sats > 2_100_000_000_000_000
@@ -90,7 +120,7 @@ impl SaleDeclarationV1 {
                         .bytes()
                         .chain(op.leaf_hash.bytes())
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                    || ![0, 1, 0x83].contains(&op.sighash)
+                    || ![0, 1, 3, 0x81, 0x83].contains(&op.sighash)
                     || !seen.insert((op.input_index, &op.public_key, &op.leaf_hash))
                     || op.derivation_path.as_ref().is_some_and(|p| {
                         p.len() > 128
@@ -116,6 +146,15 @@ pub struct SaleAssetV1 {
     pub destination_address: String,
     pub source_postage_sats: u64,
     pub output_value_sats: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_role: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaleScriptConditionsV1 {
+    pub input_index: usize,
+    pub leaf_hash: String,
+    pub conditions: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,6 +173,12 @@ pub struct SaleActionSemanticsV1 {
     pub outcome: String,
     pub parent_entry_id: Option<String>,
     pub mutually_exclusive_with: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub script_conditions: Vec<SaleScriptConditionsV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<crate::sale_package::PackageFactsV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<crate::generic_offer::OfferFactsV1>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,6 +212,7 @@ pub struct ResolvedSaleReview {
     assets: ResolvedAssets,
     observed_at: u64,
     sources_sha256: String,
+    resolved_height: u32,
 }
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedSaleKey {
@@ -191,6 +237,7 @@ pub(crate) struct PreparedSaleEntry {
 }
 pub(crate) struct VerifiedSaleBatch {
     context: SaleContext,
+    resolved_height: u32,
     observed_at: u64,
     sources_sha256: String,
     pub entries: Vec<PreparedSaleEntry>,
@@ -277,9 +324,9 @@ impl ZincWallet {
         if !fresh(self) {
             return Err("sale.unavailable".into());
         }
-        // Initial packages are one exact transaction or one stable parent with
-        // sale/recovery alternatives. No implicit graph rewrite or mixed intent.
-        if request.entries.len() > 3
+        // Every package is a bounded exact graph with authenticated roots.
+        // Explicit declarations cannot invent edges or rewrite transactions.
+        if request.entries.len() > crate::sale_package::MAX_PACKAGE_ENTRIES
             || request
                 .entries
                 .iter()
@@ -290,8 +337,7 @@ impl ZincWallet {
         let mut psbts = Vec::new();
         let mut roots = BTreeMap::new();
         let mut parents = BTreeMap::new();
-        for (position, entry) in request.entries.iter().enumerate() {
-            let sale = entry.sale.as_ref().ok_or("sale.invalid_declaration")?;
+        for entry in &request.entries {
             let mut psbt = Psbt::deserialize(
                 &STANDARD
                     .decode(&entry.psbt)
@@ -299,18 +345,7 @@ impl ZincWallet {
             )
             .map_err(|_| "sale.invalid_request")?;
             self.enrich_and_validate_prevouts(&mut psbt)?;
-            if position == 0 && sale.parent_entry_id.is_some()
-                || position > 0
-                    && (sale.parent_entry_id.as_deref() != Some(request.entries[0].id.as_str())
-                        || request.entries[0]
-                            .sale
-                            .as_ref()
-                            .is_none_or(|s| s.action != "move-into-sale-script"))
-            {
-                return Err("sale.invalid_ancestry".into());
-            }
             let mut seen = BTreeSet::new();
-            let mut parent_inputs = 0;
             for (index, input) in psbt.unsigned_tx.input.iter().enumerate() {
                 if !seen.insert(input.previous_output) {
                     return Err("sale.duplicate_input".into());
@@ -324,30 +359,17 @@ impl ZincWallet {
                     if parent.output.get(input.previous_output.vout as usize) != Some(&prevout) {
                         return Err("sale.invalid_ancestry".into());
                     }
-                    parent_inputs += 1;
                 } else if roots
                     .insert(input.previous_output, prevout.clone())
                     .is_some_and(|old| old != prevout)
                 {
                     return Err("sale.inconsistent_prevout".into());
                 }
-                // A parent with legacy/scriptSig inputs does not have a stable
-                // pre-signing txid. Never approve descendants against that guess.
-                if position == 0
-                    && request.entries.len() > 1
-                    && !(prevout.script_pubkey.is_p2tr() || prevout.script_pubkey.is_p2wpkh())
-                {
-                    return Err("sale.unstable_parent_txid".into());
-                }
             }
-            if position > 0 && parent_inputs != 1 {
-                return Err("sale.invalid_ancestry".into());
-            }
-            if position == 0 {
-                parents.insert(psbt.unsigned_tx.compute_txid(), psbt.unsigned_tx.clone());
-            }
+            parents.insert(psbt.unsigned_tx.compute_txid(), psbt.unsigned_tx.clone());
             psbts.push(psbt);
         }
+        crate::sale_package::PackageGraph::resolve(request, &psbts)?;
         if roots.len() > 32 {
             return Err("sale.root_scope_exceeded".into());
         }
@@ -399,7 +421,10 @@ impl ZincWallet {
                 return Err("signing.capability_missing".into());
             };
             if *fingerprint != master_xprv.fingerprint(&bitcoin::secp256k1::Secp256k1::new())
-                || leaves.as_slice() != [leaf]
+                || leaves.is_empty()
+                || leaves.len() > 8
+                || !leaves.contains(&leaf)
+                || leaves.iter().collect::<BTreeSet<_>>().len() != leaves.len()
             {
                 return Err("signing.invalid_origin".into());
             }
@@ -577,6 +602,7 @@ impl SaleReviewCapture {
             assets,
             observed_at: wasm_now_secs(),
             sources_sha256: sources(ord.configured_base_url(), esplora_url),
+            resolved_height: height,
         })
     }
 }
@@ -587,12 +613,19 @@ impl ZincWallet {
         psbt: &Psbt,
     ) -> Result<Vec<PreparedSaleScript>, String> {
         let sale = entry.sale.as_ref().ok_or("sale.invalid_declaration")?;
-        let mut grouped = BTreeMap::<usize, Vec<&SaleScriptOperationV1>>::new();
+        let mut grouped = BTreeMap::<(usize, String), Vec<&SaleScriptOperationV1>>::new();
         for op in sale.script_operations.iter().flatten() {
-            grouped.entry(op.input_index).or_default().push(op);
+            grouped
+                .entry((op.input_index, op.leaf_hash.clone()))
+                .or_default()
+                .push(op);
         }
         let mut result = Vec::new();
-        for (index, ops) in grouped {
+        let mut finalized_inputs = BTreeSet::new();
+        for ((index, _), ops) in grouped {
+            if entry.options.finalize && !finalized_inputs.insert(index) {
+                return Err("signing.ambiguous_finalization_leaf".into());
+            }
             let hash =
                 TapLeafHash::from_str(&ops[0].leaf_hash).map_err(|_| "signing.invalid_leaf")?;
             if ops.iter().any(|op| op.leaf_hash != hash.to_string()) {
@@ -612,10 +645,12 @@ impl ZincWallet {
                     .map_err(|_| "signing.unsupported_sighash")?;
                 operations.push((key, mode));
             }
-            if operations
-                .iter()
-                .any(|(_, mode)| *mode == TapSighashType::SinglePlusAnyoneCanPay)
-                && index >= psbt.outputs.len()
+            if operations.iter().any(|(_, mode)| {
+                matches!(
+                    mode,
+                    TapSighashType::Single | TapSighashType::SinglePlusAnyoneCanPay
+                )
+            }) && index >= psbt.outputs.len()
             {
                 return Err("signing.missing_single_output".into());
             }
@@ -641,19 +676,15 @@ impl ZincWallet {
                     return Err("signing.already_signed".into());
                 }
             }
-            if entry.options.finalize && operations.len() != leaf.keys.len() {
-                // A foreign pre-existing signature may satisfy a partial path,
-                // but it must verify against the exact original metadata first.
-                for key in &leaf.keys {
-                    if operations.iter().any(|(k, _)| k.public_key == *key) {
-                        continue;
-                    }
-                    let sig = psbt.inputs[index]
-                        .tap_script_sigs
-                        .get(&(*key, hash))
-                        .ok_or("signing.incomplete_script_satisfaction")?;
-                    leaf.verify_signature(psbt, index, *key, sig)?;
-                }
+            if entry.options.finalize {
+                leaf.preflight_finalization(
+                    psbt,
+                    index,
+                    &operations
+                        .iter()
+                        .map(|(k, m)| (k.public_key, *m))
+                        .collect::<Vec<_>>(),
+                )?;
             }
             result.push(PreparedSaleScript {
                 input_index: index,
@@ -674,6 +705,7 @@ impl ZincWallet {
             assets,
             observed_at,
             sources_sha256,
+            resolved_height,
         } = resolved;
         if !current(self, &capture.context, observed_at) {
             return Err("sale.stale_review".into());
@@ -741,8 +773,8 @@ impl ZincWallet {
                 input.non_witness_utxo = transactions.get(&outpoint.txid).cloned().or_else(|| {
                     capture
                         .psbts
-                        .first()
-                        .filter(|parent| parent.unsigned_tx.compute_txid() == outpoint.txid)
+                        .iter()
+                        .find(|parent| parent.unsigned_tx.compute_txid() == outpoint.txid)
                         .map(|parent| parent.unsigned_tx.clone())
                 });
                 if input.non_witness_utxo.is_none() {
@@ -804,43 +836,52 @@ impl ZincWallet {
                 scripts,
             });
         }
-        // Parent custom outputs are recognized only from the child's proven
-        // single-leaf condition, with an owned internal key and every leaf key
-        // controlled by this account. Hidden sibling branches are not accepted.
+        // Every branch of a newly funded script must be disclosed, parsed and
+        // controlled by this account. A sibling hash or one selected owned key
+        // alone cannot establish recoverability of the entire funding output.
+        let graph = crate::sale_package::PackageGraph::resolve(&capture.request, &capture.psbts)?;
         let mut controlled = BTreeSet::new();
-        if prepared.len() > 1 {
-            let parent = &prepared[0].psbt.unsigned_tx;
-            for child in prepared.iter().skip(1) {
-                for script in &child.scripts {
-                    let outpoint = child.psbt.unsigned_tx.input[script.input_index].previous_output;
-                    if outpoint.txid != parent.compute_txid() {
-                        continue;
-                    }
-                    if !script.leaf.control.merkle_branch.is_empty()
-                        || script.operations.len() != script.leaf.keys.len()
-                    {
-                        return Err("sale.unverified_parent_control".into());
-                    }
-                    let op = SaleScriptOperationV1 {
-                        input_index: script.input_index,
-                        public_key: script.leaf.control.internal_key.to_string(),
-                        leaf_hash: script.leaf.hash.to_string(),
-                        key_form: "raw".into(),
-                        sighash: 0,
-                        derivation_path: None,
-                    };
-                    // Internal-key origins refer to key-path spending and may
-                    // legitimately have no leaf hash; resolve without those hints.
-                    let mut proof = child.psbt.clone();
-                    proof.inputs[script.input_index].tap_key_origins.clear();
-                    self.resolve_sale_key(&proof, &op)
-                        .map_err(|_| "sale.unverified_parent_control")?;
-                    controlled.insert(outpoint);
+        let parent_ids = prepared
+            .iter()
+            .map(|p| p.psbt.unsigned_tx.compute_txid())
+            .collect::<BTreeSet<_>>();
+        for child in &prepared {
+            for script in &child.scripts {
+                let outpoint = child.psbt.unsigned_tx.input[script.input_index].previous_output;
+                if !parent_ids.contains(&outpoint.txid) {
+                    continue;
                 }
+                let leaves = SaleLeaf::complete_tree(&child.psbt, script.input_index)?;
+                let mut proof = child.psbt.clone();
+                proof.inputs[script.input_index].tap_key_origins.clear();
+                for leaf in &leaves {
+                    for (key, internal) in leaf
+                        .keys
+                        .iter()
+                        .map(|k| (*k, false))
+                        .chain([(leaf.control.internal_key, true)])
+                    {
+                        let mut op = SaleScriptOperationV1 {
+                            input_index: script.input_index,
+                            public_key: key.to_string(),
+                            leaf_hash: leaf.hash.to_string(),
+                            key_form: "raw".into(),
+                            sighash: 0,
+                            derivation_path: None,
+                        };
+                        if self.resolve_sale_key(&proof, &op).is_err() {
+                            op.key_form = "bip86".into();
+                            if internal || self.resolve_sale_key(&proof, &op).is_err() {
+                                return Err("sale.unverified_parent_control".into());
+                            }
+                        }
+                    }
+                }
+                controlled.insert(outpoint);
             }
-            if controlled.len() != 1 {
-                return Err("sale.invalid_parent_scope".into());
-            }
+        }
+        if !graph.explicit && prepared.len() > 1 && controlled.len() != 1 {
+            return Err("sale.invalid_parent_scope".into());
         }
         let mut reviews = Vec::new();
         for (position, (entry, prepared_entry)) in
@@ -861,16 +902,6 @@ impl ZincWallet {
                         .any(|s| s.input_index == index)
                 {
                     owned_indices.insert(index);
-                }
-                // Spending an ancestor's input again is not a valid package.
-                if position > 0
-                    && capture.psbts[0]
-                        .unsigned_tx
-                        .input
-                        .iter()
-                        .any(|p| p.previous_output == input.previous_output)
-                {
-                    return Err("sale.conflicting_execution_branch".into());
                 }
             }
             let selected: BTreeSet<_> = entry
@@ -943,7 +974,10 @@ impl ZincWallet {
                     .to_sat();
                 let source = (input.previous_output.txid, input.previous_output.vout);
                 for (id, offset) in input_known.get(&source).into_iter().flatten() {
-                    if !owned_indices.contains(&index) || *offset >= value {
+                    if (!owned_indices.contains(&index)
+                        && !["accept-offer", "authorize-counter"].contains(&sale.action.as_str()))
+                        || *offset >= value
+                    {
                         return Err("sale.foreign_or_invalid_asset".into());
                     }
                     expected.insert(id.clone());
@@ -972,7 +1006,8 @@ impl ZincWallet {
                         return Err("sale.postage_not_preserved".into());
                     }
                     let destination = OutPoint::new(psbt.unsigned_tx.compute_txid(), vout);
-                    if sale.action == "recover-piece"
+                    if ["recover-piece", "accept-offer", "authorize-counter"]
+                        .contains(&sale.action.as_str())
                         && !self.vault_wallet.is_mine(output.script_pubkey.clone())
                         || sale.action == "move-into-sale-script"
                             && !controlled.contains(&destination)
@@ -994,6 +1029,9 @@ impl ZincWallet {
                         .to_string(),
                         source_postage_sats: value,
                         output_value_sats: output.value.to_sat(),
+                        destination_role: ["accept-offer", "authorize-counter"]
+                            .contains(&sale.action.as_str())
+                            .then(|| "wallet-ordinals".into()),
                     });
                 }
                 base = money([base, value])?;
@@ -1040,7 +1078,11 @@ impl ZincWallet {
                     .filter(|(i, o)| {
                         !asset_outputs.contains(i)
                             && sale.payout.as_ref().is_none_or(|p| p.output_index != *i)
-                            && self.owns_output_script(&o.script_pubkey)
+                            && (self.owns_output_script(&o.script_pubkey)
+                                || controlled.contains(&OutPoint::new(
+                                    psbt.unsigned_tx.compute_txid(),
+                                    *i as u32,
+                                )))
                     })
                     .map(|(_, o)| o.value.to_sat()),
             )?;
@@ -1048,40 +1090,13 @@ impl ZincWallet {
             if contribution > sale.max_cardinal_contribution_sats {
                 return Err("sale.cardinal_contribution_exceeded".into());
             }
-            let mut alternatives = Vec::new();
-            if position > 0 {
-                let parent_spends: BTreeSet<_> = psbt
-                    .unsigned_tx
-                    .input
-                    .iter()
-                    .map(|i| i.previous_output)
-                    .filter(|o| controlled.contains(o))
-                    .collect();
-                for (other, other_entry) in capture.request.entries.iter().enumerate().skip(1) {
-                    if other != position {
-                        let other_spends: BTreeSet<_> = prepared[other]
-                            .psbt
-                            .unsigned_tx
-                            .input
-                            .iter()
-                            .map(|i| i.previous_output)
-                            .filter(|o| controlled.contains(o))
-                            .collect();
-                        if parent_spends != other_spends
-                            || other_entry
-                                .sale
-                                .as_ref()
-                                .is_none_or(|s| s.action == sale.action)
-                        {
-                            return Err("sale.conflicting_execution_branch".into());
-                        }
-                        alternatives.push(other_entry.id.clone());
-                    }
-                }
-            }
+            let alternatives = graph.alternatives[position]
+                .iter()
+                .map(|i| capture.request.entries[*i].id.clone())
+                .collect();
             // Propagate only independently established offsets after the whole
             // parent policy succeeded. A raw parent was never sufficient.
-            if position == 0 && prepared.len() > 1 {
+            if prepared.len() > 1 {
                 for asset in &sold {
                     known
                         .entry((psbt.unsigned_tx.compute_txid(), asset.destination_vout))
@@ -1092,7 +1107,7 @@ impl ZincWallet {
             let mixed = prepared_entry.scripts.iter().any(|s| {
                 s.operations
                     .iter()
-                    .any(|(_, m)| *m == TapSighashType::SinglePlusAnyoneCanPay)
+                    .any(|(_, m)| !matches!(m, TapSighashType::Default | TapSighashType::All))
             });
             reviews.push(SaleEntryReviewV1 {
                 id: entry.id.clone(),
@@ -1117,9 +1132,34 @@ impl ZincWallet {
                     outcome: "authorization-requested".into(),
                     parent_entry_id: sale.parent_entry_id.clone(),
                     mutually_exclusive_with: alternatives,
+                    package: graph.facts(&capture.request, position),
+                    offer: None,
+                    script_conditions: prepared_entry
+                        .scripts
+                        .iter()
+                        .filter_map(|s| match s.leaf.conditions() {
+                            Ok(conditions) if !conditions.is_empty() => {
+                                Some(Ok(SaleScriptConditionsV1 {
+                                    input_index: s.input_index,
+                                    leaf_hash: s.leaf.hash.to_string(),
+                                    conditions,
+                                }))
+                            }
+                            Ok(_) => None,
+                            Err(error) => Some(Err(error)),
+                        })
+                        .collect::<Result<Vec<_>, String>>()?,
                 },
             });
         }
+        crate::generic_offer::validate(
+            self,
+            &capture.request,
+            &prepared,
+            &mut reviews,
+            &controlled,
+            resolved_height,
+        )?;
         let review = SaleBatchReviewV1 {
             version: 1,
             entries: reviews,
@@ -1132,6 +1172,7 @@ impl ZincWallet {
             request_hash(&capture.request)?,
             VerifiedSaleBatch {
                 context: capture.context,
+                resolved_height,
                 observed_at,
                 sources_sha256,
                 entries: prepared,
@@ -1150,6 +1191,17 @@ impl ZincWallet {
             .ok_or("sale.review_required")?;
         if !current(self, &proof.context, proof.observed_at) {
             return Err("sale.stale_review".into());
+        }
+        if request.entries.iter().any(|entry| {
+            entry.sale.as_ref().is_some_and(|sale| {
+                sale.action != "recover-funds"
+                    && sale.offer.as_ref().is_some_and(|offer| {
+                        self.chain_tip_height().max(proof.resolved_height)
+                            >= offer.approval_expires_at_height
+                    })
+            })
+        }) {
+            return Err("offer.approval_expired_or_unbounded".into());
         }
         Ok(proof)
     }

@@ -52,6 +52,7 @@ mod discovery_activity_memo;
 pub mod error;
 /// Vendor-neutral capability negotiation for hardware and other external signers.
 pub mod external_signing;
+pub mod generic_offer;
 /// Transaction history models and wallet history helpers.
 pub mod history;
 pub mod keys;
@@ -81,6 +82,7 @@ pub mod ordinals;
 pub mod psbt_batch;
 pub mod purchase;
 pub mod sale;
+pub mod sale_package;
 mod sale_script;
 /// Signed pairing + sign-intent protocol primitives.
 pub mod sign_intent;

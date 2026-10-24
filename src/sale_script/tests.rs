@@ -191,7 +191,7 @@ fn indispensable_signature_rejects_every_material_completion_change() {
 }
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn exact_script_parser_rejects_branch_success_threshold_and_key_occurrence_tricks() {
+fn exact_script_parser_rejects_branch_success_and_key_occurrence_tricks() {
     let (_, leaf, keys) = fixture(false);
     let raw = leaf.script.as_bytes();
     for mut bytes in [raw.to_vec(), raw.to_vec(), raw.to_vec()] {
@@ -383,4 +383,168 @@ fn ordinary_async_fixed_payout_can_burn_postage_at_an_ordinary_fee() {
         .unwrap_err(),
         "signing.commitment_insufficient"
     );
+}
+
+fn scripted(template: &str) -> (Psbt, SaleLeaf, Vec<Keypair>) {
+    let (mut psbt, old, mut keys) = fixture(false);
+    keys.push(Keypair::from_secret_key(
+        &Secp256k1::new(),
+        &SecretKey::from_slice(&[5; 32]).unwrap(),
+    ));
+    let mut expression = template.to_string();
+    for (i, key) in keys.iter().enumerate() {
+        expression = expression.replace(&format!("K{i}"), &key.x_only_public_key().0.to_string());
+    }
+    let ms: Miniscript<XOnlyPublicKey, Tap> = expression.parse().unwrap();
+    let script = ms.encode();
+    let tree = TaprootBuilder::new()
+        .add_leaf(0, script.clone())
+        .unwrap()
+        .finalize(&Secp256k1::new(), old.control.internal_key)
+        .unwrap();
+    psbt.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey =
+        ScriptBuf::new_p2tr_tweaked(tree.output_key());
+    psbt.inputs[0].tap_merkle_root = tree.merkle_root();
+    psbt.inputs[0].tap_scripts.clear();
+    psbt.inputs[0].tap_scripts.insert(
+        tree.control_block(&(script.clone(), LeafVersion::TapScript))
+            .unwrap(),
+        (script.clone(), LeafVersion::TapScript),
+    );
+    let leaf = SaleLeaf::resolve(
+        &psbt,
+        0,
+        TapLeafHash::from_script(&script, LeafVersion::TapScript),
+    )
+    .unwrap();
+    (psbt, leaf, keys)
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn threshold_partial_signatures_do_not_invent_finalization() {
+    for k in 1..=3 {
+        let (mut psbt, leaf, keys) = scripted(&format!("multi_a({k},K0,K1,K2)"));
+        let op = (keys[0].x_only_public_key().0, TapSighashType::All);
+        leaf.validate_modes(&[op], None).unwrap();
+        assert_eq!(leaf.preflight_finalization(&psbt, 0, &[op]).is_ok(), k == 1);
+        for (i, key) in keys.iter().take(k).enumerate() {
+            let sig = sign(&psbt, &leaf, key, TapSighashType::All);
+            psbt.inputs[0]
+                .tap_script_sigs
+                .insert((key.x_only_public_key().0, leaf.hash), sig);
+            assert_eq!(leaf.finalize(&mut psbt.clone(), 0).is_ok(), i + 1 == k);
+        }
+        leaf.finalize(&mut psbt, 0).unwrap();
+        let witness = psbt.inputs[0]
+            .final_script_witness
+            .as_ref()
+            .unwrap()
+            .to_vec();
+        assert_eq!(witness.len(), 5);
+        assert_eq!(witness[..3].iter().filter(|v| !v.is_empty()).count(), k);
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn partial_modes_need_an_indispensable_same_leaf_exact_signature() {
+    for template in [
+        "multi_a(2,K0,K1,K2)",
+        "multi_a(3,K0,K1,K2)",
+        "and_v(v:pk(K0),multi_a(1,K1,K2))",
+    ] {
+        let (_, leaf, keys) = scripted(template);
+        for mode in [
+            TapSighashType::Single,
+            TapSighashType::AllPlusAnyoneCanPay,
+            TapSighashType::SinglePlusAnyoneCanPay,
+        ] {
+            let ops = [
+                (keys[0].x_only_public_key().0, TapSighashType::All),
+                (keys[1].x_only_public_key().0, mode),
+            ];
+            assert_eq!(
+                leaf.validate_modes(&ops, None).is_ok(),
+                template != "multi_a(2,K0,K1,K2)"
+            );
+            assert!(leaf
+                .validate_modes(&ops, Some(bitcoin::psbt::PsbtSighashType::from_u32(1)))
+                .is_err());
+            assert!(leaf.validate_modes(&[ops[1]], None).is_err());
+        }
+        for mode in [TapSighashType::None, TapSighashType::NonePlusAnyoneCanPay] {
+            assert!(leaf
+                .validate_modes(&[(keys[0].x_only_public_key().0, mode)], None)
+                .is_err());
+        }
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn hashlock_preimages_and_locktime_conditions_are_checked_by_the_vetted_satisfier() {
+    let preimage = [0x50; 32]; // OP_SUCCESS byte values in pushed data have no opcode authority.
+    let hash = sha256::Hash::hash(&preimage);
+    let (mut psbt, leaf, keys) = scripted(&format!(
+        "and_v(v:sha256({hash}),and_v(v:after(123),pk(K0)))"
+    ));
+    let key = keys[0].x_only_public_key().0;
+    let ops = [(key, TapSighashType::All)];
+    assert!(leaf.preflight_finalization(&psbt, 0, &ops).is_err());
+    psbt.inputs[0]
+        .sha256_preimages
+        .insert(hash, preimage.to_vec());
+    psbt.unsigned_tx.lock_time = bitcoin::absolute::LockTime::from_consensus(123);
+    assert!(leaf.preflight_finalization(&psbt, 0, &ops).is_err()); // final sequence disables CLTV
+    psbt.unsigned_tx.input[0].sequence = bitcoin::Sequence::ENABLE_LOCKTIME_NO_RBF;
+    leaf.preflight_finalization(&psbt, 0, &ops).unwrap();
+    assert!(leaf
+        .conditions()
+        .unwrap()
+        .contains(&"absolute-lock:123".to_string()));
+    let signature = sign(&psbt, &leaf, &keys[0], TapSighashType::All);
+    psbt.inputs[0]
+        .tap_script_sigs
+        .insert((key, leaf.hash), signature);
+    leaf.finalize(&mut psbt.clone(), 0).unwrap();
+    psbt.inputs[0].sha256_preimages.insert(hash, vec![0; 32]);
+    assert_eq!(
+        leaf.finalize(&mut psbt, 0).unwrap_err(),
+        "signing.invalid_preimage"
+    );
+    for (version, sequence, ok) in [
+        (2, 5, true),
+        (1, 5, false),
+        (2, 4, false),
+        (2, 1 << 31, false),
+        (2, (1 << 22) | 5, false),
+    ] {
+        let (mut p, l, k) = scripted("and_v(v:older(5),pk(K0))");
+        p.unsigned_tx.version = bitcoin::transaction::Version(version);
+        p.unsigned_tx.input[0].sequence = bitcoin::Sequence(sequence);
+        assert_eq!(
+            l.preflight_finalization(&p, 0, &[(k[0].x_only_public_key().0, TapSighashType::All)])
+                .is_ok(),
+            ok
+        );
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn qualified_scripts_keep_bounds_and_deny_unreviewed_alternative_execution() {
+    let (_, old, keys) = fixture(false);
+    let a = keys[0].x_only_public_key().0;
+    let b = keys[1].x_only_public_key().0;
+    for expression in [
+        format!("or_i(pk({a}),pk({b}))"),
+        format!("and_v(v:hash160({}),pk({a}))", "00".repeat(20)),
+    ] {
+        let ms: Miniscript<XOnlyPublicKey, Tap> = expression.parse().unwrap();
+        assert!(SaleLeaf::parse(&ms.encode()).is_err());
+    }
+    assert_eq!(
+        SaleLeaf::parse(&ScriptBuf::from_bytes(vec![0; 2049])).unwrap_err(),
+        "signing.script_resource_bound"
+    );
+    let mut bytes = old.script.as_bytes().to_vec();
+    bytes.push(0xab);
+    assert!(SaleLeaf::parse(&ScriptBuf::from_bytes(bytes)).is_err());
 }

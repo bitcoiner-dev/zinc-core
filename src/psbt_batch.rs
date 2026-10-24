@@ -80,13 +80,25 @@ impl PsbtBatchRequestV1 {
                     return Err("Null batch control".into());
                 }
             }
-            for key in ["payout", "parentEntryId", "scriptOperations"] {
+            for key in [
+                "payout",
+                "parentEntryId",
+                "scriptOperations",
+                "package",
+                "offer",
+            ] {
                 if entry["sale"]
                     .get(key)
                     .is_some_and(serde_json::Value::is_null)
                 {
                     return Err("Null sale control".into());
                 }
+            }
+            if entry["sale"]["offer"]
+                .get("counterToEntryId")
+                .is_some_and(serde_json::Value::is_null)
+            {
+                return Err("Null offer control".into());
             }
             if entry["sale"]["scriptOperations"]
                 .as_array()
@@ -435,9 +447,9 @@ impl PsbtBatchSigningPlanV1 {
                     && (operation.kind != "p2tr-script-path"
                         || group.iter().any(|previous| {
                             previous.kind != operation.kind
-                                || previous.leaf_hash != operation.leaf_hash
-                                || previous.derivation_path == operation.derivation_path
-                                || previous.public_key == operation.public_key
+                                || previous.leaf_hash == operation.leaf_hash
+                                    && (previous.derivation_path == operation.derivation_path
+                                        || previous.public_key == operation.public_key)
                                 || previous.address != operation.address
                                 || previous.outpoint != operation.outpoint
                                 || previous.value_sats != operation.value_sats
@@ -448,7 +460,7 @@ impl PsbtBatchSigningPlanV1 {
                 group.push(operation);
                 match operation.kind.as_str() {
                     "p2tr-script-path"
-                        if [0, 1, 0x83].contains(&operation.sighash)
+                        if [0, 1, 3, 0x81, 0x83].contains(&operation.sighash)
                             && operation
                                 .public_key
                                 .parse::<bitcoin::secp256k1::XOnlyPublicKey>()
@@ -473,10 +485,16 @@ impl PsbtBatchSigningPlanV1 {
                 }
             }
             for group in groups.values() {
-                if group.iter().any(|op| op.sighash == 0x83)
-                    && (group.len() != 2 || !group.iter().any(|op| [0, 1].contains(&op.sighash)))
-                {
-                    return Err("Insufficient signing commitment".into());
+                for op in group {
+                    if ![0, 1].contains(&op.sighash)
+                        && !group.iter().any(|other| {
+                            other.leaf_hash == op.leaf_hash
+                                && [0, 1].contains(&other.sighash)
+                                && other.public_key != op.public_key
+                        })
+                    {
+                        return Err("Insufficient signing commitment".into());
+                    }
                 }
             }
         }

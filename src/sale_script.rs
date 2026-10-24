@@ -1,7 +1,9 @@
 //! The deliberately small executed-script model for fixed-consideration sales.
 //! Recognizing a pubkey push is insufficient: every admitted satisfaction is
 //! described here. This module grants no ownership or asset authority.
-use bitcoin::hashes::Hash;
+use bdk_wallet::miniscript::psbt::PsbtInputSatisfier;
+use bdk_wallet::miniscript::{Miniscript, Tap, Terminal};
+use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{Secp256k1, XOnlyPublicKey};
 use bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash};
 use bitcoin::{Psbt, ScriptBuf, TapSighashType};
@@ -16,33 +18,147 @@ pub(crate) struct SaleLeaf {
 }
 
 impl SaleLeaf {
-    /// Exact single CHECKSIG or mandatory two-key AND. No branches, thresholds,
-    /// CODESEPARATOR, annex, `OP_SUCCESS` or alternative satisfaction is admitted.
-    pub fn parse(script: &bitcoin::Script) -> Result<Vec<XOnlyPublicKey>, String> {
-        let bytes = script.as_bytes();
-        let key = |at: usize| {
-            if bytes.get(at) != Some(&32) {
-                return Err("signing.unsupported_script".into());
+    /// Parse with the existing vetted Miniscript implementation, then restrict
+    /// the AST to the reviewed subset. No byte scanning mistakes push data for
+    /// executable opcodes; unsupported envelopes/branches remain refused.
+    fn model(script: &bitcoin::Script) -> Result<Miniscript<XOnlyPublicKey, Tap>, String> {
+        if script.len() > 2048 {
+            return Err("signing.script_resource_bound".into());
+        }
+        let model = Miniscript::<XOnlyPublicKey, Tap>::parse(script).map_err(|_| {
+            use bdk_wallet::miniscript::ForEachKey;
+            let mut keys = BTreeSet::new();
+            let duplicate = Miniscript::<XOnlyPublicKey, Tap>::parse_insane(script)
+                .is_ok_and(|m| !m.for_each_key(|key| keys.insert(*key)));
+            if duplicate {
+                "signing.duplicate_key"
+            } else {
+                "signing.unsupported_script"
             }
-            XOnlyPublicKey::from_slice(
-                bytes
-                    .get(at + 1..at + 33)
-                    .ok_or("signing.unsupported_script")?,
-            )
-            .map_err(|_| "signing.unsupported_script".to_string())
-        };
-        let keys = match bytes.len() {
-            34 if bytes[33] == 0xac => vec![key(0)?],
-            68 if bytes[33] == 0xad && bytes[67] == 0xac => vec![key(0)?, key(34)?],
-            70 if bytes[33] == 0xac && bytes[67..] == [0xba, 0x52, 0x9c] => {
-                vec![key(0)?, key(34)?]
+        })?;
+        if model.encode().as_script() != script {
+            return Err("signing.noncanonical_script".into());
+        }
+        fn visit(
+            ms: &Miniscript<XOnlyPublicKey, Tap>,
+            depth: usize,
+            keys: &mut Vec<XOnlyPublicKey>,
+        ) -> Result<(), String> {
+            if depth > 12 {
+                return Err("signing.script_resource_bound".into());
             }
-            _ => return Err("signing.unsupported_script".into()),
-        };
+            match &ms.node {
+                Terminal::PkK(key) => keys.push(*key),
+                Terminal::MultiA(threshold) if threshold.n() <= 8 => {
+                    keys.extend(threshold.iter().copied());
+                }
+                Terminal::Check(sub) | Terminal::Verify(sub) => visit(sub, depth + 1, keys)?,
+                Terminal::AndV(a, b) => {
+                    visit(a, depth + 1, keys)?;
+                    visit(b, depth + 1, keys)?;
+                }
+                Terminal::After(_) | Terminal::Older(_) | Terminal::Sha256(_) => {}
+                _ => return Err("signing.unsupported_script".into()),
+            }
+            Ok(())
+        }
+        let mut keys = Vec::new();
+        visit(&model, 0, &mut keys)?;
+        if keys.is_empty() || keys.len() > 8 {
+            return Err("signing.script_resource_bound".into());
+        }
         if keys.iter().collect::<BTreeSet<_>>().len() != keys.len() {
             return Err("signing.duplicate_key".into());
         }
+        Ok(model)
+    }
+    pub fn parse(script: &bitcoin::Script) -> Result<Vec<XOnlyPublicKey>, String> {
+        use bdk_wallet::miniscript::ForEachKey;
+        let model = Self::model(script)?;
+        let mut keys = Vec::new();
+        model.for_each_key(|key| {
+            keys.push(*key);
+            true
+        });
         Ok(keys)
+    }
+    fn mandatory_keys(&self) -> Result<BTreeSet<XOnlyPublicKey>, String> {
+        fn required(ms: &Miniscript<XOnlyPublicKey, Tap>) -> BTreeSet<XOnlyPublicKey> {
+            match &ms.node {
+                Terminal::PkK(key) => BTreeSet::from([*key]),
+                Terminal::MultiA(t) if t.k() == t.n() => t.iter().copied().collect(),
+                Terminal::Check(sub) | Terminal::Verify(sub) => required(sub),
+                Terminal::AndV(a, b) => required(a).union(&required(b)).copied().collect(),
+                _ => BTreeSet::new(),
+            }
+        }
+        Ok(required(&Self::model(&self.script)?))
+    }
+    /// Conditions are committed transaction fields, not a claim of current
+    /// mempool admission or of a deadline after which another path disappears.
+    pub fn conditions(&self) -> Result<Vec<String>, String> {
+        fn walk(ms: &Miniscript<XOnlyPublicKey, Tap>, out: &mut Vec<String>) {
+            match &ms.node {
+                Terminal::MultiA(t) => out.push(format!("threshold:{}-of-{}", t.k(), t.n())),
+                Terminal::After(n) => out.push(format!("absolute-lock:{}", n.to_consensus_u32())),
+                Terminal::Older(n) => out.push(format!("relative-lock:{}", n.to_consensus_u32())),
+                Terminal::Sha256(h) => out.push(format!("sha256:{h}")),
+                Terminal::Check(s) | Terminal::Verify(s) => walk(s, out),
+                Terminal::AndV(a, b) => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+                _ => {}
+            }
+        }
+        let mut result = Vec::new();
+        walk(&Self::model(&self.script)?, &mut result);
+        if result.len() > 16 {
+            return Err("signing.script_resource_bound".into());
+        }
+        Ok(result)
+    }
+    fn satisfaction(&self, psbt: &Psbt, index: usize) -> Result<Vec<Vec<u8>>, String> {
+        let input = psbt.inputs.get(index).ok_or("signing.invalid_input")?;
+        // PsbtInputSatisfier obtains preimages from the PSBT; validate every
+        // supplied SHA256 entry before it can become an executable witness.
+        if input
+            .sha256_preimages
+            .iter()
+            .any(|(hash, value)| value.len() != 32 || sha256::Hash::hash(value) != *hash)
+        {
+            return Err("signing.invalid_preimage".into());
+        }
+        Self::model(&self.script)?
+            .satisfy(PsbtInputSatisfier::new(psbt, index))
+            .map_err(|_| "signing.incomplete_script_satisfaction".into())
+    }
+    /// Check satisfaction using placeholders for only the selected forthcoming
+    /// signatures, before any key access. Every foreign signature is verified.
+    pub fn preflight_finalization(
+        &self,
+        psbt: &Psbt,
+        index: usize,
+        operations: &[(XOnlyPublicKey, TapSighashType)],
+    ) -> Result<(), String> {
+        let mut proof = psbt.clone();
+        for ((key, leaf), sig) in &psbt.inputs[index].tap_script_sigs {
+            if *leaf == self.hash && self.keys.contains(key) {
+                self.verify_signature(psbt, index, *key, sig)?;
+            }
+        }
+        let placeholder = bitcoin::secp256k1::schnorr::Signature::from_slice(&[1; 64])
+            .map_err(|_| "signing.invalid_signature")?;
+        for (key, mode) in operations {
+            proof.inputs[index].tap_script_sigs.insert(
+                (*key, self.hash),
+                bitcoin::taproot::Signature {
+                    signature: placeholder,
+                    sighash_type: *mode,
+                },
+            );
+        }
+        self.satisfaction(&proof, index).map(|_| ())
     }
 
     pub fn resolve(psbt: &Psbt, index: usize, selected: TapLeafHash) -> Result<Self, String> {
@@ -50,6 +166,9 @@ impl SaleLeaf {
         let prevout = psbt
             .spend_utxo(index)
             .map_err(|_| "signing.missing_prevout")?;
+        if input.tap_scripts.len() > 8 {
+            return Err("signing.script_resource_bound".into());
+        }
         if !prevout.script_pubkey.is_p2tr()
             || input.final_script_witness.is_some()
             || input.final_script_sig.is_some()
@@ -73,6 +192,9 @@ impl SaleLeaf {
             return Err("signing.ambiguous_leaf".into());
         }
         let (control, (script, version)) = candidates[0];
+        if control.merkle_branch.len() > 8 {
+            return Err("signing.script_resource_bound".into());
+        }
         if *version != LeafVersion::TapScript
             || control.leaf_version != *version
             || !control.verify_taproot_commitment(&secp, output, script)
@@ -97,6 +219,59 @@ impl SaleLeaf {
         })
     }
 
+    /// Prove that every committed branch is disclosed. Known leaves may build
+    /// internal nodes only when BOTH children are already reconstructed; opaque
+    /// sibling hashes never establish ownership of a funding output.
+    pub fn complete_tree(psbt: &Psbt, index: usize) -> Result<Vec<Self>, String> {
+        let input = psbt.inputs.get(index).ok_or("signing.invalid_input")?;
+        if input.tap_scripts.is_empty() || input.tap_scripts.len() > 8 {
+            return Err("signing.script_resource_bound".into());
+        }
+        let leaves = input
+            .tap_scripts
+            .values()
+            .map(|(script, version)| {
+                Self::resolve(psbt, index, TapLeafHash::from_script(script, *version))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let internal = leaves[0].control.internal_key;
+        let mut nodes: BTreeSet<_> = leaves
+            .iter()
+            .map(|leaf| bitcoin::TapNodeHash::from_script(&leaf.script, LeafVersion::TapScript))
+            .collect();
+        let mut roots = BTreeSet::new();
+        loop {
+            let before = nodes.len();
+            for leaf in &leaves {
+                if leaf.control.internal_key != internal {
+                    return Err("sale.unverified_parent_control".into());
+                }
+                let mut node =
+                    bitcoin::TapNodeHash::from_script(&leaf.script, LeafVersion::TapScript);
+                for sibling in &leaf.control.merkle_branch {
+                    if !nodes.contains(&node) || !nodes.contains(sibling) {
+                        break;
+                    }
+                    node = bitcoin::TapNodeHash::from_node_hashes(node, *sibling);
+                    nodes.insert(node);
+                }
+                let mut root =
+                    bitcoin::TapNodeHash::from_script(&leaf.script, LeafVersion::TapScript);
+                for sibling in &leaf.control.merkle_branch {
+                    root = bitcoin::TapNodeHash::from_node_hashes(root, *sibling);
+                }
+                roots.insert(root);
+            }
+            if before == nodes.len() {
+                break;
+            }
+        }
+        if roots.len() != 1 || !roots.iter().all(|root| nodes.contains(root)) {
+            return Err("sale.hidden_parent_branch".into());
+        }
+        Ok(leaves)
+    }
+
     /// The ACP operation is releasable only alongside an indispensable distinct
     /// wallet key in this exact executed condition. Foreign signatures, another
     /// removable input and coordinator assertions cannot establish that fact.
@@ -114,6 +289,8 @@ impl SaleLeaf {
                 mode,
                 TapSighashType::Default
                     | TapSighashType::All
+                    | TapSighashType::Single
+                    | TapSighashType::AllPlusAnyoneCanPay
                     | TapSighashType::SinglePlusAnyoneCanPay
             ) {
                 return Err("signing.unsupported_sighash".into());
@@ -124,14 +301,13 @@ impl SaleLeaf {
         }
         let mixed = operations
             .iter()
-            .any(|(_, mode)| *mode == TapSighashType::SinglePlusAnyoneCanPay);
+            .any(|(_, mode)| !matches!(mode, TapSighashType::Default | TapSighashType::All));
         if mixed {
-            if self.keys.len() != 2
-                || operations.len() != 2
-                || !operations
-                    .iter()
-                    .any(|(_, mode)| matches!(mode, TapSighashType::Default | TapSighashType::All))
-            {
+            let mandatory = self.mandatory_keys()?;
+            if !operations.iter().any(|(key, mode)| {
+                mandatory.contains(key)
+                    && matches!(mode, TapSighashType::Default | TapSighashType::All)
+            }) {
                 return Err("signing.commitment_insufficient".into());
             }
             // Even an input-wide value matching one signature contradicts the
@@ -186,15 +362,12 @@ impl SaleLeaf {
     }
 
     pub fn finalize(&self, psbt: &mut Psbt, index: usize) -> Result<(), String> {
-        let mut stack = Vec::new();
-        for key in self.keys.iter().rev() {
-            let signature = psbt.inputs[index]
-                .tap_script_sigs
-                .get(&(*key, self.hash))
-                .ok_or("signing.incomplete_script_satisfaction")?;
-            self.verify_signature(psbt, index, *key, signature)?;
-            stack.push(signature.to_vec());
+        for ((key, leaf), signature) in &psbt.inputs[index].tap_script_sigs {
+            if *leaf == self.hash && self.keys.contains(key) {
+                self.verify_signature(psbt, index, *key, signature)?;
+            }
         }
+        let mut stack = self.satisfaction(psbt, index)?;
         stack.push(self.script.as_bytes().to_vec());
         stack.push(self.control.serialize());
         // Retain original metadata and foreign records, including signatures.

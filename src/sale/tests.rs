@@ -30,6 +30,8 @@ fn declaration(ids: Vec<String>) -> SaleDeclarationV1 {
         }),
         parent_entry_id: None,
         script_operations: None,
+        package: None,
+        offer: None,
     }
 }
 fn entry(id: &str, psbt: &Psbt, sale: SaleDeclarationV1) -> PsbtSigningEntryV1 {
@@ -73,6 +75,7 @@ fn resolved(
         ..Default::default()
     };
     ResolvedSaleReview {
+        resolved_height: capture.context.height,
         capture,
         transactions,
         assets,
@@ -1035,4 +1038,1009 @@ fn fixed_index_custom_script_refuses_sibling_origin_and_explicit_path() {
         assert!(wallet.sale_reviews.is_empty());
         assert!(wallet.sign_psbt_batch(&request).is_err());
     }
+}
+
+fn conditional_sale(
+    expression: &str,
+    modes: &[u8],
+    finalize: bool,
+) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    use bdk_wallet::miniscript::{Miniscript, Tap};
+    let (wallet, mut req, mut assets) = script_fixture(false, false);
+    let keys: Vec<_> = (0..3)
+        .map(|i| XOnlyPublicKey::from_str(&wallet.get_taproot_public_key(i).unwrap()).unwrap())
+        .collect();
+    let mut text = expression.to_string();
+    for (i, key) in keys.iter().enumerate() {
+        text = text.replace(&format!("K{i}"), &key.to_string());
+    }
+    let expression: Miniscript<XOnlyPublicKey, Tap> = text.parse().unwrap();
+    let script = expression.encode();
+    let tree = TaprootBuilder::new()
+        .add_leaf(0, script.clone())
+        .unwrap()
+        .finalize(&Secp256k1::new(), keys[0])
+        .unwrap();
+    let leaf = TapLeafHash::from_script(&script, LeafVersion::TapScript);
+    let mut p = decode(&req.entries[0].psbt);
+    let mut previous = p.inputs[0].non_witness_utxo.take().unwrap();
+    previous.output[0].script_pubkey = ScriptBuf::new_p2tr_tweaked(tree.output_key());
+    let outpoint = OutPoint::new(previous.compute_txid(), 0);
+    p.unsigned_tx.input[0].previous_output = outpoint;
+    p.inputs[0].witness_utxo = Some(previous.output[0].clone());
+    p.inputs[0].non_witness_utxo = Some(previous);
+    p.inputs[0].tap_merkle_root = tree.merkle_root();
+    p.inputs[0].tap_scripts.clear();
+    p.inputs[0].tap_scripts.insert(
+        tree.control_block(&(script.clone(), LeafVersion::TapScript))
+            .unwrap(),
+        (script, LeafVersion::TapScript),
+    );
+    for a in &mut assets {
+        a.satpoint.outpoint = outpoint;
+    }
+    req.entries[0].psbt = encode(&p);
+    req.entries[0].options.finalize = finalize;
+    req.entries[0].sale.as_mut().unwrap().script_operations = Some(
+        modes
+            .iter()
+            .enumerate()
+            .map(|(i, mode)| SaleScriptOperationV1 {
+                input_index: 0,
+                public_key: keys[i].to_string(),
+                leaf_hash: leaf.to_string(),
+                key_form: "raw".into(),
+                sighash: *mode,
+                derivation_path: None,
+            })
+            .collect(),
+    );
+    (wallet, req, assets)
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn threshold_requests_preserve_partial_success_and_require_complete_finalization() {
+    for (modes, finalize, ok) in [
+        (vec![1], false, true),
+        (vec![1], true, false),
+        (vec![1, 1], true, true),
+        (vec![0, 1], false, true),
+        (vec![1, 0x83], false, false),
+    ] {
+        let (mut wallet, mut req, assets) =
+            conditional_sale("multi_a(2,K0,K1,K2)", &modes, finalize);
+        let proof = resolved(&mut wallet, &req, assets);
+        let review = wallet.apply_sale_review(proof);
+        assert_eq!(review.is_ok(), ok);
+        if !ok {
+            continue;
+        }
+        assert_eq!(
+            review.unwrap().entries[0].action.script_conditions[0].conditions,
+            vec!["threshold:2-of-3"]
+        );
+        req.review = Some(
+            wallet
+                .preflight_psbt_batch_plan(&req)
+                .unwrap()
+                .review_binding(),
+        );
+        let results = wallet.sign_psbt_batch(&req).unwrap();
+        let signed = decode(&results[0].psbt);
+        assert_eq!(signed.inputs[0].tap_script_sigs.len(), modes.len());
+        assert_eq!(signed.inputs[0].final_script_witness.is_some(), finalize);
+        for op in req.entries[0]
+            .sale
+            .as_ref()
+            .unwrap()
+            .script_operations
+            .as_ref()
+            .unwrap()
+        {
+            independent_verify(&signed, op);
+        }
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn qualified_single_and_acp_modes_are_bound_by_indispensable_all_operations() {
+    for partial in [3, 0x81, 0x83] {
+        let (mut wallet, mut req, assets) =
+            conditional_sale("and_v(v:pk(K0),multi_a(1,K1,K2))", &[1, partial], true);
+        authorize(&mut wallet, &mut req, assets);
+        let result = wallet.sign_psbt_batch(&req).unwrap();
+        let signed = decode(&result[0].psbt);
+        for op in req.entries[0]
+            .sale
+            .as_ref()
+            .unwrap()
+            .script_operations
+            .as_ref()
+            .unwrap()
+        {
+            independent_verify(&signed, op);
+        }
+        let mut mutated = signed.clone();
+        mutated.unsigned_tx.output[0].value = Amount::from_sat(19_999);
+        let op = &req.entries[0]
+            .sale
+            .as_ref()
+            .unwrap()
+            .script_operations
+            .as_ref()
+            .unwrap()[0];
+        let leaf = SaleLeaf::resolve(
+            &{
+                let mut p = mutated.clone();
+                p.inputs[0].final_script_witness = None;
+                p
+            },
+            0,
+            op.leaf_hash.parse().unwrap(),
+        )
+        .unwrap();
+        assert!(leaf
+            .verify_signature(
+                &mutated,
+                0,
+                op.public_key.parse().unwrap(),
+                signed.inputs[0]
+                    .tap_script_sigs
+                    .values()
+                    .find(|s| s.sighash_type == TapSighashType::All)
+                    .unwrap()
+            )
+            .is_err());
+    }
+}
+fn extended_package() -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    use crate::sale_package::PackageDeclarationV1;
+    let (wallet, mut req, assets) = package();
+    let parent = decode(&req.entries[0].psbt);
+    let mut middle = decode(&req.entries[1].psbt);
+    middle.unsigned_tx.output[0] = parent.unsigned_tx.output[0].clone();
+    let mut middle_entry = req.entries[1].clone();
+    middle_entry.id = "middle".into();
+    middle_entry.psbt = encode(&middle);
+    middle_entry.sale.as_mut().unwrap().action = "move-into-sale-script".into();
+    middle_entry.sale.as_mut().unwrap().payout = None;
+    for entry in req.entries.iter_mut().skip(1) {
+        let mut child = decode(&entry.psbt);
+        child.unsigned_tx.input[0].previous_output =
+            OutPoint::new(middle.unsigned_tx.compute_txid(), 0);
+        child.inputs[0].non_witness_utxo = Some(middle.unsigned_tx.clone());
+        child.inputs[0].witness_utxo = Some(middle.unsigned_tx.output[0].clone());
+        if entry.id == "sale" {
+            let mut foreign = child.inputs[1].non_witness_utxo.take().unwrap();
+            foreign.input[0].previous_output.vout += 30;
+            child.unsigned_tx.input[1].previous_output = OutPoint::new(foreign.compute_txid(), 0);
+            child.inputs[1].witness_utxo = Some(foreign.output[0].clone());
+            child.inputs[1].non_witness_utxo = Some(foreign);
+        }
+        entry.psbt = encode(&child);
+    }
+    req.entries.insert(1, middle_entry);
+    for (i, e) in req.entries.iter_mut().enumerate() {
+        let s = e.sale.as_mut().unwrap();
+        s.parent_entry_id = None;
+        s.package = Some(PackageDeclarationV1 {
+            parents: match i {
+                0 => vec![],
+                1 => vec!["parent".into()],
+                _ => vec!["middle".into()],
+            },
+            alternatives: match i {
+                2 => vec!["recovery".into()],
+                3 => vec!["sale".into()],
+                _ => vec![],
+            },
+        });
+    }
+    (wallet, req, assets)
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn exact_multigeneration_package_propagates_postage_and_declared_alternatives() {
+    let (mut wallet, mut req, assets) = extended_package();
+    let review = authorize(&mut wallet, &mut req, assets);
+    assert_eq!(review.entries.len(), 4);
+    for (i, e) in review.entries.iter().enumerate() {
+        assert_eq!(e.action.package.as_ref().unwrap().depth, [0, 1, 2, 2][i]);
+        assert_eq!(
+            e.action.package.as_ref().unwrap().relay_status,
+            "not-established-by-signatures"
+        );
+        assert_eq!(e.action.inscriptions.len(), 2);
+        assert_eq!(e.action.inscriptions[1].destination_offset, 7);
+    }
+    assert_eq!(
+        review.entries[2].action.mutually_exclusive_with,
+        vec!["recovery"]
+    );
+    let results = wallet.sign_psbt_batch(&req).unwrap();
+    assert_eq!(results.len(), 4);
+    for (i, result) in results.iter().enumerate().skip(1) {
+        for op in req.entries[i]
+            .sale
+            .as_ref()
+            .unwrap()
+            .script_operations
+            .as_ref()
+            .unwrap()
+        {
+            independent_verify(&decode(&result.psbt), op);
+        }
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn package_edges_and_conflicts_come_from_bytes_not_site_labels() {
+    for mutation in 0..9 {
+        let (mut wallet, mut req, assets) = extended_package();
+        match mutation {
+            0 => {
+                req.entries[2]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .package
+                    .as_mut()
+                    .unwrap()
+                    .parents = vec!["parent".into()];
+            }
+            1 => {
+                req.entries[2]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .package
+                    .as_mut()
+                    .unwrap()
+                    .alternatives
+                    .clear();
+            }
+            2 => {
+                req.entries[2]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .package
+                    .as_mut()
+                    .unwrap()
+                    .parents
+                    .push("middle".into());
+            }
+            3 => {
+                req.entries.swap(0, 1);
+            }
+            4 => {
+                req.entries[1].sale.as_mut().unwrap().parent_entry_id = Some("parent".into());
+            }
+            5 => {
+                req.entries[2].sale.as_mut().unwrap().package = None;
+            }
+            6 => {
+                req.entries[3].psbt = req.entries[2].psbt.clone();
+            }
+            7 => {
+                let mut p = decode(&req.entries[2].psbt);
+                p.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(19_999);
+                req.entries[2].psbt = encode(&p);
+            }
+            _ => {
+                req.entries[1]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .package
+                    .as_mut()
+                    .unwrap()
+                    .alternatives
+                    .push("sale".into());
+            }
+        }
+        if wallet.capture_sale_review(&req).is_err() {
+            continue;
+        }
+        let proof = resolved(&mut wallet, &req, assets);
+        assert!(
+            wallet.apply_sale_review(proof).is_err(),
+            "mutation {mutation}"
+        );
+    }
+}
+
+fn offer_package(counter: bool) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    offer_package_with_recovery(counter, None)
+}
+fn offer_package_with_recovery(
+    counter: bool,
+    custom_recovery: Option<&str>,
+) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    use crate::generic_offer::OfferDeclarationV1;
+    use crate::sale_package::PackageDeclarationV1;
+    use bdk_wallet::miniscript::{Miniscript, Tap};
+    let (mut wallet, p, foreign) = setup(AddressScheme::Unified);
+    ready_utxos(&mut wallet);
+    let keys: Vec<_> = (0..3)
+        .map(|i| XOnlyPublicKey::from_str(&wallet.get_taproot_public_key(i).unwrap()).unwrap())
+        .collect();
+    let expiry = wallet.chain_tip_height() + 3;
+    let accept_script = format!("multi_a(2,{},{},{})", keys[0], keys[1], keys[2])
+        .parse::<Miniscript<XOnlyPublicKey, Tap>>()
+        .unwrap()
+        .encode();
+    let recovery_text = custom_recovery.map_or_else(
+        || format!("and_v(v:after({expiry}),pk({}))", keys[2]),
+        |s| {
+            s.replace("EXPIRY", &expiry.to_string())
+                .replace("K0", &keys[0].to_string())
+                .replace("K2", &keys[2].to_string())
+        },
+    );
+    let recovery_script = recovery_text
+        .parse::<Miniscript<XOnlyPublicKey, Tap>>()
+        .unwrap()
+        .encode();
+    let tree = TaprootBuilder::new()
+        .add_leaf(1, accept_script.clone())
+        .unwrap()
+        .add_leaf(1, recovery_script.clone())
+        .unwrap()
+        .finalize(&Secp256k1::new(), keys[0])
+        .unwrap();
+    let mut funding = Psbt::from_unsigned_tx(Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![p.unsigned_tx.input[1].clone()],
+        output: vec![TxOut {
+            value: Amount::from_sat(19_000),
+            script_pubkey: ScriptBuf::new_p2tr_tweaked(tree.output_key()),
+        }],
+    })
+    .unwrap();
+    funding.inputs[0] = p.inputs[1].clone();
+    let outpoint = OutPoint::new(funding.unsigned_tx.compute_txid(), 0);
+    let mut acceptance = Psbt::from_unsigned_tx(Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: OutPoint::new(foreign.compute_txid(), 0),
+                ..Default::default()
+            },
+            TxIn {
+                previous_output: outpoint,
+                ..Default::default()
+            },
+        ],
+        output: vec![
+            TxOut {
+                value: Amount::from_sat(20_000),
+                script_pubkey: wallet.peek_taproot_address(4).script_pubkey(),
+            },
+            TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: foreign.output[0].script_pubkey.clone(),
+            },
+            TxOut {
+                value: Amount::from_sat(8_000),
+                script_pubkey: wallet.peek_taproot_address(5).script_pubkey(),
+            },
+        ],
+    })
+    .unwrap();
+    acceptance.inputs[0].non_witness_utxo = Some(foreign.clone());
+    acceptance.inputs[0].witness_utxo = Some(foreign.output[0].clone());
+    let mut recovery = Psbt::from_unsigned_tx(Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::from_consensus(expiry),
+        input: vec![TxIn {
+            previous_output: outpoint,
+            sequence: bitcoin::Sequence::ENABLE_LOCKTIME_NO_RBF,
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(18_000),
+            script_pubkey: wallet.peek_taproot_address(6).script_pubkey(),
+        }],
+    })
+    .unwrap();
+    for (tx, k) in [(&mut acceptance, 1), (&mut recovery, 0)] {
+        tx.inputs[k].non_witness_utxo = Some(funding.unsigned_tx.clone());
+        tx.inputs[k].witness_utxo = Some(funding.unsigned_tx.output[0].clone());
+        tx.inputs[k].tap_internal_key = Some(keys[0]);
+        tx.inputs[k].tap_merkle_root = tree.merkle_root();
+        for script in [&accept_script, &recovery_script] {
+            tx.inputs[k].tap_scripts.insert(
+                tree.control_block(&(script.clone(), LeafVersion::TapScript))
+                    .unwrap(),
+                (script.clone(), LeafVersion::TapScript),
+            );
+        }
+    }
+    let assets = vec![asset(8, OutPoint::new(foreign.compute_txid(), 0), 7)];
+    let ids = assets.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+    let terms = OfferDeclarationV1 {
+        funding_outpoint: outpoint.to_string(),
+        funding_sats: 19_000,
+        inscription_ids: ids.clone(),
+        consideration_sats: 10_000,
+        payment_script: foreign.output[0].script_pubkey.to_hex_string(),
+        payment_output_index: 1,
+        approval_expires_at_height: expiry,
+        acceptance_entry_id: "accept".into(),
+        recovery_entry_id: "refund".into(),
+        counter_to_entry_id: None,
+    };
+    let operation = |k: usize, leaf: &ScriptBuf, index: usize| SaleScriptOperationV1 {
+        input_index: index,
+        public_key: keys[k].to_string(),
+        leaf_hash: TapLeafHash::from_script(leaf, LeafVersion::TapScript).to_string(),
+        key_form: "raw".into(),
+        sighash: 1,
+        derivation_path: None,
+    };
+    let mut entries = Vec::new();
+    for (id, action, tx, indices, script_ops, assets, max) in [
+        ("fund", "fund-offer", &funding, vec![0], None, vec![], 1000),
+        (
+            "accept",
+            "accept-offer",
+            &acceptance,
+            vec![1],
+            Some(vec![
+                operation(0, &accept_script, 1),
+                operation(1, &accept_script, 1),
+            ]),
+            ids,
+            11_000,
+        ),
+        (
+            "refund",
+            "recover-funds",
+            &recovery,
+            vec![0],
+            Some(vec![operation(2, &recovery_script, 0)]),
+            vec![],
+            1000,
+        ),
+    ] {
+        let mut declaration = declaration(assets);
+        declaration.action = action.into();
+        declaration.payout = None;
+        declaration.max_cardinal_contribution_sats = max;
+        declaration.script_operations = script_ops;
+        declaration.offer = Some(terms.clone());
+        declaration.package = Some(PackageDeclarationV1 {
+            parents: if id == "fund" {
+                vec![]
+            } else {
+                vec!["fund".into()]
+            },
+            alternatives: if id == "fund" {
+                vec![]
+            } else {
+                vec![if id == "accept" { "refund" } else { "accept" }.into()]
+            },
+        });
+        let mut e = entry(id, tx, declaration);
+        e.options.sign_inputs = Some(indices);
+        e.options.finalize = true;
+        entries.push(e);
+    }
+    if counter {
+        let mut e = entries[1].clone();
+        e.id = "counter".into();
+        let mut tx = decode(&e.psbt);
+        tx.unsigned_tx.output[1].value = Amount::from_sat(11_000);
+        tx.unsigned_tx.output[2].value = Amount::from_sat(7_000);
+        e.psbt = encode(&tx);
+        let s = e.sale.as_mut().unwrap();
+        s.action = "authorize-counter".into();
+        s.max_cardinal_contribution_sats = 12_000;
+        let t = s.offer.as_mut().unwrap();
+        t.acceptance_entry_id = "counter".into();
+        t.counter_to_entry_id = Some("accept".into());
+        t.consideration_sats = 11_000;
+        s.package.as_mut().unwrap().alternatives = vec!["accept".into(), "refund".into()];
+        for existing in entries.iter_mut().skip(1) {
+            existing
+                .sale
+                .as_mut()
+                .unwrap()
+                .package
+                .as_mut()
+                .unwrap()
+                .alternatives
+                .push("counter".into());
+        }
+        entries.push(e);
+    }
+    (
+        wallet,
+        PsbtBatchRequestV1 {
+            version: 1,
+            entries,
+            review: None,
+        },
+        assets,
+    )
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn verified_funding_acceptance_counter_and_script_enforced_refund_use_exact_terms() {
+    for counter in [false, true] {
+        let (mut wallet, mut req, assets) = offer_package(counter);
+        let review = authorize(&mut wallet, &mut req, assets);
+        assert_eq!(review.entries[0].action.cardinal_contribution_sats, 1000);
+        assert_eq!(review.entries[1].action.cardinal_contribution_sats, 11_000);
+        assert_eq!(review.entries[2].action.cardinal_contribution_sats, 1000);
+        assert_eq!(
+            review.entries[1]
+                .action
+                .offer
+                .as_ref()
+                .unwrap()
+                .consideration_sats,
+            10_000
+        );
+        assert_eq!(
+            review.entries[2]
+                .action
+                .offer
+                .as_ref()
+                .unwrap()
+                .payment_address,
+            None
+        );
+        assert_eq!(
+            review.entries[1].action.inscriptions[0].destination_offset,
+            7
+        );
+        if counter {
+            assert_eq!(
+                review.entries[3]
+                    .action
+                    .offer
+                    .as_ref()
+                    .unwrap()
+                    .counter_to_entry_id
+                    .as_deref(),
+                Some("accept")
+            );
+        }
+        let results = wallet.sign_psbt_batch(&req).unwrap();
+        assert_eq!(results.len(), if counter { 4 } else { 3 });
+        for (i, result) in results.iter().enumerate().skip(1) {
+            for op in req.entries[i]
+                .sale
+                .as_ref()
+                .unwrap()
+                .script_operations
+                .as_ref()
+                .unwrap()
+            {
+                independent_verify(&decode(&result.psbt), op);
+            }
+        }
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn offer_claims_wrong_terms_missing_recovery_expiry_and_mutability_are_refused() {
+    for mutation in 0..13 {
+        let (mut wallet, mut req, assets) = offer_package(true);
+        match mutation {
+            0 => {
+                req.entries[0]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .offer
+                    .as_mut()
+                    .unwrap()
+                    .funding_sats += 1;
+            }
+            1 => {
+                req.entries[1]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .offer
+                    .as_mut()
+                    .unwrap()
+                    .consideration_sats += 1;
+            }
+            2 => {
+                req.entries[1]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .offer
+                    .as_mut()
+                    .unwrap()
+                    .payment_output_index = 0;
+            }
+            3 => req.entries[1]
+                .sale
+                .as_mut()
+                .unwrap()
+                .inscription_ids
+                .clear(),
+            4 => {
+                req.entries[1]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .offer
+                    .as_mut()
+                    .unwrap()
+                    .approval_expires_at_height = wallet.chain_tip_height();
+            }
+            5 => {
+                req.entries[1]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .offer
+                    .as_mut()
+                    .unwrap()
+                    .recovery_entry_id = "absent".into();
+            }
+            6 => {
+                let mut p = decode(&req.entries[2].psbt);
+                p.unsigned_tx.lock_time = bitcoin::absolute::LockTime::ZERO;
+                req.entries[2].psbt = encode(&p);
+            }
+            7 => {
+                let mut p = decode(&req.entries[2].psbt);
+                p.unsigned_tx.output[0].script_pubkey =
+                    decode(&req.entries[1].psbt).unsigned_tx.output[1]
+                        .script_pubkey
+                        .clone();
+                req.entries[2].psbt = encode(&p);
+            }
+            8 => {
+                req.entries[3]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .offer
+                    .as_mut()
+                    .unwrap()
+                    .counter_to_entry_id = None;
+            }
+            9 => {
+                req.entries[3]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .offer
+                    .as_mut()
+                    .unwrap()
+                    .consideration_sats = 10_000;
+            }
+            10 => {
+                req.entries[1]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .script_operations
+                    .as_mut()
+                    .unwrap()[1]
+                    .sighash = 0x83;
+            }
+            11 => req.entries[0].sale.as_mut().unwrap().offer = None,
+            _ => {
+                let mut p = decode(&req.entries[1].psbt);
+                p.unsigned_tx.output[0].value = Amount::from_sat(19_999);
+                p.unsigned_tx.output[2].value = Amount::from_sat(8_001);
+                req.entries[1].psbt = encode(&p);
+            }
+        }
+        if wallet.capture_sale_review(&req).is_err() {
+            continue;
+        }
+        let proof = resolved(&mut wallet, &req, assets);
+        assert!(
+            wallet.apply_sale_review(proof).is_err(),
+            "mutation {mutation}"
+        );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn later_observed_chain_height_cannot_revive_expired_offer_approval() {
+    let (mut wallet, mut req, assets) = offer_package(false);
+    let mut proof = resolved(&mut wallet, &req, assets.clone());
+    proof.resolved_height = req.entries[0]
+        .sale
+        .as_ref()
+        .unwrap()
+        .offer
+        .as_ref()
+        .unwrap()
+        .approval_expires_at_height;
+    assert!(wallet.apply_sale_review(proof).is_err());
+    authorize(&mut wallet, &mut req, assets);
+    wallet
+        .sale_reviews
+        .values_mut()
+        .next()
+        .unwrap()
+        .resolved_height = req.entries[0]
+        .sale
+        .as_ref()
+        .unwrap()
+        .offer
+        .as_ref()
+        .unwrap()
+        .approval_expires_at_height;
+    assert!(wallet.sign_psbt_batch(&req).is_err());
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn hidden_funding_branches_never_establish_recoverable_offer_control() {
+    let (mut wallet, mut req, assets) = offer_package(false);
+    for entry in req.entries.iter_mut().skip(1) {
+        let mut psbt = decode(&entry.psbt);
+        let k = usize::from(entry.id == "accept");
+        let hash = entry
+            .sale
+            .as_ref()
+            .unwrap()
+            .script_operations
+            .as_ref()
+            .unwrap()[0]
+            .leaf_hash
+            .clone();
+        psbt.inputs[k].tap_scripts.retain(|_, (script, version)| {
+            TapLeafHash::from_script(script, *version).to_string() == hash
+        });
+        entry.psbt = encode(&psbt);
+    }
+    let proof = resolved(&mut wallet, &req, assets);
+    assert!(wallet.apply_sale_review(proof).is_err());
+}
+
+fn multiple_leaf_sale() -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    use bdk_wallet::miniscript::{Miniscript, Tap};
+    let (wallet, mut req, mut assets) = conditional_sale("pk(K0)", &[1], false);
+    let key = XOnlyPublicKey::from_str(&wallet.get_taproot_public_key(0).unwrap()).unwrap();
+    let scripts = [format!("pk({key})"), format!("and_v(v:after(1),pk({key}))")].map(|s| {
+        s.parse::<Miniscript<XOnlyPublicKey, Tap>>()
+            .unwrap()
+            .encode()
+    });
+    let tree = TaprootBuilder::new()
+        .add_leaf(1, scripts[0].clone())
+        .unwrap()
+        .add_leaf(1, scripts[1].clone())
+        .unwrap()
+        .finalize(&Secp256k1::new(), key)
+        .unwrap();
+    let mut p = decode(&req.entries[0].psbt);
+    let mut prior = p.inputs[0].non_witness_utxo.take().unwrap();
+    prior.output[0].script_pubkey = ScriptBuf::new_p2tr_tweaked(tree.output_key());
+    let outpoint = OutPoint::new(prior.compute_txid(), 0);
+    p.unsigned_tx.input[0].previous_output = outpoint;
+    p.inputs[0].witness_utxo = Some(prior.output[0].clone());
+    p.inputs[0].non_witness_utxo = Some(prior);
+    p.inputs[0].tap_merkle_root = tree.merkle_root();
+    p.inputs[0].tap_scripts.clear();
+    let hashes = scripts
+        .iter()
+        .map(|s| TapLeafHash::from_script(s, LeafVersion::TapScript))
+        .collect::<Vec<_>>();
+    for script in scripts {
+        p.inputs[0].tap_scripts.insert(
+            tree.control_block(&(script.clone(), LeafVersion::TapScript))
+                .unwrap(),
+            (script, LeafVersion::TapScript),
+        );
+    }
+    if let WalletKind::Seed { master_xprv } = &wallet.kind {
+        p.inputs[0].tap_key_origins.insert(
+            key,
+            (
+                hashes.clone(),
+                (
+                    master_xprv.fingerprint(&Secp256k1::new()),
+                    "m/86'/1'/0'/0/0".parse().unwrap(),
+                ),
+            ),
+        );
+    }
+    req.entries[0].sale.as_mut().unwrap().script_operations = Some(
+        hashes
+            .iter()
+            .map(|h| SaleScriptOperationV1 {
+                input_index: 0,
+                public_key: key.to_string(),
+                leaf_hash: h.to_string(),
+                key_form: "raw".into(),
+                sighash: 1,
+                derivation_path: None,
+            })
+            .collect(),
+    );
+    req.entries[0].psbt = encode(&p);
+    for asset in &mut assets {
+        asset.satpoint.outpoint = outpoint;
+    }
+    (wallet, req, assets)
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn distinct_leaf_operations_keep_identity_and_refuse_ambiguous_finalization_or_cross_leaf_bindings()
+{
+    let (mut wallet, mut req, assets) = multiple_leaf_sale();
+    authorize(&mut wallet, &mut req, assets);
+    let results = wallet.sign_psbt_batch(&req).unwrap();
+    let signed = decode(&results[0].psbt);
+    assert_eq!(signed.inputs[0].tap_script_sigs.len(), 2);
+    assert!(signed.inputs[0].final_script_witness.is_none());
+    for op in req.entries[0]
+        .sale
+        .as_ref()
+        .unwrap()
+        .script_operations
+        .as_ref()
+        .unwrap()
+    {
+        independent_verify(&signed, op);
+    }
+    for mutation in 0..3 {
+        let (mut wallet, mut req, assets) = multiple_leaf_sale();
+        match mutation {
+            0 => req.entries[0].options.finalize = true,
+            1 => {
+                req.entries[0]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .script_operations
+                    .as_mut()
+                    .unwrap()[0]
+                    .sighash = 0x83;
+            }
+            _ => {
+                let op = req.entries[0]
+                    .sale
+                    .as_ref()
+                    .unwrap()
+                    .script_operations
+                    .as_ref()
+                    .unwrap()[0]
+                    .clone();
+                req.entries[0]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .script_operations
+                    .as_mut()
+                    .unwrap()
+                    .push(op);
+            }
+        }
+        if wallet.capture_sale_review(&req).is_err() {
+            continue;
+        }
+        let proof = resolved(&mut wallet, &req, assets);
+        assert!(wallet.apply_sale_review(proof).is_err());
+    }
+}
+fn standalone_refund() -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    let (wallet, mut request, _) = offer_package(false);
+    let mut refund = request.entries.remove(2);
+    let sale = refund.sale.as_mut().unwrap();
+    sale.package.as_mut().unwrap().parents.clear();
+    sale.package.as_mut().unwrap().alternatives.clear();
+    sale.offer.as_mut().unwrap().approval_expires_at_height = wallet.chain_tip_height();
+    (
+        wallet,
+        PsbtBatchRequestV1 {
+            version: 1,
+            entries: vec![refund],
+            review: None,
+        },
+        vec![],
+    )
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn refund_of_confirmed_funding_does_not_require_reviving_expired_acceptance() {
+    let (mut wallet, mut req, assets) = standalone_refund();
+    let review = authorize(&mut wallet, &mut req, assets);
+    assert_eq!(review.entries.len(), 1);
+    assert_eq!(review.entries[0].action.action, "recover-funds");
+    let signed = wallet.sign_psbt_batch(&req).unwrap();
+    assert!(decode(&signed[0].psbt).inputs[0]
+        .final_script_witness
+        .is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "Explicit synthetic milestone-4 contract vector export; fresh output required"]
+fn export_generic_package_contract_vectors() {
+    let output = std::env::var("ZINC_GENERIC_FIXTURE_OUTPUT").expect("fresh output path required");
+    let mut fixtures = vec![
+        extended_package(),
+        offer_package(false),
+        offer_package(true),
+        conditional_sale("multi_a(2,K0,K1,K2)", &[1], false),
+        conditional_sale("multi_a(2,K0,K1,K2)", &[1, 1], true),
+        conditional_sale("and_v(v:pk(K0),multi_a(1,K1,K2))", &[1, 3], true),
+        conditional_sale("and_v(v:pk(K0),multi_a(1,K1,K2))", &[1, 0x81], true),
+        multiple_leaf_sale(),
+    ];
+    let hash = bitcoin::hashes::sha256::Hash::hash(&[0x50; 32]);
+    let (wallet, mut req, assets) = conditional_sale(
+        &format!("and_v(v:sha256({hash}),and_v(v:after(123),pk(K0)))"),
+        &[1],
+        true,
+    );
+    let mut p = decode(&req.entries[0].psbt);
+    p.inputs[0].sha256_preimages.insert(hash, vec![0x50; 32]);
+    p.unsigned_tx.lock_time = bitcoin::absolute::LockTime::from_consensus(123);
+    p.unsigned_tx.input[0].sequence = bitcoin::Sequence::ENABLE_LOCKTIME_NO_RBF;
+    req.entries[0].psbt = encode(&p);
+    fixtures.push((wallet, req, assets));
+    let (wallet, mut req, assets) = conditional_sale("and_v(v:older(5),pk(K0))", &[1], true);
+    let mut p = decode(&req.entries[0].psbt);
+    p.unsigned_tx.input[0].sequence = bitcoin::Sequence(5);
+    req.entries[0].psbt = encode(&p);
+    fixtures.push((wallet, req, assets));
+    fixtures.push(standalone_refund());
+    let mut vectors = Vec::new();
+    for (mut wallet, mut request, assets) in fixtures {
+        let review = authorize(&mut wallet, &mut request, assets);
+        let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+        let signed = wallet.sign_psbt_batch(&request).unwrap();
+        let analyses = review
+            .entries
+            .iter()
+            .map(|e| {
+                let mut a = serde_json::to_value(&e.analysis).unwrap();
+                a["action_semantics"] = serde_json::to_value(&e.action).unwrap();
+                a
+            })
+            .collect::<Vec<_>>();
+        vectors.push(
+            serde_json::json!({"request":request,"analyses":analyses,"plan":plan,"signed":signed}),
+        );
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .unwrap();
+    file.write_all(serde_json::to_string_pretty(&vectors).unwrap().as_bytes())
+        .unwrap();
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn offer_refund_must_be_satisfiable_even_when_not_requesting_finalization() {
+    let hash = bitcoin::hashes::sha256::Hash::hash(&[0x41; 32]);
+    for condition in [
+        format!("and_v(v:after(EXPIRY),and_v(v:sha256({hash}),pk(K2)))"),
+        "and_v(v:after(EXPIRY),multi_a(2,K0,K2))".into(),
+    ] {
+        let (mut wallet, mut req, assets) = offer_package_with_recovery(false, Some(&condition));
+        req.entries[2].options.finalize = false;
+        let proof = resolved(&mut wallet, &req, assets);
+        assert!(wallet.apply_sale_review(proof).is_err());
+    }
+    let (mut wallet, mut req, assets) = offer_package(false);
+    req.entries[2].options.finalize = false;
+    authorize(&mut wallet, &mut req, assets);
+    let results = wallet.sign_psbt_batch(&req).unwrap();
+    assert!(decode(&results[2].psbt).inputs[0]
+        .final_script_witness
+        .is_none());
 }

@@ -7,8 +7,9 @@ base64 PSBTs, exact per-entry options and optional descriptor key/path/address
 constraints. `preflight_psbt_batch_plan` returns the actual selected keys,
 paths, addresses, amounts, sighashes and review binding. Attach that binding
 before `sign_psbt_batch`; a changed request or wallet state is refused. Every
-entry is preflighted before key access. Selected wallet signatures are strictly
-ALL/DEFAULT; foreign partial input records remain unchanged. These APIs return
+entry is preflighted before key access. Ordinary descriptor-key signatures are strictly
+ALL/DEFAULT; the separately verified script/package subset below has explicit
+per-key rules. Foreign partial input records remain unchanged. These APIs return
 signatures only and never submit a transaction or retry signing.
 
 WASM exposes `preflightPsbtBatch`, `signPsbtBatch`, `getDappUtxos`,
@@ -31,7 +32,8 @@ grant, profile, account, network, request and review state.
 
 This slice supports software descriptor key spends, PSBT v0, transaction
 versions 1/2 and confirmed foreign parents. It does not authorize seller partial
-signing, generic scripts, unconfirmed packages or hardware batch signing.
+signing or hardware batch signing. The verified sale/offer/package path below
+has its own narrower script and ancestry rules.
 
 ## Message proofs (unreleased)
 
@@ -246,8 +248,14 @@ configured Esplora and Ord sources before retaining a non-deserializable authori
 The review binds the complete request and current wallet/account/chain state.
 No caller label, supplied parent or key origin creates that authority.
 
-The initial script model admits exact single CHECKSIG and mandatory two-key AND
-leaves only. Explicit operations select the key, leaf, key form and sighash.
+The qualified Taproot script subset uses the existing Rust Miniscript parser and
+satisfier: single CHECKSIG, mandatory key conjunctions, `multi_a` thresholds up
+to eight distinct keys, and conjunctions with SHA256, CLTV or CSV conditions.
+Only those reviewed AST forms are admitted; arbitrary branches, envelopes,
+CODESEPARATOR, OP_SUCCESS and unqualified leaf versions remain refused. Explicit
+operations select input, key, path, leaf, key form and sighash. Distinct leaf
+operations may remain partially signed; multiple selected leaves cannot be
+finalized ambiguously. An incomplete threshold is never called finalized.
 Raw active-account keys and BIP86-tweaked keys are verified by bounded derivation;
 only key families in the active signing layout are searched. Origins must match
 when supplied. Missing origins search indices 0–19 of external/internal chains;
@@ -257,22 +265,36 @@ accounts and identity branches are excluded. Signers do not fall back to a key
 path, sign other leaves or expose private keys. Temporary signer keypairs are
 erased on drop, subject to normal process/compiler memory-copy limitations.
 
-Protected-asset `0x83` is refused as `signing.commitment_insufficient` unless a
+Protected SINGLE, ALL|ANYONECANPAY and SINGLE|ANYONECANPAY operations are refused
+as `signing.commitment_insufficient` unless a
 recognized condition on the same input and leaf requires a distinct wallet key
 using ALL/DEFAULT. Both operations must be explicitly selected and are released
 together. Input-wide sighash metadata must be absent for mixed modes. A foreign
 coordinator or an additional removable wallet input cannot supply that guarantee.
 A fixed payout alone does not preserve postage in later completions.
 
-One stable SegWit parent may feed a sale and mutually exclusive recovery
-alternative. Core authenticates original assets, propagates exact offsets and
-requires full postage preservation. Transfer into a custom output additionally
-requires a verified single leaf with owned internal and leaf keys; hidden sibling
-branches are refused. Recovery sends the named assets into owned Ordinals
-outputs. Rune- or rare-sat-bearing roots currently require additional asset
-authorization and are refused by this slice. Broader scripts, packages and hardware
-signing remain outside this capability. Signing never broadcasts or proves that
-an item has been listed, sold or recovered.
+Explicit package declarations support at most eight exact transactions and
+four ancestor edges of depth, including multiple parents and expressly mutually
+exclusive branches. Edges come from transaction bytes/outpoints, every ancestor
+has a stable SegWit txid, and roots are authenticated confirmed/unspent outputs.
+Core propagates complete asset offsets and preserves whole postage. Funding a
+custom output requires every committed branch to be disclosed and owned by the
+current account, including its internal key; opaque sibling hashes are refused.
+Graph/signature validity never establishes relay or v3/TRUC policy acceptance.
+Transaction versions 1/2 and PSBT v0 are the enabled subset; v3 remains refused.
+
+Verified exact offer funding, acceptance, different-price counters and refund
+reviews require the actual funding/payment/asset legs and an explicit recovery
+transaction. A CLTV refund condition is checked separately from the observed-
+height approval cutoff: released Bitcoin signatures do not expire. Offer asset
+receipts must reach owned Ordinals outputs with full source postage. Future
+completions are not authorized by a declared price, counter label or co-signer.
+Only ALL/DEFAULT is enabled for offer operations in this slice.
+
+Rune- or rare-sat-bearing roots still require additional asset authorization
+and are refused. Hardware signing remains outside this capability. Signing
+never broadcasts or proves listing, sale, refund, relay or settlement. Exact
+bounds and compatibility limits are in [GENERIC_SIGNING.md](GENERIC_SIGNING.md).
 
 This implementation is still undergoing native/WASM and application qualification.
 No release or all-platform runtime qualification is implied by these APIs.
