@@ -4338,16 +4338,103 @@ impl ZincWasmWallet {
         if request_json.len() > 32_768 {
             return Err(JsValue::from_str("message.invalid_request"));
         }
-        let request: crate::message_signing::SimpleMessageRequestV1 =
+        let request: crate::message_signing::Bip322MessageRequestV1 =
             serde_json::from_str(request_json)
                 .map_err(|_| JsValue::from_str("message.invalid_request"))?;
         let inner = self
             .inner
             .try_borrow()
             .map_err(|_| JsValue::from_str("Wallet busy (sign_message_proof)"))?;
-        inner
-            .sign_message_simple(&request)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        match &request {
+            crate::message_signing::Bip322MessageRequestV1::Simple(request) => {
+                inner.sign_message_simple(request)
+            }
+            crate::message_signing::Bip322MessageRequestV1::Full(request) => {
+                inner.sign_message_full(request)
+            }
+        }
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Prepare explicit disclosure facts without holding a wallet or wrapper
+    /// borrow across backend work. No secret material enters the future.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareMessageFundsProof)]
+    pub fn prepare_message_funds_proof(
+        &self,
+        request_json: &str,
+        esplora_url: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.message_funds_future(request_json, esplora_url, false)
+    }
+
+    /// Repeat the fresh UTXO observation after consent and before signing.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = signMessageFundsProof)]
+    pub fn sign_message_funds_proof(
+        &self,
+        request_json: &str,
+        esplora_url: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.message_funds_future(request_json, esplora_url, true)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn message_funds_future(
+        &self,
+        request_json: &str,
+        esplora_url: String,
+        sign: bool,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        if request_json.len() > 32_768 {
+            return Err(JsValue::from_str("message.invalid_request"));
+        }
+        let request: crate::message_signing::full::FullMessageRequestV1 =
+            serde_json::from_str(request_json)
+                .map_err(|_| JsValue::from_str("message.invalid_request"))?;
+        let capture = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (message_funds_proof)"))?
+            .capture_message_funds(&request)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            // A lock may occur before this future is first polled. Check that
+            // capture too, before registering a new cancellable read operation.
+            let current = {
+                let wallet = inner
+                    .try_borrow()
+                    .map_err(|_| JsValue::from_str("Wallet busy (message_funds_proof)"))?;
+                capture.is_current(&wallet)
+            };
+            if !current {
+                return Err(JsValue::from_str("message.funds_spent_or_stale"));
+            }
+            let resolved = reads
+                .run(capture.resolve(&esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("message.funds_spent_or_stale"))?
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            let wallet = inner
+                .try_borrow()
+                .map_err(|_| JsValue::from_str("Wallet busy (message_funds_proof)"))?;
+            if sign {
+                wallet
+                    .sign_message_funds_observed(&request, resolved, &esplora_url)
+                    .map(JsValue::from)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))
+            } else {
+                wallet
+                    .validate_message_funds_observed(&request, &resolved, &esplora_url)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                serde_json::to_string(resolved.observation())
+                    .map(JsValue::from)
+                    .map_err(|_| JsValue::from_str("message.invalid_proof"))
+            }
+        }))
     }
 
     /// Sign a legacy recoverable ECDSA message.

@@ -39,7 +39,12 @@ remain unspent, that the wallet disclosed all holdings, or that funds are reserv
 bytes, amounts, scripts, confirmation block and unspent state through the existing
 paced Esplora client. It requires the expected genesis, a stable observed tip and
 a bounded observation interval. `sign_message_funds` repeats that observation
-immediately before private-key access. Backend failure, spent outputs, altered
+immediately before private-key access. The opaque capture/resolve/consume API lets
+shells release their wallet guard during backend work, then rejects changed
+request/account/generation/backend context before consuming the observation.
+WASM entrypoints return owned promises so locking can erase the live wallet
+while reads are pending; no wrapper borrow is held across those reads.
+Backend failure, spent outputs, altered
 prevouts, unconfirmed funds, an inconsistent confirmation block or a changed tip
 refuse signing. This is an observation under the configured backend trust model;
 outputs can be spent after it. A verifier must consult its own current UTXO set.

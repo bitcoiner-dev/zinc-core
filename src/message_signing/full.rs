@@ -171,6 +171,7 @@ pub struct FundsProofCapture {
     network: bitcoin::Network,
     identity: String,
     generation: u64,
+    account_generation: u64,
     selected: Vec<DisclosedOutputV1>,
 }
 
@@ -186,6 +187,12 @@ impl ResolvedFundsProof {
     }
 }
 impl FundsProofCapture {
+    pub(crate) fn is_current(&self, wallet: &crate::builder::ZincWallet) -> bool {
+        self.network == wallet.network()
+            && self.identity == wallet.current_state_identity()
+            && self.generation == wallet.dapp_read_generation
+            && self.account_generation == wallet.account_generation
+    }
     pub async fn resolve(self, esplora_url: &str) -> Result<ResolvedFundsProof, Error> {
         let observation =
             resolve_funds_observation(self.network, self.selected.clone(), esplora_url).await?;
@@ -303,6 +310,7 @@ impl crate::builder::ZincWallet {
             network: self.network(),
             identity: self.current_state_identity(),
             generation: self.dapp_read_generation,
+            account_generation: self.account_generation,
             selected,
         })
     }
@@ -327,12 +335,20 @@ impl crate::builder::ZincWallet {
         resolved: ResolvedFundsProof,
         esplora_url: &str,
     ) -> Result<String, Error> {
+        self.validate_message_funds_observed(request, &resolved, esplora_url)?;
+        self.sign_message_funds_offline(request)
+    }
+
+    pub fn validate_message_funds_observed(
+        &self,
+        request: &FullMessageRequestV1,
+        resolved: &ResolvedFundsProof,
+        esplora_url: &str,
+    ) -> Result<(), Error> {
         let now = crate::builder::wasm_now_secs();
         let capture = &resolved.capture;
         if capture.request != *request
-            || capture.network != self.network()
-            || capture.identity != self.current_state_identity()
-            || capture.generation != self.dapp_read_generation
+            || !capture.is_current(self)
             || resolved.source != esplora_url.trim_end_matches('/')
             || capture.selected != self.message_funds_selection(request)?
             || resolved.observation.selected_outputs != capture.selected
@@ -343,7 +359,7 @@ impl crate::builder::ZincWallet {
         {
             return Err(Error::FundsSpentOrStale);
         }
-        self.sign_message_funds_offline(request)
+        Ok(())
     }
 
     /// Convenience for callers already owning an immutable wallet. Shells with

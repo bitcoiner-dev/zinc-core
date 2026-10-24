@@ -74,6 +74,15 @@ pub struct SimpleMessageRequestV1 {
     pub format: SimpleProofFormat,
 }
 
+/// Explicit domains only. The schemes remain distinct and no transaction
+/// supplied by a caller can enter this request type.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Bip322MessageRequestV1 {
+    Simple(SimpleMessageRequestV1),
+    Full(full::FullMessageRequestV1),
+}
+
 impl SimpleMessageRequestV1 {
     pub fn validate(&self, network: Network) -> Result<Address, MessageSigningError> {
         if self.version != 1 || self.message.len() > MAX_MESSAGE_BYTES || self.address.len() > 160 {
