@@ -1,11 +1,12 @@
 //! Sealed purchase review from configured chain/indexer observations. Site
 //! captions, images and role labels are never evidence of asset identity.
-use crate::builder::{configured_esplora_client, wasm_now_secs, WalletKind, ZincWallet};
+use crate::builder::{configured_esplora_client, wasm_now_secs, ZincWallet};
 use crate::ordinals::client::ResolvedAssets;
 use crate::ordinals::shield::{
     analyze_psbt_with_context, AnalysisResult, KnownRareSats, KnownRunes, ShieldContext,
 };
 use crate::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
+use crate::review_authority::ReviewAuthority;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::{OutPoint, Psbt, Transaction, Txid};
@@ -97,6 +98,7 @@ pub struct PurchaseReviewV1 {
 // These proof owners intentionally have no public constructor or serde decoder.
 // A caller can request a lookup but cannot manufacture verified asset facts.
 struct PurchaseContext {
+    authority: ReviewAuthority,
     read_generation: u64,
     identity: String,
     account: u64,
@@ -145,8 +147,7 @@ fn identity(wallet: &ZincWallet) -> String {
 }
 fn fresh(wallet: &ZincWallet) -> bool {
     let now = wasm_now_secs();
-    matches!(wallet.kind, WalletKind::Seed { .. })
-        && !wallet.is_syncing
+    !wallet.is_syncing
         && wallet.asset_state_is_current()
         && [
             wallet.chain_observed_at_unix,
@@ -157,6 +158,7 @@ fn fresh(wallet: &ZincWallet) -> bool {
 }
 fn context_current(wallet: &ZincWallet, context: &PurchaseContext) -> bool {
     fresh(wallet)
+        && context.authority.matches(wallet)
         && context.read_generation == wallet.dapp_read_generation
         && context.identity == identity(wallet)
         && context.account == wallet.account_generation()
@@ -170,6 +172,23 @@ impl ZincWallet {
     pub fn capture_purchase_review(
         &mut self,
         entry: &PsbtSigningEntryV1,
+    ) -> Result<PurchaseReviewCapture, String> {
+        self.capture_purchase_review_for_signer(entry, false)
+    }
+
+    /// Capture the same current-source purchase facts for a public hardware
+    /// profile. This does not sign, invoke a device or enable software batches.
+    pub fn capture_external_purchase_review(
+        &mut self,
+        entry: &PsbtSigningEntryV1,
+    ) -> Result<PurchaseReviewCapture, String> {
+        self.capture_purchase_review_for_signer(entry, true)
+    }
+
+    fn capture_purchase_review_for_signer(
+        &mut self,
+        entry: &PsbtSigningEntryV1,
+        external: bool,
     ) -> Result<PurchaseReviewCapture, String> {
         PsbtBatchRequestV1 {
             review: None,
@@ -185,6 +204,8 @@ impl ZincWallet {
         if !fresh(self) {
             return Err("purchase.unavailable".into());
         }
+        let authority =
+            ReviewAuthority::capture(self, external).map_err(|_| "purchase.unavailable")?;
         let bytes = STANDARD
             .decode(&entry.psbt)
             .map_err(|_| "purchase.invalid_request")?;
@@ -213,6 +234,7 @@ impl ZincWallet {
         });
         Ok(PurchaseReviewCapture {
             context: PurchaseContext {
+                authority,
                 read_generation: self.dapp_read_generation,
                 identity: identity(self),
                 account: self.account_generation(),
@@ -756,6 +778,168 @@ mod tests {
             sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
         }
     }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn external_purchase_review_uses_public_profile_without_enabling_hot_signing() {
+        for scheme in [AddressScheme::Unified, AddressScheme::Dual] {
+            let (mut wallet, mut entry, foreign) = fixture(scheme, 2);
+            assert!(wallet.capture_external_purchase_review(&entry).is_err());
+            crate::review_authority::use_hardware_profile(&mut wallet);
+            assert!(wallet.capture_purchase_review(&entry).is_err());
+            for branch in std::iter::once(&wallet.vault_wallet).chain(wallet.payment_wallet.iter())
+            {
+                for chain in [
+                    bdk_wallet::KeychainKind::External,
+                    bdk_wallet::KeychainKind::Internal,
+                ] {
+                    assert!(branch.get_signers(chain).ids().is_empty());
+                }
+            }
+            let original = entry.psbt.clone();
+            let capture = wallet.capture_external_purchase_review(&entry).unwrap();
+            let review = wallet
+                .apply_purchase_review(resolved(capture, foreign, false))
+                .unwrap();
+            assert_eq!(review.action.item_count, 2);
+            assert_eq!(review.action.acquired_output_value_sats, 20_000);
+            assert_eq!(review.action.miner_fee_sats, 1000);
+            entry.purchase.as_mut().unwrap().review_id = Some(review.action.review_id);
+            let mut batch = PsbtBatchRequestV1 {
+                version: 1,
+                entries: vec![entry],
+                review: None,
+            };
+            let plan = wallet.preflight_external_psbt_batch_plan(&batch).unwrap();
+            assert_eq!(plan.entries[0].operations.len(), 1);
+            assert_eq!(plan.entries[0].operations[0].input_index, 1);
+            batch.review = Some(plan.review_binding());
+            wallet.preflight_external_psbt_batch_plan(&batch).unwrap();
+            assert!(wallet.preflight_psbt_batch(&batch).is_err());
+            assert!(wallet.sign_psbt_batch(&batch).is_err());
+            assert!(wallet
+                .sign_psbt(&original, Some(batch.entries[0].options.clone()))
+                .is_err());
+            assert_eq!(batch.entries[0].psbt, original);
+            assert_eq!(wallet.purchase_reviews.len(), 1);
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn ordinary_external_batch_binding_cannot_reuse_software_review_state() {
+        let (mut wallet, psbt, _) = setup(AddressScheme::Dual);
+        ready_utxos(&mut wallet);
+        let mut batch = PsbtBatchRequestV1 {
+            version: 1,
+            entries: vec![
+                batch_entry("one", &psbt, 1, false),
+                batch_entry("two", &psbt, 2, true),
+            ],
+            review: None,
+        };
+        let software = wallet.preflight_psbt_batch_plan(&batch).unwrap();
+        assert!(wallet.preflight_external_psbt_batch_plan(&batch).is_err());
+        crate::review_authority::use_hardware_profile(&mut wallet);
+        let external = wallet.preflight_external_psbt_batch_plan(&batch).unwrap();
+        assert_eq!(software.request_sha256, external.request_sha256);
+        assert_ne!(software.state_sha256, external.state_sha256);
+        assert_eq!(external.entries.len(), 2);
+        assert!(!external.entries[0].finalize);
+        assert!(external.entries[1].finalize);
+        batch.review = Some(software.review_binding());
+        assert!(wallet.preflight_external_psbt_batch_plan(&batch).is_err());
+        batch.review = Some(external.review_binding());
+        wallet.preflight_external_psbt_batch_plan(&batch).unwrap();
+        assert!(wallet.sign_psbt_batch(&batch).is_err());
+    }
+
+    fn mutate_external_profile(wallet: &mut ZincWallet, case: usize) {
+        match case {
+            0 => wallet.account_index += 1,
+            1 => wallet.derivation_mode = crate::DerivationMode::Index,
+            2 => {
+                let crate::WalletKind::Hardware { fingerprint, .. } = &mut wallet.kind else {
+                    panic!("hardware fixture")
+                };
+                fingerprint[0] ^= 1;
+            }
+            3 => wallet.payment_wallet = None,
+            4 => wallet.asset_data_generation += 1,
+            5 => wallet.chain_observed_at_unix = Some(0),
+            6 => wallet.kind = crate::WalletKind::WatchAddress(wallet.peek_taproot_address(0)),
+            7 => wallet.is_syncing = true,
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn external_purchase_review_rechecks_profile_and_source_context_at_apply_and_use() {
+        for case in 0..8 {
+            for after_apply in [false, true] {
+                let (mut wallet, mut entry, foreign) = fixture(AddressScheme::Dual, 1);
+                crate::review_authority::use_hardware_profile(&mut wallet);
+                let capture = wallet.capture_external_purchase_review(&entry).unwrap();
+                let proof = resolved(capture, foreign, false);
+                if after_apply {
+                    let review = wallet.apply_purchase_review(proof).unwrap();
+                    entry.purchase.as_mut().unwrap().review_id = Some(review.action.review_id);
+                    mutate_external_profile(&mut wallet, case);
+                    assert!(wallet.purchase_review(&entry).is_err(), "case {case}");
+                } else {
+                    mutate_external_profile(&mut wallet, case);
+                    assert!(
+                        matches!(wallet.apply_purchase_review(proof), Err(e) if e == "purchase.stale_review"),
+                        "case {case}"
+                    );
+                    assert!(wallet.purchase_reviews.is_empty());
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn software_purchase_capture_cannot_be_applied_after_becoming_hardware() {
+        let (mut wallet, entry, foreign) = fixture(AddressScheme::Dual, 1);
+        let capture = wallet.capture_purchase_review(&entry).unwrap();
+        let proof = resolved(capture, foreign, false);
+        crate::review_authority::use_hardware_profile(&mut wallet);
+        assert!(
+            matches!(wallet.apply_purchase_review(proof), Err(e) if e == "purchase.stale_review")
+        );
+        assert!(wallet.purchase_reviews.is_empty());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn external_purchase_review_keeps_destination_postage_and_asset_set_guards() {
+        for case in 0..4 {
+            let (mut wallet, mut entry, foreign) = fixture(AddressScheme::Dual, 1);
+            crate::review_authority::use_hardware_profile(&mut wallet);
+            let mut psbt = decode(&entry.psbt);
+            if case == 0 {
+                psbt.unsigned_tx.output[0].script_pubkey = foreign.output[0].script_pubkey.clone();
+            }
+            if case == 1 {
+                psbt.unsigned_tx.output[0].value = Amount::from_sat(19_999);
+            }
+            entry.psbt = encode(&psbt);
+            let capture = wallet.capture_external_purchase_review(&entry).unwrap();
+            let mut proof = resolved(capture, foreign, false);
+            if case == 2 {
+                proof.foreign_assets.inscriptions[0].id = format!("{}i0", "cd".repeat(32));
+            }
+            if case == 3 {
+                let mut hidden = proof.foreign_assets.inscriptions[0].clone();
+                hidden.id = format!("{}i1", "ab".repeat(32));
+                proof.foreign_assets.inscriptions.push(hidden);
+            }
+            assert!(wallet.apply_purchase_review(proof).is_err(), "case {case}");
+            assert!(wallet.purchase_reviews.is_empty());
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn verified_purchase_binds_exact_ids_postage_and_non_taproot_amount_proofs() {

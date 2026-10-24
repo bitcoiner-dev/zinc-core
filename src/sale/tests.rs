@@ -1,5 +1,5 @@
 use super::*;
-use crate::builder::{AddressScheme, SignOptions};
+use crate::builder::{AddressScheme, SignOptions, WalletKind};
 use crate::ordinals::types::{Inscription, Satpoint};
 use crate::tests::scoped_signing::{decode, encode, ready_utxos, setup};
 use bitcoin::secp256k1::{Message, Secp256k1};
@@ -63,7 +63,19 @@ fn resolved(
     request: &PsbtBatchRequestV1,
     inscriptions: Vec<Inscription>,
 ) -> ResolvedSaleReview {
-    let capture = wallet.capture_sale_review(request).unwrap();
+    resolved_for_signer(wallet, request, inscriptions, false)
+}
+fn resolved_for_signer(
+    wallet: &mut ZincWallet,
+    request: &PsbtBatchRequestV1,
+    inscriptions: Vec<Inscription>,
+    external: bool,
+) -> ResolvedSaleReview {
+    let capture = if external {
+        wallet.capture_external_sale_review(request).unwrap()
+    } else {
+        wallet.capture_sale_review(request).unwrap()
+    };
     let transactions = capture
         .psbts
         .iter()
@@ -2044,4 +2056,174 @@ fn offer_refund_must_be_satisfiable_even_when_not_requesting_finalization() {
     assert!(decode(&results[2].psbt).inputs[0]
         .final_script_witness
         .is_none());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn external_sale_review_preserves_qualified_key_forms_and_never_uses_hot_signers() {
+    for (custom, tweaked, origins) in [
+        (false, false, false),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let (mut wallet, mut req, assets) = if custom {
+            script_fixture(tweaked, origins)
+        } else {
+            standard()
+        };
+        assert!(wallet.capture_external_sale_review(&req).is_err());
+        crate::review_authority::use_hardware_profile(&mut wallet);
+        assert!(wallet.capture_sale_review(&req).is_err());
+        let original = req.entries[0].psbt.clone();
+        let proof = resolved_for_signer(&mut wallet, &req, assets, true);
+        let review = wallet.apply_sale_review(proof).unwrap();
+        assert_eq!(review.entries[0].action.payout_sats, 19_000);
+        let plan = wallet.preflight_external_psbt_batch_plan(&req).unwrap();
+        assert_eq!(plan.entries[0].operations.len(), if custom { 2 } else { 1 });
+        if custom {
+            assert!(plan.entries[0]
+                .operations
+                .iter()
+                .all(|op| op.kind == "p2tr-script-path" && op.leaf_hash.is_some()));
+        }
+        req.review = Some(plan.review_binding());
+        wallet.preflight_external_psbt_batch_plan(&req).unwrap();
+        assert!(wallet.sign_psbt_batch(&req).is_err());
+        assert!(wallet.preflight_psbt_batch_plan(&req).is_err());
+        assert_eq!(req.entries[0].psbt, original);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn external_sale_review_requires_current_exact_public_profile_at_apply_and_use() {
+    for case in 0..7 {
+        for after_apply in [false, true] {
+            let (mut wallet, req, assets) = script_fixture_keys(false, false, true);
+            crate::review_authority::use_hardware_profile(&mut wallet);
+            let proof = resolved_for_signer(&mut wallet, &req, assets, true);
+            let mutate = |wallet: &mut ZincWallet| match case {
+                0 => wallet.account_index += 1,
+                1 => wallet.derivation_mode = crate::DerivationMode::Index,
+                2 => {
+                    let WalletKind::Hardware { fingerprint, .. } = &mut wallet.kind else {
+                        panic!("hardware fixture")
+                    };
+                    fingerprint[0] ^= 1;
+                }
+                3 => wallet.payment_wallet = None,
+                4 => wallet.asset_data_generation += 1,
+                5 => wallet.ordinals_observed_at_unix = Some(0),
+                6 => wallet.kind = WalletKind::WatchAddress(wallet.peek_taproot_address(0)),
+                _ => unreachable!(),
+            };
+            if after_apply {
+                wallet.apply_sale_review(proof).unwrap();
+                mutate(&mut wallet);
+                assert!(wallet.get_sale_review(&req).is_err(), "case {case}");
+            } else {
+                mutate(&mut wallet);
+                assert!(
+                    matches!(wallet.apply_sale_review(proof), Err(e) if e == "sale.stale_review"),
+                    "case {case}"
+                );
+                assert!(wallet.sale_reviews.is_empty());
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn software_sale_capture_cannot_be_applied_after_becoming_hardware() {
+    let (mut wallet, req, assets) = script_fixture(true, false);
+    let proof = resolved(&mut wallet, &req, assets);
+    crate::review_authority::use_hardware_profile(&mut wallet);
+    assert!(matches!(wallet.apply_sale_review(proof), Err(e) if e == "sale.stale_review"));
+    assert!(wallet.sale_reviews.is_empty());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn external_sale_review_keeps_price_and_whole_postage_guards() {
+    for case in 0..3 {
+        let (mut wallet, mut req, assets) = standard();
+        crate::review_authority::use_hardware_profile(&mut wallet);
+        let mut psbt = decode(&req.entries[0].psbt);
+        match case {
+            0 => {
+                req.entries[0]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .payout
+                    .as_mut()
+                    .unwrap()
+                    .amount_sats += 1;
+            }
+            1 => {
+                psbt.unsigned_tx.output[0].value = Amount::from_sat(19_999);
+                req.entries[0].psbt = encode(&psbt);
+            }
+            2 => req.entries[0]
+                .sale
+                .as_mut()
+                .unwrap()
+                .inscription_ids
+                .pop()
+                .map(|_| ())
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        let proof = resolved_for_signer(&mut wallet, &req, assets, true);
+        assert!(wallet.apply_sale_review(proof).is_err(), "case {case}");
+        assert!(wallet.sale_reviews.is_empty());
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn external_package_review_retains_dependencies_offers_and_refund_semantics() {
+    type Fixture = fn() -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>);
+    let fixtures: [Fixture; 5] = [
+        package,
+        extended_package,
+        || offer_package(false),
+        || offer_package(true),
+        standalone_refund,
+    ];
+    for fixture in fixtures {
+        let (mut wallet, mut req, assets) = fixture();
+        let originals: Vec<_> = req.entries.iter().map(|entry| entry.psbt.clone()).collect();
+        crate::review_authority::use_hardware_profile(&mut wallet);
+        let proof = resolved_for_signer(&mut wallet, &req, assets, true);
+        let review = wallet.apply_sale_review(proof).unwrap();
+        let plan = wallet.preflight_external_psbt_batch_plan(&req).unwrap();
+        assert_eq!(plan.entries.len(), req.entries.len());
+        assert_eq!(review.entries.len(), req.entries.len());
+        for ((entry, planned), reviewed) in
+            req.entries.iter().zip(&plan.entries).zip(&review.entries)
+        {
+            assert_eq!(planned.id, entry.id);
+            assert_eq!(planned.finalize, entry.options.finalize);
+            assert!(!planned.operations.is_empty());
+            assert_eq!(reviewed.action.action, entry.sale.as_ref().unwrap().action);
+            assert_eq!(
+                reviewed.action.parent_entry_id,
+                entry.sale.as_ref().unwrap().parent_entry_id
+            );
+        }
+        req.review = Some(plan.review_binding());
+        wallet.preflight_external_psbt_batch_plan(&req).unwrap();
+        assert!(wallet.sign_psbt_batch(&req).is_err());
+        assert_eq!(
+            req.entries
+                .iter()
+                .map(|entry| entry.psbt.clone())
+                .collect::<Vec<_>>(),
+            originals
+        );
+    }
 }

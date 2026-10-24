@@ -188,6 +188,13 @@ Hosts should use the compatibility report for UI preflight and call
 again at the trusted sign boundary. The existing `verify_external_signed_psbt`
 check remains the post-device trust gate.
 
+Rust-only `capture_external_purchase_review`, `capture_external_sale_review` and
+`preflight_external_psbt_batch_plan` additionally allow hardware public profiles
+to obtain the same sealed marketplace facts and exact operation plans as software
+profiles. These review APIs do not dispatch devices or enable hardware batches;
+their separate capability, execution and return-verification paths remain
+unfinished. See [qualified generic signing](GENERIC_SIGNING.md).
+
 ## Transaction Authorization
 
 Signing and external-signer preparation share one fail-closed authorization

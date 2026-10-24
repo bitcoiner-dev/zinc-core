@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Generic signing interoperability
+- Add explicit Rust-only purchase/sale capture and batch planning for hardware
+  public profiles. Bind review authority to signer kind, network, derivation mode,
+  logical index and all installed public descriptors. Preserve current-source,
+  postage and exact-commitment checks and refuse hardware software-signing calls.
+  This review foundation does not enable marketplace device execution or proofs.
 - Give standard external signers exact per-policy ephemeral PSBT copies, including
   lossless fixed-transaction v2 encoding for the Ledger SDK. Verify complete
   device returns against original transaction fields and metadata, preserving

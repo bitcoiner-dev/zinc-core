@@ -1,12 +1,13 @@
 //! Exact-consideration sale authority. Only configured chain/indexer observations
 //! can create a review; a site declaration or supplied parent never classifies an
 //! outpoint. A review signs no transaction and cannot be deserialized by callers.
-use crate::builder::{configured_esplora_client, wasm_now_secs, WalletKind, ZincWallet};
+use crate::builder::{configured_esplora_client, wasm_now_secs, ZincWallet};
 use crate::ordinals::client::ResolvedAssets;
 use crate::ordinals::shield::{
     analyze_psbt_with_context, AnalysisResult, KnownRareSats, KnownRunes, ShieldContext,
 };
 use crate::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
+use crate::review_authority::ReviewAuthority;
 use crate::sale_script::SaleLeaf;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bitcoin::hashes::{sha256, Hash};
@@ -194,6 +195,7 @@ pub struct SaleBatchReviewV1 {
     pub entries: Vec<SaleEntryReviewV1>,
 }
 struct SaleContext {
+    authority: ReviewAuthority,
     state: String,
     chain_observed: Option<u64>,
     assets_observed: Option<u64>,
@@ -270,6 +272,10 @@ fn state(wallet: &ZincWallet) -> Result<String, String> {
         wallet.asset_data_generation(),
         wallet.wallet_data_generation(),
         wallet.dapp_read_generation,
+        ReviewAuthority::capture(
+            wallet,
+            matches!(wallet.kind, crate::WalletKind::Hardware { .. }),
+        )?,
     );
     Ok(
         sha256::Hash::hash(&serde_json::to_vec(&state).map_err(|_| "sale.invalid_state")?)
@@ -278,8 +284,7 @@ fn state(wallet: &ZincWallet) -> Result<String, String> {
 }
 fn fresh(wallet: &ZincWallet) -> bool {
     let now = wasm_now_secs();
-    matches!(wallet.kind, WalletKind::Seed { .. })
-        && !wallet.is_syncing
+    !wallet.is_syncing
         && wallet.asset_state_is_current()
         && [
             wallet.chain_observed_at_unix,
@@ -290,6 +295,7 @@ fn fresh(wallet: &ZincWallet) -> bool {
 }
 fn current(wallet: &ZincWallet, context: &SaleContext, at: u64) -> bool {
     fresh(wallet)
+        && context.authority.matches(wallet)
         && state(wallet).is_ok_and(|s| s == context.state)
         && context.chain_observed == wallet.chain_observed_at_unix
         && context.assets_observed == wallet.ordinals_observed_at_unix
@@ -313,6 +319,23 @@ impl ZincWallet {
         &mut self,
         request: &PsbtBatchRequestV1,
     ) -> Result<SaleReviewCapture, String> {
+        self.capture_sale_review_for_signer(request, false)
+    }
+
+    /// Review exact sale/package facts using installed hardware public roots.
+    /// Device capabilities, execution and returned signatures remain separate.
+    pub fn capture_external_sale_review(
+        &mut self,
+        request: &PsbtBatchRequestV1,
+    ) -> Result<SaleReviewCapture, String> {
+        self.capture_sale_review_for_signer(request, true)
+    }
+
+    fn capture_sale_review_for_signer(
+        &mut self,
+        request: &PsbtBatchRequestV1,
+        external: bool,
+    ) -> Result<SaleReviewCapture, String> {
         request.validate()?;
         if request
             .entries
@@ -324,6 +347,7 @@ impl ZincWallet {
         if !fresh(self) {
             return Err("sale.unavailable".into());
         }
+        let authority = ReviewAuthority::capture(self, external).map_err(|_| "sale.unavailable")?;
         // Every package is a bounded exact graph with authenticated roots.
         // Explicit declarations cannot invent edges or rewrite transactions.
         if request.entries.len() > crate::sale_package::MAX_PACKAGE_ENTRIES
@@ -376,6 +400,7 @@ impl ZincWallet {
         self.sale_reviews.clear();
         Ok(SaleReviewCapture {
             context: SaleContext {
+                authority,
                 state: state(self)?,
                 chain_observed: self.chain_observed_at_unix,
                 assets_observed: self.ordinals_observed_at_unix,
@@ -396,8 +421,6 @@ impl ZincWallet {
         psbt: &Psbt,
         op: &SaleScriptOperationV1,
     ) -> Result<ResolvedSaleKey, String> {
-        use bdk_wallet::miniscript::ForEachKey;
-        use bdk_wallet::KeychainKind;
         use bitcoin::bip32::{ChildNumber, DerivationPath};
         let requested =
             XOnlyPublicKey::from_str(&op.public_key).map_err(|_| "signing.invalid_key")?;
@@ -409,18 +432,13 @@ impl ZincWallet {
         let account = self.active_derivation_account();
         let fixed_index = (self.derivation_mode == crate::builder::DerivationMode::Index)
             .then_some(self.account_index);
-        let layout = self.signing_layout.ok_or("signing.capability_missing")?;
-        let purposes: BTreeSet<_> = std::iter::once(layout.vault.purpose)
-            .chain(layout.payment.map(|branch| branch.purpose))
-            .collect();
+        let branches = self.public_account_keys()?;
+        let purposes: BTreeSet<_> = branches.iter().map(|branch| branch.purpose).collect();
         let mut hint = op.derivation_path.clone();
         let origin = input.tap_key_origins.get(&requested);
         if let Some((leaves, (fingerprint, path))) = origin {
             let leaf = TapLeafHash::from_str(&op.leaf_hash).map_err(|_| "signing.invalid_leaf")?;
-            let WalletKind::Seed { master_xprv } = &self.kind else {
-                return Err("signing.capability_missing".into());
-            };
-            if *fingerprint != master_xprv.fingerprint(&bitcoin::secp256k1::Secp256k1::new())
+            if *fingerprint != branches[0].fingerprint
                 || leaves.is_empty()
                 || leaves.len() > 8
                 || !leaves.contains(&leaf)
@@ -475,32 +493,24 @@ impl ZincWallet {
             if op.key_form == "bip86" && purpose != 86 {
                 continue;
             }
-            let wallet = if purpose == layout.vault.purpose {
-                &self.vault_wallet
-            } else {
-                self.payment_wallet
-                    .as_ref()
-                    .ok_or("signing.key_unavailable")?
-            };
-            let descriptor = wallet
-                .public_descriptor(if chain == 0 {
-                    KeychainKind::External
-                } else {
-                    KeychainKind::Internal
-                })
-                .at_derivation_index(index)
+            let branch = branches
+                .iter()
+                .find(|branch| branch.purpose == purpose)
+                .ok_or("signing.key_unavailable")?;
+            let key = branch
+                .xpub
+                .derive_pub(
+                    &bitcoin::secp256k1::Secp256k1::verification_only(),
+                    &[
+                        ChildNumber::from_normal_idx(chain)
+                            .map_err(|_| "signing.invalid_origin")?,
+                        ChildNumber::from_normal_idx(index)
+                            .map_err(|_| "signing.invalid_origin")?,
+                    ],
+                )
                 .map_err(|_| "signing.key_unavailable")?
-                .derived_descriptor(wallet.secp_ctx())
-                .map_err(|_| "signing.key_unavailable")?;
-            let mut keys = BTreeSet::new();
-            descriptor.for_each_key(|key| {
-                keys.insert(key.inner.x_only_public_key().0);
-                true
-            });
-            if keys.len() != 1 {
-                return Err("signing.key_unavailable".into());
-            }
-            let raw = *keys.first().ok_or("signing.key_unavailable")?;
+                .public_key;
+            let raw = key.x_only_public_key().0;
             let key = if op.key_form == "bip86" {
                 raw.tap_tweak(&bitcoin::secp256k1::Secp256k1::verification_only(), None)
                     .0
@@ -1454,3 +1464,7 @@ impl ZincWallet {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "sale_public_key_tests.rs"]
+mod public_key_tests;

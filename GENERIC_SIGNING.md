@@ -104,3 +104,24 @@ This private device encoding does not enable public dapp PSBT v2 or other signin
 domains. `test-vectors/external-device-passes-v1.json` includes actual Core
 preparation and captured Ledger SDK returns for mixed policies and unselected
 same-address/foreign inputs. Native and WASM tests verify those returns.
+
+## Public-profile marketplace review foundation
+
+The Rust APIs `capture_external_purchase_review`, `capture_external_sale_review`
+and `preflight_external_psbt_batch_plan` permit the existing sealed current-source
+review and exact operation planning for hardware profiles. They use installed
+public account descriptors with consistent external/internal roots and origins;
+they do not consult a seed or software signing layout. Script-key lookup retains
+the same active-account, bounded-index, raw/BIP86 and exact-leaf constraints.
+
+Each captured authority binds software versus hardware, network, derivation mode,
+logical index and every installed public descriptor. Apply and subsequent use
+recheck that authority as well as the existing source/generation/expiry checks.
+Batch state hashes include this authority, so a software review binding cannot
+be reused as a hardware review of the same transaction.
+
+These are review-only Rust APIs. They do not provide a dispatchable marketplace
+device request, broaden the standard transaction producer, add WASM exports or
+enable host hardware batches. Device policy registration, script/proof-domain
+preparation, execution and original-data return verification remain separate
+unfinished work. Hardware profiles remain refused by software batch signing.

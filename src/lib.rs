@@ -86,7 +86,9 @@ pub mod offer_relay;
 /// Ordinals data models, HTTP client, and protection analysis.
 pub mod ordinals;
 pub mod psbt_batch;
+mod public_account_keys;
 pub mod purchase;
+mod review_authority;
 pub mod sale;
 pub mod sale_package;
 mod sale_script;

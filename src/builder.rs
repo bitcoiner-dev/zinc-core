@@ -7442,16 +7442,22 @@ impl ZincWallet {
         &self,
         request: &crate::psbt_batch::PsbtBatchRequestV1,
     ) -> Result<(), String> {
+        self.preflight_psbt_batch_for_signer(request, false)
+    }
+
+    fn preflight_psbt_batch_for_signer(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        external: bool,
+    ) -> Result<(), String> {
         request.validate()?;
+        crate::review_authority::ReviewAuthority::capture(self, external)?;
         if request.entries.iter().any(|entry| entry.sale.is_some()) {
             self.require_sale_review(request)?;
             return Ok(());
         }
         if self.is_syncing {
             return Err("Wallet busy preparing signing review".into());
-        }
-        if !matches!(self.kind, WalletKind::Seed { .. }) || self.signing_layout.is_none() {
-            return Err(ZincError::CapabilityMissing.to_string());
         }
         for entry in &request.entries {
             self.require_purchase_review(entry)?;
@@ -7467,11 +7473,28 @@ impl ZincWallet {
         &self,
         request: &crate::psbt_batch::PsbtBatchRequestV1,
     ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
+        self.preflight_psbt_batch_plan_for_signer(request, false)
+    }
+
+    /// Resolve an exact hardware batch review without invoking any signer.
+    /// A plan alone does not establish device support or authorize returned data.
+    pub fn preflight_external_psbt_batch_plan(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
+        self.preflight_psbt_batch_plan_for_signer(request, true)
+    }
+
+    fn preflight_psbt_batch_plan_for_signer(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        external: bool,
+    ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
         use crate::psbt_batch::{
             input_key_sources, PsbtBatchSigningPlanV1, PsbtEntrySigningPlanV1,
             ResolvedPsbtOperationV1,
         };
-        self.preflight_psbt_batch(request)?;
+        self.preflight_psbt_batch_for_signer(request, external)?;
         if request.entries.iter().any(|entry| entry.sale.is_some()) {
             return self.sale_signing_plan(request);
         }
@@ -7535,6 +7558,7 @@ impl ZincWallet {
             self.asset_data_generation(),
             self.wallet_data_generation(),
             self.dapp_read_generation,
+            crate::review_authority::ReviewAuthority::capture(self, external)?,
         ))
         .map_err(|_| "Invalid review state")?;
         let plan = PsbtBatchSigningPlanV1 {
