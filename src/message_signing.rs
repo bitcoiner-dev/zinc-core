@@ -20,6 +20,8 @@ use std::str::FromStr;
 pub const MAX_MESSAGE_BYTES: usize = 4096;
 const MAX_PROOF_BYTES: usize = 200;
 
+pub mod full;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum MessageSigningError {
     #[error("message.invalid_request")]
@@ -32,6 +34,12 @@ pub enum MessageSigningError {
     InvalidProof,
     #[error("message.capability_missing")]
     CapabilityMissing,
+    #[error("message.invalid_selection")]
+    InvalidSelection,
+    #[error("message.backend_unavailable")]
+    BackendUnavailable,
+    #[error("message.funds_spent_or_stale")]
+    FundsSpentOrStale,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

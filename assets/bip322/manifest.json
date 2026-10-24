@@ -13,5 +13,10 @@
       "upstreamSha256": "187205f77b4a639f8d7e9a8e9d9070204a4c6658cf925569001b4d15f02a6539",
       "selectedSha256": "0b8980a0b6071aac0fcb26fab04f629005ac752476faeb832b7c78b0a33d9a4d"
     }
-  ]
+  ],
+  "fullProofVectors": {
+    "file": "full.json",
+    "selectedSha256": "71347bb607d34e95b69f79712d1aba907f45cf6e4187a53b640f6dbb6879eb36",
+    "transform": "Full and proof_of_funds groups from the same pinned generated vectors; private_keys removed. No recovery phrases added."
+  }
 }

@@ -15,6 +15,7 @@ include = [
     "Cargo.toml",
     "README.md",
     "GENERIC_SIGNING.md",
+    "MESSAGE_PROOFS.md",
     "LICENSE",
     "CHANGELOG.md",
     "SECURITY.md",
