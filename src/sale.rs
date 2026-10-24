@@ -760,6 +760,9 @@ impl ZincWallet {
                 .copied()
                 .collect::<Vec<_>>();
             if !standard_indices.is_empty() {
+                // Validate the caller's records before BDK enrichment can
+                // replace or normalize them into a descriptor key-path spend.
+                entry.verify_prepared_operations(&psbt, &standard_indices, self.network())?;
                 let mut options = entry.options.clone();
                 options.sign_inputs = Some(standard_indices.clone());
                 options.finalize = false;
@@ -768,6 +771,10 @@ impl ZincWallet {
                     Some(&options),
                     false,
                 )?;
+                // Standard operations retain the descriptor-key-only contract.
+                // A supplied leaf or merkle root must never make BDK sign an
+                // unapproved script operation through this separate sale path.
+                entry.verify_prepared_operations(&enriched, &standard_indices, self.network())?;
                 psbt = enriched;
             }
             prepared.push(PreparedSaleEntry {

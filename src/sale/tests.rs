@@ -893,3 +893,31 @@ fn undeclared_rune_rare_sat_and_unknown_protection_never_borrow_sale_authority()
         assert!(wallet.sign_psbt_batch(&request).is_err());
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn standard_sale_selection_cannot_smuggle_unapproved_script_operations() {
+    for metadata in 0..3 {
+        let (mut wallet, mut request, assets) = standard();
+        let mut psbt = decode(&request.entries[0].psbt);
+        if metadata == 0 {
+            psbt.inputs[0].tap_merkle_root = Some(bitcoin::TapNodeHash::from_byte_array([3; 32]));
+        }
+        if metadata == 1 {
+            let (_, custom, _) = script_fixture(false, true);
+            let custom = decode(&custom.entries[0].psbt);
+            psbt.inputs[0].tap_scripts = custom.inputs[0].tap_scripts.clone();
+            psbt.inputs[0].tap_key_origins = custom.inputs[0].tap_key_origins.clone();
+        }
+        if metadata == 2 {
+            psbt.inputs[0].witness_script = Some(ScriptBuf::from_bytes(vec![0x51]));
+        }
+        request.entries[0].psbt = encode(&psbt);
+        let proof = resolved(&mut wallet, &request, assets);
+        assert!(
+            wallet.apply_sale_review(proof).is_err(),
+            "metadata variant {metadata}"
+        );
+        assert!(wallet.sale_reviews.is_empty());
+    }
+}
