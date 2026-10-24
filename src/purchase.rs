@@ -561,6 +561,60 @@ impl ZincWallet {
             })
             .collect()
     }
+
+    /// Materialize only the exact review's authenticated foreign parents for
+    /// devices that must independently hash every amount. Original site fields
+    /// remain unchanged; missing proofs come only from the current sealed read.
+    pub(crate) fn external_purchase_psbt(
+        &self,
+        entry: &PsbtSigningEntryV1,
+    ) -> Result<String, String> {
+        let review = self
+            .require_purchase_review(entry)?
+            .ok_or("purchase.review_required")?;
+        let proof = self
+            .purchase_reviews
+            .get(&review.action.review_id)
+            .ok_or("purchase.stale_review")?;
+        let mut psbt = Psbt::deserialize(
+            &STANDARD
+                .decode(&entry.psbt)
+                .map_err(|_| "purchase.invalid_request")?,
+        )
+        .map_err(|_| "purchase.invalid_request")?;
+        // Match the existing external-pass decoder limit. Count the exact new
+        // PSBT key/value costs before cloning potentially repeated parents.
+        const MAX_PROOF_PSBT_BYTES: usize = 4 * 1024 * 1024;
+        let mut size = psbt.serialize().len();
+        let mut parents = Vec::new();
+        for (index, input) in psbt.inputs.iter().enumerate() {
+            if input.non_witness_utxo.is_none() {
+                if let Some(parent) = proof
+                    .foreign_transactions
+                    .get(&psbt.unsigned_tx.input[index].previous_output.txid)
+                {
+                    let bytes = parent.total_size();
+                    let added = bytes
+                        .checked_add(2 + bitcoin::VarInt(bytes as u64).size())
+                        .ok_or("purchase.external_proof_resource_limit")?;
+                    size = size
+                        .checked_add(added)
+                        .filter(|size| *size <= MAX_PROOF_PSBT_BYTES)
+                        .ok_or("purchase.external_proof_resource_limit")?;
+                    parents.push((index, parent));
+                }
+            }
+        }
+        for (index, parent) in parents {
+            psbt.inputs[index].non_witness_utxo = Some(parent.clone());
+        }
+        self.enrich_and_validate_prevouts(&mut psbt)?;
+        let bytes = psbt.serialize();
+        if bytes.len() > MAX_PROOF_PSBT_BYTES {
+            return Err("purchase.external_proof_resource_limit".into());
+        }
+        Ok(STANDARD.encode(bytes))
+    }
     pub fn purchase_review_for_sources(
         &self,
         entry: &PsbtSigningEntryV1,
@@ -851,6 +905,160 @@ mod tests {
         batch.review = Some(external.review_binding());
         wallet.preflight_external_psbt_batch_plan(&batch).unwrap();
         assert!(wallet.sign_psbt_batch(&batch).is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn external_purchase_batch_preparation_and_returns_keep_sealed_assets_and_scope() {
+        use crate::external_batch::ExternalPsbtBatchEntryReturnV1;
+        use crate::external_signing::{
+            ExternalSignerCapabilitiesV2, ExternalSignerInputPolicyV2, ExternalSigningInputTypeV1,
+            ExternalSigningOutputTypeV1,
+        };
+        let mut capabilities =
+            ExternalSignerCapabilitiesV2::deny_all("software-device-boundary-fixture");
+        capabilities.input_signing_policies = vec![
+            ExternalSignerInputPolicyV2 {
+                input_type: ExternalSigningInputTypeV1::P2trKeyPath,
+                supported_sighash_types: [0].into(),
+                default_sighash_type: 0,
+            },
+            ExternalSignerInputPolicyV2 {
+                input_type: ExternalSigningInputTypeV1::P2wpkh,
+                supported_sighash_types: [1].into(),
+                default_sighash_type: 1,
+            },
+        ];
+        capabilities.supported_output_types = [
+            ExternalSigningOutputTypeV1::P2tr,
+            ExternalSigningOutputTypeV1::P2wpkh,
+        ]
+        .into();
+        capabilities.supports_external_inputs = true;
+        capabilities.supports_selective_signing = true;
+        for scheme in [AddressScheme::Unified, AddressScheme::Dual] {
+            let (mut wallet, template, foreign) = fixture(scheme, 2);
+            let (mut simulated_signer, _, _) = fixture(scheme, 2);
+            crate::review_authority::use_hardware_profile(&mut wallet);
+            let mut entries = Vec::new();
+            for i in 0..2 {
+                let mut entry = template.clone();
+                entry.id = format!("purchase-{i}");
+                entry.options.sign_inputs = Some(vec![i + 1]);
+                entry.options.finalize = i == 1;
+                let capture = wallet.capture_external_purchase_review(&entry).unwrap();
+                let review = wallet
+                    .apply_purchase_review(resolved(capture, foreign.clone(), false))
+                    .unwrap();
+                entry.purchase.as_mut().unwrap().review_id = Some(review.action.review_id);
+                entries.push(entry);
+            }
+            let mut request = PsbtBatchRequestV1 {
+                version: 1,
+                entries,
+                review: None,
+            };
+            request.review = Some(
+                wallet
+                    .preflight_external_psbt_batch_plan(&request)
+                    .unwrap()
+                    .review_binding(),
+            );
+            let prepared = wallet
+                .prepare_external_psbt_batch_signing_request(&request, &capabilities)
+                .unwrap();
+            for (original, prepared) in request.entries.iter().zip(&prepared.entries) {
+                assert!(decode(&original.psbt).inputs[0].non_witness_utxo.is_none());
+                assert_eq!(
+                    decode(&prepared.request.prepared_psbt_base64).inputs[0]
+                        .non_witness_utxo
+                        .as_ref(),
+                    Some(&foreign)
+                );
+            }
+            let mut returned = Vec::new();
+            for entry in &prepared.entries {
+                let signed_passes = entry
+                    .request
+                    .device_signing_passes
+                    .iter()
+                    .map(|pass| {
+                        simulated_signer
+                            .sign_psbt(
+                                &pass.psbt_base64,
+                                Some(crate::SignOptions {
+                                    sign_inputs: Some(pass.input_indices.clone()),
+                                    finalize: false,
+                                    ..Default::default()
+                                }),
+                            )
+                            .unwrap()
+                    })
+                    .collect();
+                returned.push(ExternalPsbtBatchEntryReturnV1 {
+                    id: entry.id.clone(),
+                    signed_passes,
+                });
+            }
+            let results = wallet
+                .verify_external_psbt_batch_signing_passes(&request, &returned, &capabilities)
+                .unwrap();
+            assert_eq!(results.len(), 2);
+            for (i, result) in results.iter().enumerate() {
+                let signed = decode(&result.psbt);
+                let canonical = decode(&prepared.entries[i].request.prepared_psbt_base64);
+                assert_eq!(signed.inputs[0], canonical.inputs[0]);
+                assert_eq!(
+                    signed.inputs[if i == 0 { 2 } else { 1 }],
+                    canonical.inputs[if i == 0 { 2 } else { 1 }]
+                );
+                assert_eq!(signed.outputs, canonical.outputs);
+                assert_eq!(
+                    wallet
+                        .purchase_review(&request.entries[i])
+                        .unwrap()
+                        .action
+                        .item_count,
+                    2
+                );
+                if i == 0 {
+                    verify_selected(&signed, 1);
+                } else {
+                    assert!(signed.inputs[2].final_script_witness.is_some());
+                }
+            }
+            wallet.asset_data_generation += 1;
+            assert!(wallet
+                .verify_external_psbt_batch_signing_passes(&request, &returned, &capabilities)
+                .is_err());
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn external_purchase_proof_materialization_rejects_oversize_parents_before_cloning() {
+        let (mut wallet, mut entry, foreign) = fixture(AddressScheme::Dual, 1);
+        crate::review_authority::use_hardware_profile(&mut wallet);
+        let capture = wallet.capture_external_purchase_review(&entry).unwrap();
+        let review = wallet
+            .apply_purchase_review(resolved(capture, foreign.clone(), false))
+            .unwrap();
+        entry.purchase.as_mut().unwrap().review_id = Some(review.action.review_id.clone());
+        wallet.external_purchase_psbt(&entry).unwrap();
+        let parent = wallet
+            .purchase_reviews
+            .get_mut(&review.action.review_id)
+            .unwrap()
+            .foreign_transactions
+            .get_mut(&foreign.compute_txid())
+            .unwrap();
+        // A hostile backend can attach a huge witness without changing txid.
+        parent.input[0].witness.push(vec![1; 4 * 1024 * 1024]);
+        assert_eq!(parent.compute_txid(), foreign.compute_txid());
+        assert!(
+            matches!(wallet.external_purchase_psbt(&entry),Err(e)if e=="purchase.external_proof_resource_limit")
+        );
+        assert!(decode(&entry.psbt).inputs[0].non_witness_utxo.is_none());
     }
 
     fn mutate_external_profile(wallet: &mut ZincWallet, case: usize) {

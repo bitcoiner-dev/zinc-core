@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Generic signing interoperability
+- Add Rust-only standard/purchase external batch preparation and original-request
+  return verification. Preflight all entries before dispatch; preserve per-entry
+  selection/finalization, canonical foreign records and sealed purchase amount
+  proofs; refuse incomplete, reordered or invalid late returns without a partial
+  callback result. Sale/proof device policies and host orchestration remain separate.
 - Add explicit Rust-only purchase/sale capture and batch planning for hardware
   public profiles. Bind review authority to signer kind, network, derivation mode,
   logical index and all installed public descriptors. Preserve current-source,

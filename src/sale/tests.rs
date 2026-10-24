@@ -2227,3 +2227,34 @@ fn external_package_review_retains_dependencies_offers_and_refund_semantics() {
         );
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn external_standard_batch_producer_cannot_borrow_reviewed_sale_policy() {
+    for (custom, tweaked) in [(false, false), (true, false), (true, true)] {
+        let (mut wallet, mut req, assets) = if custom {
+            script_fixture(tweaked, false)
+        } else {
+            standard()
+        };
+        crate::review_authority::use_hardware_profile(&mut wallet);
+        let proof = resolved_for_signer(&mut wallet, &req, assets, true);
+        wallet.apply_sale_review(proof).unwrap();
+        req.review = Some(
+            wallet
+                .preflight_external_psbt_batch_plan(&req)
+                .unwrap()
+                .review_binding(),
+        );
+        let result = wallet.prepare_external_psbt_batch_signing_request(
+            &req,
+            &crate::external_signing::ExternalSignerCapabilitiesV2::deny_all(
+                "unqualified-sale-device",
+            ),
+        );
+        assert!(
+            matches!(result,Err(crate::external_batch::PrepareExternalPsbtBatchErrorV1::EntryRejected{reason,..})if matches!(reason.as_ref(),crate::external_signing::PrepareExternalSigningErrorV2::RequirementsInvalid{message} if message=="signing.external_sale_policy_unqualified"))
+        );
+        assert!(wallet.sign_psbt_batch(&req).is_err());
+    }
+}

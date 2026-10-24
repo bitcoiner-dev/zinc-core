@@ -529,7 +529,7 @@ fn append_input(psbt: &mut Psbt, previous: &Transaction) {
     });
 }
 
-fn device_fixture() -> (ZincWallet, PreparedExternalSigningRequestV2) {
+pub(crate) fn device_fixture() -> (ZincWallet, PreparedExternalSigningRequestV2) {
     let (mut wallet, mut psbt) = setup();
     let same_address = funding(psbt.unsigned_tx.output[0].script_pubkey.clone(), 2, 50_000);
     add_known_funding(&mut wallet, &same_address, false);
@@ -750,7 +750,7 @@ fn external_device_results_refuse_metadata_changes_extra_signatures_and_scope_ch
     }
 }
 
-fn dual_device_fixture() -> (ZincWallet, PreparedExternalSigningRequestV2) {
+pub(crate) fn dual_device_fixture() -> (ZincWallet, PreparedExternalSigningRequestV2) {
     let mut wallet = WalletBuilder::from_seed(Network::Bitcoin, Seed64::from_array([0; 64]))
         .with_scheme(AddressScheme::Dual)
         .build()

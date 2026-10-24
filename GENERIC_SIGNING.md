@@ -120,8 +120,37 @@ recheck that authority as well as the existing source/generation/expiry checks.
 Batch state hashes include this authority, so a software review binding cannot
 be reused as a hardware review of the same transaction.
 
-These are review-only Rust APIs. They do not provide a dispatchable marketplace
-device request, broaden the standard transaction producer, add WASM exports or
-enable host hardware batches. Device policy registration, script/proof-domain
-preparation, execution and original-data return verification remain separate
-unfinished work. Hardware profiles remain refused by software batch signing.
+These three methods are review-only Rust APIs. They do not themselves dispatch
+devices, broaden the standard transaction producer, add WASM exports or enable
+host hardware batches. Sale/proof policy registration, preparation, execution and
+return verification remain separate unfinished work. Hardware profiles remain
+refused by software batch signing.
+
+## Standard and purchase device batches (Rust only)
+
+`prepare_external_psbt_batch_signing_request` requires the exact approved batch
+binding and a hardware public profile. It preflights every entry and checks its
+standard-policy device capabilities before returning any dispatchable envelope.
+Each entry retains its own selected inputs and finalization. Its exact device
+operations must agree with the reviewed batch plan. Missing foreign parents for
+purchases are materialized only from that entry's current sealed source proof;
+supplied records remain subject to the original prevout checks. The exact added
+PSBT field sizes are checked before cloning parents, retaining the existing
+4 MiB device-PSBT decoder limit.
+
+`verify_external_psbt_batch_signing_passes` takes the original approved request,
+ordered entry IDs and ordered device passes. It recreates preparation from
+current facts instead of accepting a caller's prepared envelope as authority.
+Existing standard pass verification checks the original transaction, metadata,
+keys, sighashes and signatures, preserves foreign records, and finalizes only
+each entry's approved inputs. Missing, extra, reordered or invalid late results
+return no batch result. Already-computed device signatures are not rolled back.
+Combined prepared/returned device payloads are bounded to 16 MiB; returned
+canonical result JSON is bounded to 2 MiB.
+
+This producer rejects sale entries, including verified sales: their script and
+disposal policy cannot be relabeled as an ordinary transfer. Separate qualified
+sale/proof producers, registered policy contracts, host grant/session/source
+checks across awaits, WASM bindings and device orchestration remain unfinished.
+Captured Ledger SDK vectors and a simulated purchase signer test the actual Core
+verifier; they do not establish physical device or transport support.

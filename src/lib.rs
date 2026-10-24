@@ -51,6 +51,7 @@ mod device_psbt_v2;
 #[cfg(any(target_arch = "wasm32", test))]
 mod discovery_activity_memo;
 pub mod error;
+pub mod external_batch;
 #[cfg(test)]
 mod external_operation_tests;
 pub mod external_passes;
