@@ -90,8 +90,55 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
         .map_err(|e| format!("Security Violation: input #{input_index} has no spend UTXO: {e}"))?;
     let secp = Secp256k1::verification_only();
     let mut verified_count = 0usize;
+    // The signature's own mode establishes what it actually commits to. It
+    // must also equal the mode in the caller-approved PSBT (including the
+    // standard absent-field default); returned metadata cannot redefine it.
+    let expected_sighash = input.sighash_type.map_or(
+        u32::from(!prevout.script_pubkey.is_p2tr()),
+        bitcoin::psbt::PsbtSighashType::to_u32,
+    );
+    let require_approved_sighash = |actual: u32| -> Result<(), String> {
+        if actual != expected_sighash {
+            return Err(format!(
+                "Security Violation: input #{input_index} signature does not match approved sighash {expected_sighash:#04x}"
+            ));
+        }
+        Ok(())
+    };
+    let nested_redeem = input.redeem_script.as_ref().filter(|script| {
+        prevout.script_pubkey.is_p2sh()
+            && script.is_p2wpkh()
+            && script.to_p2sh() == prevout.script_pubkey
+    });
+    if let Some(script_sig) = input.final_script_sig.as_ref().filter(|s| !s.is_empty()) {
+        let redeem = nested_redeem.ok_or_else(|| {
+            format!("Security Violation: input #{input_index} has an unsupported final scriptSig")
+        })?;
+        let push = bitcoin::script::PushBytesBuf::try_from(redeem.as_bytes().to_vec())
+            .map_err(|_| "Security Violation: Invalid nested witness program".to_string())?;
+        let expected = bitcoin::script::Builder::new()
+            .push_slice(push)
+            .into_script();
+        if *script_sig != expected {
+            return Err(format!(
+                "Security Violation: input #{input_index} final scriptSig changed the approved redeem script"
+            ));
+        }
+    }
+    if input.final_script_witness.is_some()
+        && nested_redeem.is_some()
+        && input
+            .final_script_sig
+            .as_ref()
+            .is_none_or(|script| script.is_empty())
+    {
+        return Err(format!(
+            "Security Violation: input #{input_index} finalized nested witness is missing its redeem script"
+        ));
+    }
 
     if let Some(signature) = input.tap_key_sig {
+        require_approved_sighash(u32::from(signature.sighash_type as u8))?;
         if !prevout.script_pubkey.is_p2tr() {
             return Err(format!(
                 "Security Violation: input #{input_index} has a Taproot key signature for a non-P2TR prevout"
@@ -126,6 +173,7 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
     }
 
     for (pubkey, signature) in &input.partial_sigs {
+        require_approved_sighash(signature.sighash_type as u32)?;
         let signing_script = if prevout.script_pubkey.is_p2wpkh()
             || prevout.script_pubkey.is_p2pkh()
         {
@@ -178,6 +226,7 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
             let signature = bitcoin::taproot::Signature::from_slice(items[0]).map_err(|e| {
                 format!("Security Violation: invalid finalized Taproot signature: {e}")
             })?;
+            require_approved_sighash(u32::from(signature.sighash_type as u8))?;
             let output_key =
                 XOnlyPublicKey::from_slice(&prevout.script_pubkey.as_bytes()[2..34])
                     .map_err(|e| format!("Security Violation: invalid P2TR output key: {e}"))?;
@@ -210,6 +259,7 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
             let signature = bitcoin::ecdsa::Signature::from_slice(items[0]).map_err(|e| {
                 format!("Security Violation: invalid finalized ECDSA signature: {e}")
             })?;
+            require_approved_sighash(signature.sighash_type as u32)?;
             let pubkey = bitcoin::PublicKey::from_slice(items[1])
                 .map_err(|e| format!("Security Violation: invalid finalized ECDSA pubkey: {e}"))?;
             let signing_script = input

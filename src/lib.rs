@@ -50,6 +50,8 @@ pub mod dapp_utxos;
 #[cfg(any(target_arch = "wasm32", test))]
 mod discovery_activity_memo;
 pub mod error;
+#[cfg(test)]
+mod external_return_tests;
 /// Vendor-neutral capability negotiation for hardware and other external signers.
 pub mod external_signing;
 pub mod generic_offer;
