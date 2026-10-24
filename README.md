@@ -15,6 +15,10 @@ signatures only and never submit a transaction or retry signing.
 WASM exposes `preflightPsbtBatch`, `signPsbtBatch`, `getDappUtxos`,
 `preparePurchaseReview`, `getPurchaseReview` and
 `invalidateInteroperabilityReviews` with bounded JSON contracts.
+Hardware public profiles have separate `prepareExternalPurchaseReview`,
+`preflightExternalPsbtBatch`, `prepareExternalPsbtBatchSigningRequest` and
+`verifyExternalPsbtBatchSigningPasses` boundaries. Hosts still own device
+orchestration, grants and current-context checks across asynchronous work.
 `dapp_cardinal_utxos` returns fresh confirmed cardinal candidates only. The
 host must limit addresses to its current connected-origin grant, bind pagination
 to that grant and revalidate context before releasing results. A read is not
@@ -188,12 +192,13 @@ Hosts should use the compatibility report for UI preflight and call
 again at the trusted sign boundary. The existing `verify_external_signed_psbt`
 check remains the post-device trust gate.
 
-Rust-only `capture_external_purchase_review`, `capture_external_sale_review` and
+Rust `capture_external_purchase_review`, `capture_external_sale_review` and
 `preflight_external_psbt_batch_plan` additionally allow hardware public profiles
 to obtain the same sealed marketplace facts and exact operation plans as software
 profiles. These review APIs do not dispatch devices or enable hardware batches;
-their separate capability, execution and return-verification paths remain
-unfinished. See [qualified generic signing](GENERIC_SIGNING.md).
+standard/purchase preparation and return verification are separate APIs described
+in [qualified generic signing](GENERIC_SIGNING.md). Hosts must qualify their device
+execution, grants and context checks. Sale/proof device producers remain unfinished.
 
 ## Transaction Authorization
 

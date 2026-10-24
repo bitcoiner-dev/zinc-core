@@ -120,13 +120,14 @@ recheck that authority as well as the existing source/generation/expiry checks.
 Batch state hashes include this authority, so a software review binding cannot
 be reused as a hardware review of the same transaction.
 
-These three methods are review-only Rust APIs. They do not themselves dispatch
-devices, broaden the standard transaction producer, add WASM exports or enable
-host hardware batches. Sale/proof policy registration, preparation, execution and
+These three Rust methods are review-only. WASM exposes the purchase capture as
+`prepareExternalPurchaseReview` and batch planning as `preflightExternalPsbtBatch`.
+They do not themselves dispatch devices or broaden the standard transaction
+producer. Sale/proof policy registration, preparation, execution and
 return verification remain separate unfinished work. Hardware profiles remain
 refused by software batch signing.
 
-## Standard and purchase device batches (Rust only)
+## Standard and purchase device batches
 
 `prepare_external_psbt_batch_signing_request` requires the exact approved batch
 binding and a hardware public profile. It preflights every entry and checks its
@@ -148,9 +149,31 @@ return no batch result. Already-computed device signatures are not rolled back.
 Combined prepared/returned device payloads are bounded to 16 MiB; returned
 canonical result JSON is bounded to 2 MiB.
 
+WASM exposes `prepareExternalPsbtBatchSigningRequest` and
+`verifyExternalPsbtBatchSigningPasses` with JSON strings for the original request,
+capabilities and ordered returned entries (`id`, `signedPasses`). Transport parsing
+limits capability JSON to 64 KiB, returned JSON to 16 MiB plus bounded envelope
+overhead, sixteen entries and eight passes per entry. Core retains its tighter
+payload, coverage and result bounds. A capability rejection is a typed error;
+neither parser grants signing authority. Purchase resolution is cancellable on
+lock and applies only against the current captured public profile.
+
+`ZincWasmWallet.new_hardware` accepts an optional final `derivation_mode` argument
+(`account` or `index`, default `account` for existing eight-argument callers).
+Public descriptor families and the chosen mode must agree; fixed-index profiles
+retain their exact selected child, rather than applying the logical index twice.
+The handle records its actual Unified/Dual scheme.
+
 This producer rejects sale entries, including verified sales: their script and
 disposal policy cannot be relabeled as an ordinary transfer. Separate qualified
 sale/proof producers, registered policy contracts, host grant/session/source
-checks across awaits, WASM bindings and device orchestration remain unfinished.
+checks across awaits and device orchestration remain unfinished.
 Captured Ledger SDK vectors and a simulated purchase signer test the actual Core
 verifier; they do not establish physical device or transport support.
+
+The shared public `test-vectors/native-device-batches-v1.json` covers standard and
+purchase batches across Account/Index and Unified/Dual profiles. It contains public
+roots, transactions, prepared requests and actual Ledger SDK PSBT v2 returns;
+no recovery phrase or private key is included. Compiled WASM tests call the real
+JavaScript class methods, verify those returns, and exercise source, lock, bound
+and late-return refusals. Host and physical qualification remain separate.

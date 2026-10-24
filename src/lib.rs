@@ -52,6 +52,9 @@ mod device_psbt_v2;
 mod discovery_activity_memo;
 pub mod error;
 pub mod external_batch;
+mod external_batch_transport;
+#[cfg(all(test, target_arch = "wasm32"))]
+mod external_batch_wasm_tests;
 #[cfg(test)]
 mod external_operation_tests;
 pub mod external_passes;
@@ -1596,6 +1599,7 @@ impl ZincWasmWallet {
         payment_internal_desc: Option<String>,
         account_index: u32,
         persistence_json: Option<String>,
+        derivation_mode: Option<String>,
     ) -> Result<ZincWasmWallet, JsValue> {
         let network_enum = match network {
             "mainnet" | "bitcoin" => Network::Bitcoin,
@@ -1622,7 +1626,10 @@ impl ZincWasmWallet {
             None
         };
 
-        let mut builder = WalletBuilder::new(network_enum).with_account_index(account_index);
+        let derivation_mode = Self::parse_derivation_mode_label(derivation_mode.as_deref())?;
+        let mut builder = WalletBuilder::from_watch_only(network_enum)
+            .with_account_index(account_index)
+            .with_derivation_mode(derivation_mode);
 
         if let Some(p) = persistence {
             builder = builder.persistence(p);
@@ -1647,13 +1654,14 @@ impl ZincWasmWallet {
             payment_external_desc
         );
 
+        let scheme = wallet.scheme;
         Ok(ZincWasmWallet {
             inner: std::rc::Rc::new(std::cell::RefCell::new(wallet)),
             material: WalletMaterial::Hardware { fingerprint },
             state: std::cell::Cell::new(WalletState {
                 network: network_enum,
-                scheme: AddressScheme::Dual,
-                derivation_mode: DerivationMode::Account,
+                scheme,
+                derivation_mode,
                 payment_address_type: PaymentAddressType::NativeSegwit,
                 account_index,
             }),
@@ -3747,8 +3755,7 @@ impl ZincWasmWallet {
         }
     }
 
-    /// Sign a PSBT using the wallet's internal keys.
-    /// Returns the signed PSBT as a base64-encoded string.
+    /// Resolve purchase facts for the software signing profile.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = preparePurchaseReview)]
     pub fn prepare_purchase_review(
@@ -3758,16 +3765,62 @@ impl ZincWasmWallet {
         esplora_url: String,
         bulk_inscriptions: Option<bool>,
     ) -> Result<js_sys::Promise, JsValue> {
+        self.prepare_purchase_review_for_signer(
+            entry_json,
+            ord_url,
+            esplora_url,
+            bulk_inscriptions,
+            false,
+        )
+    }
+
+    /// Resolve the same facts for a public hardware profile. No signer is invoked.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareExternalPurchaseReview)]
+    pub fn prepare_external_purchase_review(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.prepare_purchase_review_for_signer(
+            entry_json,
+            ord_url,
+            esplora_url,
+            bulk_inscriptions,
+            true,
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn prepare_purchase_review_for_signer(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+        external: bool,
+    ) -> Result<js_sys::Promise, JsValue> {
         self.check_vitality()?;
+        if entry_json.len() > crate::psbt_batch::MAX_BATCH_REQUEST_BYTES.saturating_sub(32) {
+            return Err(JsValue::from_str("Purchase request exceeds size bound"));
+        }
         let request_json = format!("{{\"version\":1,\"entries\":[{entry_json}]}}");
         let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(&request_json)
             .map_err(JsValue::from)?;
-        let capture = self
-            .inner
-            .try_borrow_mut()
-            .map_err(|_| JsValue::from_str("Wallet busy"))?
-            .capture_purchase_review(&request.entries[0])
-            .map_err(JsValue::from)?;
+        let capture = {
+            let mut inner = self
+                .inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?;
+            if external {
+                inner.capture_external_purchase_review(&request.entries[0])
+            } else {
+                inner.capture_purchase_review(&request.entries[0])
+            }
+        }
+        .map_err(JsValue::from)?;
         let inner = self.inner.clone();
         let reads = self.sync_reads.clone();
         Ok(wasm_bindgen_futures::future_to_promise(async move {
@@ -3904,6 +3957,72 @@ impl ZincWasmWallet {
             .preflight_psbt_batch_plan(&request)
             .map_err(JsValue::from)?;
         serde_json::to_string(&plan).map_err(|_| JsValue::from_str("Plan serialization failed"))
+    }
+
+    /// Review-only external counterpart. A software review cannot be reused.
+    #[wasm_bindgen(js_name = preflightExternalPsbtBatch)]
+    pub fn preflight_external_psbt_batch(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let plan = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .preflight_external_psbt_batch_plan(&request)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&plan).map_err(|_| JsValue::from_str("Plan serialization failed"))
+    }
+
+    /// Check every entry against immutable adapter capabilities before device work.
+    #[wasm_bindgen(js_name = prepareExternalPsbtBatchSigningRequest)]
+    pub fn prepare_external_psbt_batch_signing_request(
+        &self,
+        request_json: &str,
+        capabilities_json: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let caps = crate::external_batch_transport::capabilities(capabilities_json)
+            .map_err(JsValue::from)?;
+        let prepared = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .prepare_external_psbt_batch_signing_request(&request, &caps)
+            .map_err(|error| {
+                serde_wasm_bindgen::to_value(&error)
+                    .unwrap_or_else(|_| JsValue::from_str("Device batch rejected"))
+            })?;
+        serde_json::to_string(&prepared)
+            .map_err(|_| JsValue::from_str("Device batch serialization failed"))
+    }
+
+    /// Reconstruct from the approved original and current sealed facts. A returned
+    /// device envelope never becomes authority and a late failure returns no batch.
+    #[wasm_bindgen(js_name = verifyExternalPsbtBatchSigningPasses)]
+    pub fn verify_external_psbt_batch_signing_passes(
+        &self,
+        request_json: &str,
+        returned_json: &str,
+        capabilities_json: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let caps = crate::external_batch_transport::capabilities(capabilities_json)
+            .map_err(JsValue::from)?;
+        let returned =
+            crate::external_batch_transport::returns(returned_json).map_err(JsValue::from)?;
+        let verified = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .verify_external_psbt_batch_signing_passes(&request, &returned, &caps)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&verified)
+            .map_err(|_| JsValue::from_str("Device result serialization failed"))
     }
 
     #[wasm_bindgen(js_name = signPsbtBatch)]

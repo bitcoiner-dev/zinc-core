@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Generic signing interoperability
+- Expose separate WASM hardware purchase review, batch planning, preparation and
+  original-request return verification with bounded JSON transport and lock
+  cancellation. Preserve Account defaults for existing hardware constructor calls
+  and accept explicit fixed-index mode; record the actual Unified/Dual scheme.
+  Shared public SDK vectors exercise the real compiled JavaScript exports. Host
+  orchestration and advanced sale/proof device domains require separate work.
 - Add Rust-only standard/purchase external batch preparation and original-request
   return verification. Preflight all entries before dispatch; preserve per-entry
   selection/finalization, canonical foreign records and sealed purchase amount
