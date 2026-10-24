@@ -308,6 +308,7 @@ pub(crate) fn batch_entry(
         operations: None,
         caption: Some("Untrusted site caption".into()),
         purchase: None,
+        sale: None,
     }
 }
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

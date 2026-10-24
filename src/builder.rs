@@ -1265,6 +1265,7 @@ pub struct ZincWallet {
     pub(crate) activity_pages: std::collections::BTreeMap<String, crate::history::TransactionPage>,
     pub(crate) current_state: Option<crate::current_state::CurrentStateSnapshot>,
     pub(crate) dapp_read_generation: u64,
+    pub(crate) sale_reviews: std::collections::BTreeMap<String, crate::sale::VerifiedSaleBatch>,
     pub(crate) purchase_reviews:
         std::collections::BTreeMap<String, crate::purchase::VerifiedPurchaseReview>,
     // We use Option for payment_wallet to support Unified mode (where only taproot exists)
@@ -2095,7 +2096,7 @@ impl ZincWallet {
         self.derive_public_key_for_chain_internal(purpose, account, 0, index)
     }
 
-    fn derive_public_key_for_chain_internal(
+    pub(crate) fn derive_public_key_for_chain_internal(
         &self,
         purpose: u32,
         account: u32,
@@ -2434,7 +2435,7 @@ impl ZincWallet {
         (self.derivation_mode == DerivationMode::Index).then_some(self.account_index)
     }
 
-    fn active_derivation_account(&self) -> u32 {
+    pub(crate) fn active_derivation_account(&self) -> u32 {
         self.logical_account_path(self.account_index).0
     }
 
@@ -3683,6 +3684,7 @@ impl ZincWallet {
 
     pub fn invalidate_interoperability_reviews(&mut self) {
         self.purchase_reviews.clear();
+        self.sale_reviews.clear();
         self.dapp_read_generation = self.dapp_read_generation.wrapping_add(1);
     }
 
@@ -7155,7 +7157,7 @@ impl ZincWallet {
 
     /// Unlike BDK's transaction-wide signer, this calls `InputSigner` only for
     /// the approved indices. Its per-input ALL/DEFAULT guard stays enabled.
-    fn sign_selected_with_temporary_signers(
+    pub(crate) fn sign_selected_with_temporary_signers(
         &self,
         wallet: &Wallet,
         branch: crate::layout::BranchSpec,
@@ -7200,7 +7202,11 @@ impl ZincWallet {
         Ok(())
     }
 
-    fn verify_selected_software_signatures(&self, psbt: &Psbt, index: usize) -> Result<(), String> {
+    pub(crate) fn verify_selected_software_signatures(
+        &self,
+        psbt: &Psbt,
+        index: usize,
+    ) -> Result<(), String> {
         use bitcoin::secp256k1::Message;
         use bitcoin::sighash::{Prevouts, SighashCache};
         let input = &psbt.inputs[index];
@@ -7257,7 +7263,11 @@ impl ZincWallet {
         Ok(())
     }
 
-    fn finalize_selected_inputs(&self, psbt: &mut Psbt, indices: &[usize]) -> Result<(), String> {
+    pub(crate) fn finalize_selected_inputs(
+        &self,
+        psbt: &mut Psbt,
+        indices: &[usize],
+    ) -> Result<(), String> {
         // Finalization has no private signers. Mark every unselected record as
         // complete in this private working copy so no foreign witness is built
         // or its metadata cleaned. Only selected results are copied back.
@@ -7340,6 +7350,10 @@ impl ZincWallet {
         request: &crate::psbt_batch::PsbtBatchRequestV1,
     ) -> Result<(), String> {
         request.validate()?;
+        if request.entries.iter().any(|entry| entry.sale.is_some()) {
+            self.require_sale_review(request)?;
+            return Ok(());
+        }
         if self.is_syncing {
             return Err("Wallet busy preparing signing review".into());
         }
@@ -7365,6 +7379,9 @@ impl ZincWallet {
             ResolvedPsbtOperationV1,
         };
         self.preflight_psbt_batch(request)?;
+        if request.entries.iter().any(|entry| entry.sale.is_some()) {
+            return self.sale_signing_plan(request);
+        }
         let mut entries = Vec::with_capacity(request.entries.len());
         for entry in &request.entries {
             let options = entry.effective_options()?;
@@ -7401,6 +7418,8 @@ impl ZincWallet {
                     }
                     .into(),
                     sighash,
+                    leaf_hash: None,
+                    key_form: None,
                 });
             }
             entries.push(PsbtEntrySigningPlanV1 {
@@ -7450,6 +7469,9 @@ impl ZincWallet {
             return Err("Security Violation: Batch signing review is required".into());
         }
         self.preflight_psbt_batch_plan(request)?;
+        if request.entries.iter().any(|entry| entry.sale.is_some()) {
+            return self.sign_sale_batch(request);
+        }
         let mut results = Vec::with_capacity(request.entries.len());
         for entry in &request.entries {
             let psbt = self.sign_psbt(&entry.psbt, Some(entry.effective_options()?))?;
@@ -8432,7 +8454,7 @@ impl ZincWallet {
         self.derive_private_key_internal(purpose, account, chain, effective_index)
     }
 
-    fn derive_private_key_internal(
+    pub(crate) fn derive_private_key_internal(
         &self,
         purpose: u32,
         account: u32,
@@ -9185,6 +9207,7 @@ impl WalletBuilder {
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            sale_reviews: Default::default(),
             purchase_reviews: Default::default(),
             dapp_read_generation: 0,
             vault_wallet,
@@ -9346,6 +9369,7 @@ impl WalletBuilder {
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            sale_reviews: Default::default(),
             purchase_reviews: Default::default(),
             dapp_read_generation: 0,
             vault_wallet,

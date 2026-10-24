@@ -80,6 +80,8 @@ pub mod offer_relay;
 pub mod ordinals;
 pub mod psbt_batch;
 pub mod purchase;
+pub mod sale;
+mod sale_script;
 /// Signed pairing + sign-intent protocol primitives.
 pub mod sign_intent;
 mod startup_diagnostics;
@@ -3775,6 +3777,74 @@ impl ZincWasmWallet {
                 .map(JsValue::from)
                 .map_err(|_| JsValue::from_str("Purchase serialization failed"))
         }))
+    }
+
+    /// Resolve the complete bounded sale package using configured observations.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareSaleReview)]
+    pub fn prepare_sale_review(
+        &self,
+        request_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let capture = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .capture_sale_review(&request)
+            .map_err(JsValue::from)?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let ord = crate::ordinals::OrdClient::new(ord_url);
+            let ord = if bulk_inscriptions == Some(true) {
+                ord.with_bulk_inscriptions()
+            } else {
+                ord
+            };
+            let resolved = reads
+                .run(capture.resolve(&ord, &esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("sale.stale_review"))?
+                .map_err(JsValue::from)?;
+            let review = inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?
+                .apply_sale_review(resolved)
+                .map_err(JsValue::from)?;
+            serde_json::to_string(&review)
+                .map(JsValue::from)
+                .map_err(|_| JsValue::from_str("Sale serialization failed"))
+        }))
+    }
+
+    #[wasm_bindgen(js_name = getSaleReview)]
+    pub fn get_sale_review(
+        &self,
+        request_json: &str,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let inner = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?;
+        if !inner
+            .sale_review_sources_match(&request, ord_url, esplora_url)
+            .map_err(JsValue::from)?
+        {
+            return Err(JsValue::from_str("sale.sources_changed"));
+        }
+        serde_json::to_string(&inner.get_sale_review(&request).map_err(JsValue::from)?)
+            .map_err(|_| JsValue::from_str("Sale serialization failed"))
     }
 
     #[wasm_bindgen(js_name = invalidateInteroperabilityReviews)]

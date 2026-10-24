@@ -37,6 +37,8 @@ pub struct PsbtSigningEntryV1 {
     pub caption: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purchase: Option<crate::purchase::PurchaseDeclarationV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sale: Option<crate::sale::SaleDeclarationV1>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -73,10 +75,29 @@ impl PsbtBatchRequestV1 {
         let raw: serde_json::Value =
             serde_json::from_str(json).map_err(|_| "Invalid batch request")?;
         for entry in raw["entries"].as_array().ok_or("Invalid batch request")? {
-            for key in ["options", "operations", "caption", "purchase"] {
+            for key in ["options", "operations", "caption", "purchase", "sale"] {
                 if entry.get(key).is_some_and(serde_json::Value::is_null) {
                     return Err("Null batch control".into());
                 }
+            }
+            for key in ["payout", "parentEntryId", "scriptOperations"] {
+                if entry["sale"]
+                    .get(key)
+                    .is_some_and(serde_json::Value::is_null)
+                {
+                    return Err("Null sale control".into());
+                }
+            }
+            if entry["sale"]["scriptOperations"]
+                .as_array()
+                .is_some_and(|operations| {
+                    operations.iter().any(|op| {
+                        op.get("derivationPath")
+                            .is_some_and(serde_json::Value::is_null)
+                    })
+                })
+            {
+                return Err("Null script control".into());
             }
             for key in ["signInputs", "sighash", "finalize"] {
                 if entry["options"]
@@ -97,6 +118,9 @@ impl PsbtBatchRequestV1 {
         let mut ids = HashSet::new();
         let mut total = 0usize;
         for entry in &self.entries {
+            if let Some(sale) = &entry.sale {
+                sale.validate()?;
+            }
             if let Some(purchase) = &entry.purchase {
                 purchase.validate()?;
             }
@@ -313,6 +337,10 @@ pub struct ResolvedPsbtOperationV1 {
     pub value_sats: u64,
     pub kind: String,
     pub sighash: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leaf_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_form: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -373,9 +401,15 @@ impl PsbtBatchSigningPlanV1 {
                 return Err("Invalid signing plan entry".into());
             }
             let mut inputs = HashSet::new();
+            let mut groups =
+                std::collections::BTreeMap::<usize, Vec<&ResolvedPsbtOperationV1>>::new();
             for operation in &entry.operations {
                 if operation.input_index >= entry.input_count
-                    || !inputs.insert(operation.input_index)
+                    || !inputs.insert((
+                        operation.input_index,
+                        &operation.public_key,
+                        &operation.leaf_hash,
+                    ))
                     || operation.value_sats > 2_100_000_000_000_000
                     || operation.outpoint.parse::<bitcoin::OutPoint>().is_err()
                     || operation.address.len() > 160
@@ -391,7 +425,41 @@ impl PsbtBatchSigningPlanV1 {
                 {
                     return Err("Invalid signing operation".into());
                 }
+                if operation.kind != "p2tr-script-path"
+                    && (operation.leaf_hash.is_some() || operation.key_form.is_some())
+                {
+                    return Err("Unsupported signing operation".into());
+                }
+                let group = groups.entry(operation.input_index).or_default();
+                if !group.is_empty()
+                    && (operation.kind != "p2tr-script-path"
+                        || group.iter().any(|previous| {
+                            previous.kind != operation.kind
+                                || previous.leaf_hash != operation.leaf_hash
+                                || previous.derivation_path == operation.derivation_path
+                                || previous.public_key == operation.public_key
+                                || previous.address != operation.address
+                                || previous.outpoint != operation.outpoint
+                                || previous.value_sats != operation.value_sats
+                        }))
+                {
+                    return Err("Conflicting signing operations".into());
+                }
+                group.push(operation);
                 match operation.kind.as_str() {
+                    "p2tr-script-path"
+                        if [0, 1, 0x83].contains(&operation.sighash)
+                            && operation
+                                .public_key
+                                .parse::<bitcoin::secp256k1::XOnlyPublicKey>()
+                                .is_ok()
+                            && operation.leaf_hash.as_ref().is_some_and(|leaf| {
+                                leaf.parse::<bitcoin::TapLeafHash>().is_ok()
+                            })
+                            && operation
+                                .key_form
+                                .as_ref()
+                                .is_some_and(|form| ["raw", "bip86"].contains(&form.as_str())) => {}
                     "p2tr-key-path"
                         if [0, 1].contains(&operation.sighash)
                             && operation
@@ -402,6 +470,13 @@ impl PsbtBatchSigningPlanV1 {
                         if operation.sighash == 1
                             && operation.public_key.parse::<bitcoin::PublicKey>().is_ok() => {}
                     _ => return Err("Unsupported signing operation".into()),
+                }
+            }
+            for group in groups.values() {
+                if group.iter().any(|op| op.sighash == 0x83)
+                    && (group.len() != 2 || !group.iter().any(|op| [0, 1].contains(&op.sighash)))
+                {
+                    return Err("Insufficient signing commitment".into());
                 }
             }
         }

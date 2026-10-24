@@ -235,3 +235,43 @@ cargo doc -p zinc-core --no-deps
 ## License
 
 Licensed under MIT. See [LICENSE](./LICENSE).
+
+### Private fixed-consideration sale development
+
+The unreleased sale request path builds on the bounded PSBT batch contract.
+A `sale` declaration names every inscription in the spent lots, an exact owned
+payout, the exact miner fee and a maximum cardinal contribution. Core obtains
+complete, current root classification and confirmed/unspent prevouts from the
+configured Esplora and Ord sources before retaining a non-deserializable authority proof.
+The review binds the complete request and current wallet/account/chain state.
+No caller label, supplied parent or key origin creates that authority.
+
+The initial script model admits exact single CHECKSIG and mandatory two-key AND
+leaves only. Explicit operations select the key, leaf, key form and sighash.
+Raw active-account keys and BIP86-tweaked keys are verified by bounded derivation;
+only key families in the active signing layout are searched. Origins must match
+when supplied. Missing origins search indices 0–19 of external/internal chains;
+explicit valid active-account paths are bounded below index 1000. Sibling
+accounts and identity branches are excluded. Signers do not fall back to a key
+path, sign other leaves or expose private keys. Temporary signer keypairs are
+erased on drop, subject to normal process/compiler memory-copy limitations.
+
+Protected-asset `0x83` is refused as `signing.commitment_insufficient` unless a
+recognized condition on the same input and leaf requires a distinct wallet key
+using ALL/DEFAULT. Both operations must be explicitly selected and are released
+together. Input-wide sighash metadata must be absent for mixed modes. A foreign
+coordinator or an additional removable wallet input cannot supply that guarantee.
+A fixed payout alone does not preserve postage in later completions.
+
+One stable SegWit parent may feed a sale and mutually exclusive recovery
+alternative. Core authenticates original assets, propagates exact offsets and
+requires full postage preservation. Transfer into a custom output additionally
+requires a verified single leaf with owned internal and leaf keys; hidden sibling
+branches are refused. Recovery sends the named assets into owned Ordinals
+outputs. Rune- or rare-sat-bearing roots currently require additional asset
+authorization and are refused by this slice. Broader scripts, packages and hardware
+signing remain outside this capability. Signing never broadcasts or proves that
+an item has been listed, sold or recovered.
+
+This implementation is still undergoing native/WASM and application qualification.
+No release or all-platform runtime qualification is implied by these APIs.
