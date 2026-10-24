@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Generic signing interoperability
+- Give standard external signers exact per-policy ephemeral PSBT copies, including
+  lossless fixed-transaction v2 encoding for the Ledger SDK. Verify complete
+  device returns against original transaction fields and metadata, preserving
+  canonical foreign records and existing signatures. Public dapp input stays v0.
 - Bind standard external-signing preparation to exact script-matching key
   operations, purpose/network paths, selected inputs, sighashes and canonical
   PSBT/transaction hashes. Default device selection uses wallet ownership;

@@ -188,6 +188,12 @@ pub struct ExternalSignerCompatibilityV2 {
 /// Typed failures encountered while deriving requirements from a PSBT.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RequirementsDerivationError {
+    #[error("the device PSBT encoding cannot preserve this metadata")]
+    DeviceEncodingUnsupported,
+    #[error("the combined device signing payload exceeds 16 MiB")]
+    DevicePassPayloadLimit,
+    #[error("external signing requires more than eight distinct device account policies")]
+    DevicePassScopeUnsupported,
     #[error("external signing needs between one and 256 explicit key operations")]
     OperationScopeUnsupported,
     #[error("input #{input_index} has no unique script-bound signing origin")]
@@ -247,6 +253,8 @@ pub struct PreparedExternalSigningRequestV2 {
     pub signing_plan: ExternalSigningPlanV2,
     /// Exact selected key operations; family capabilities alone do not bind a key.
     pub operation_plan: ExternalSigningOperationPlanV1,
+    /// Ephemeral origin-scoped copies, never the canonical return baseline.
+    pub device_signing_passes: Vec<crate::external_passes::ExternalSigningDevicePassV1>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,7 +500,7 @@ fn input_derivation(
     (keys.len() == 1).then(|| keys[0].1.clone())
 }
 
-fn ecdsa_key_matches(
+pub(crate) fn ecdsa_key_matches(
     script: &Script,
     redeem: Option<&ScriptBuf>,
     key: bitcoin::secp256k1::PublicKey,

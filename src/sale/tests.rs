@@ -40,6 +40,7 @@ fn entry(id: &str, psbt: &Psbt, sale: SaleDeclarationV1) -> PsbtSigningEntryV1 {
         psbt: encode(psbt),
         encoding: "base64".into(),
         options: SignOptions {
+            signing_addresses: None,
             sign_inputs: Some(vec![0]),
             sighash: None,
             finalize: false,

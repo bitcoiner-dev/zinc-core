@@ -106,6 +106,7 @@ mod tests {
             .sign_psbt(
                 unsigned_b64,
                 Some(SignOptions {
+                    signing_addresses: None,
                     sign_inputs: None,
                     sighash: None,
                     finalize: false,
@@ -142,6 +143,7 @@ mod tests {
                 psbt.update_input_with_descriptor(0, &descriptor).unwrap();
                 let unknown = b64(&psbt.serialize());
                 let options = Some(SignOptions {
+                    signing_addresses: None,
                     sign_inputs: selected,
                     sighash: None,
                     finalize: false,
@@ -211,6 +213,7 @@ mod tests {
             .unwrap_err()
             .contains("not classified"));
         let options = Some(SignOptions {
+            signing_addresses: None,
             sign_inputs: Some(vec![0]),
             sighash: None,
             finalize: false,
@@ -245,6 +248,7 @@ mod tests {
     fn prepare_external_rejects_out_of_bounds_sign_index() {
         let (w, unsigned) = setup();
         let opts = SignOptions {
+            signing_addresses: None,
             sign_inputs: Some(vec![5]),
             sighash: None,
             finalize: false,
@@ -259,6 +263,7 @@ mod tests {
     fn prepare_external_rejects_duplicate_sign_index() {
         let (w, unsigned) = setup();
         let opts = SignOptions {
+            signing_addresses: None,
             sign_inputs: Some(vec![0, 0]),
             sighash: None,
             finalize: false,
@@ -274,6 +279,7 @@ mod tests {
         let (w, unsigned) = setup();
         // 0x83 = SIGHASH_SINGLE | ANYONECANPAY — disallowed.
         let opts = SignOptions {
+            signing_addresses: None,
             sign_inputs: None,
             sighash: Some(0x83),
             finalize: false,

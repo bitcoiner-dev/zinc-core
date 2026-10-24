@@ -215,6 +215,7 @@ pub fn create_offer(
         .sign_psbt(
             &unsigned_psbt_base64,
             Some(SignOptions {
+                signing_addresses: None,
                 sign_inputs: Some(buyer_input_indices.clone()),
                 sighash: None,
                 finalize: true,

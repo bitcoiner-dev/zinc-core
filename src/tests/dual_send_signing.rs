@@ -155,6 +155,7 @@ fn assert_payment_send_finalizes_correctly(payment_type: PaymentAddressType) {
         .sign_psbt(
             &unsigned_psbt,
             Some(SignOptions {
+                signing_addresses: None,
                 sign_inputs: None,
                 sighash: None,
                 finalize: true,

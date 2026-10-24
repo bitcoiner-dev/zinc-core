@@ -127,6 +127,7 @@ pub(crate) fn setup(scheme: AddressScheme) -> (ZincWallet, Psbt, Transaction) {
 }
 fn options(indices: Vec<usize>, finalize: bool) -> SignOptions {
     SignOptions {
+        signing_addresses: None,
         sign_inputs: Some(indices),
         sighash: None,
         finalize,
@@ -214,6 +215,7 @@ fn finalization_and_sighash_override_are_scoped_to_approved_inputs() {
                 .sign_psbt(
                     &encode(&original),
                     Some(SignOptions {
+                        signing_addresses: None,
                         sign_inputs: Some(vec![1]),
                         sighash: Some(1),
                         finalize: true,
@@ -255,6 +257,7 @@ fn selected_partial_sighashes_conflicts_and_noop_scopes_refuse() {
         .sign_psbt(
             &encode(&conflict),
             Some(SignOptions {
+                signing_addresses: None,
                 sign_inputs: Some(vec![1]),
                 sighash: Some(0),
                 finalize: false

@@ -120,6 +120,7 @@ fn mixed(scheme: AddressScheme) -> (ZincWallet, Psbt, Transaction) {
 
 fn options() -> SignOptions {
     SignOptions {
+        signing_addresses: None,
         sign_inputs: Some(vec![1]),
         sighash: None,
         finalize: false,
@@ -256,6 +257,7 @@ fn unselected_wallet_taproot_input_cannot_exempt_non_taproot_signing() {
     // Selecting only Taproot must retain the existing witness-only multiparty behavior,
     // even though an owned non-Taproot input is present but deliberately not signed.
     let taproot_only = Some(SignOptions {
+        signing_addresses: None,
         sign_inputs: Some(vec![2]),
         sighash: None,
         finalize: false,

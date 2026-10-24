@@ -188,6 +188,7 @@ fn restored_seed_wallet_signs_and_finalizes_from_persisted_state() {
         .sign_psbt(
             &unsigned,
             Some(SignOptions {
+                signing_addresses: None,
                 sign_inputs: None,
                 sighash: None,
                 finalize: true,

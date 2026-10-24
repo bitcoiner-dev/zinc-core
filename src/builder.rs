@@ -314,6 +314,10 @@ pub struct SignOptions {
     /// Restrict signing to specific input indices.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_inputs: Option<Vec<usize>>,
+    /// Optional exact address constraint for every selected input. These only
+    /// narrow already-owned signing operations; addresses never grant ownership.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_addresses: Option<Vec<SigningAddressConstraintV1>>,
     /// Override the PSBT sighash type as raw `u8`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sighash: Option<u8>,
@@ -321,6 +325,14 @@ pub struct SignOptions {
     /// Defaults to false for dApp/marketplace compatibility.
     #[serde(default)]
     pub finalize: bool,
+}
+
+/// Caller-declared address for one selected input, checked against its prevout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SigningAddressConstraintV1 {
+    pub input_index: usize,
+    pub address: String,
 }
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -7098,6 +7110,37 @@ impl ZincWallet {
                 ));
             }
         }
+        if let Some(constraints) = options.and_then(|options| options.signing_addresses.as_ref()) {
+            if constraints.len() != indices.len() {
+                return Err(
+                    "Security Violation: Signing addresses must cover the selected inputs".into(),
+                );
+            }
+            let mut constrained = std::collections::HashSet::new();
+            for constraint in constraints {
+                let index = constraint.input_index;
+                if !seen.contains(&index) || !constrained.insert(index) {
+                    return Err(
+                        "Security Violation: Invalid or duplicate signing address scope".into(),
+                    );
+                }
+                let address = Address::<NetworkUnchecked>::from_str(&constraint.address)
+                    .map_err(|_| {
+                        format!("Security Violation: Invalid signing address for input #{index}")
+                    })?
+                    .require_network(self.network())
+                    .map_err(|_| {
+                        format!("Security Violation: Invalid signing address for input #{index}")
+                    })?;
+                let prevout = Self::declared_prevout(psbt, index)
+                    .ok_or("Security Violation: Signing address has no prevout")?;
+                if address.script_pubkey() != prevout.script_pubkey {
+                    return Err(format!(
+                        "Security Violation: Signing address does not match input #{index}"
+                    ));
+                }
+            }
+        }
         Ok(indices)
     }
 
@@ -7837,9 +7880,8 @@ impl ZincWallet {
     > {
         use crate::external_signing::{
             check_external_signer_compatibility_v2, derive_external_signing_operation_plan_v1,
-            derive_external_signing_plan_v2, derive_external_signing_requirements_v2,
-            PrepareExternalSigningErrorV2, PreparedExternalSigningRequestV2,
-            EXTERNAL_SIGNING_SCHEMA_V2,
+            derive_external_signing_requirements_v2, PrepareExternalSigningErrorV2,
+            PreparedExternalSigningRequestV2, EXTERNAL_SIGNING_SCHEMA_V2,
         };
         use base64::Engine;
 
@@ -7881,12 +7923,46 @@ impl ZincWallet {
                 compatibility,
             });
         }
+        let signing_plan = self
+            .external_signing_plan_for_device(&prepared_psbt)
+            .map_err(|message| PrepareExternalSigningErrorV2::RequirementsInvalid { message })?;
+        let operation_plan = derive_external_signing_operation_plan_v1(
+            &prepared_psbt,
+            &required_input_indices,
+            selected_options
+                .as_ref()
+                .is_some_and(|options| options.finalize),
+            self.network(),
+        )
+        .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
+            message: error.to_string(),
+        })?;
+        let device_signing_passes = crate::external_passes::derive_device_signing_passes(
+            &prepared_psbt,
+            &operation_plan,
+            &signing_plan,
+        )
+        .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
+            message: error.to_string(),
+        })?;
+
+        Ok(PreparedExternalSigningRequestV2 {
+            schema_version: EXTERNAL_SIGNING_SCHEMA_V2,
+            prepared_psbt_base64,
+            requirements,
+            signing_plan,
+            operation_plan,
+            device_signing_passes,
+        })
+    }
+
+    fn external_signing_plan_for_device(
+        &self,
+        prepared_psbt: &Psbt,
+    ) -> Result<crate::external_signing::ExternalSigningPlanV2, String> {
         let mut signing_plan =
-            derive_external_signing_plan_v2(&prepared_psbt, self.vault_wallet.network()).map_err(
-                |error| PrepareExternalSigningErrorV2::RequirementsInvalid {
-                    message: error.to_string(),
-                },
-            )?;
+            crate::external_signing::derive_external_signing_plan_v2(prepared_psbt, self.network())
+                .map_err(|error| error.to_string())?;
         // Public PSBT origins do not prove change ownership. Preserve those
         // records in the canonical PSBT, but never turn a foreign output into
         // path-based device change merely because it carries an origin hint.
@@ -7901,25 +7977,7 @@ impl ZincWallet {
                 output.derivation = None;
             }
         }
-        let operation_plan = derive_external_signing_operation_plan_v1(
-            &prepared_psbt,
-            &required_input_indices,
-            selected_options
-                .as_ref()
-                .is_some_and(|options| options.finalize),
-            self.network(),
-        )
-        .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
-            message: error.to_string(),
-        })?;
-
-        Ok(PreparedExternalSigningRequestV2 {
-            schema_version: EXTERNAL_SIGNING_SCHEMA_V2,
-            prepared_psbt_base64,
-            requirements,
-            signing_plan,
-            operation_plan,
-        })
+        Ok(signing_plan)
     }
 
     /// Fill the derivation metadata an external signer (e.g. a Ledger) needs on
@@ -8094,6 +8152,111 @@ impl ZincWallet {
         }
 
         Ok(base64::engine::general_purpose::STANDARD.encode(psbt.serialize()))
+    }
+
+    /// Verify independent SDK-scoped passes against the original canonical
+    /// PSBT, then merge only their exact selected signatures. No partial result
+    /// is returned if any pass, metadata or cryptographic check fails.
+    pub fn verify_external_signing_passes(
+        &self,
+        canonical_psbt_base64: &str,
+        signed_passes: &[String],
+        required_input_indices: Option<&[usize]>,
+        finalize: bool,
+    ) -> Result<String, String> {
+        use crate::external_passes::{
+            derive_device_signing_passes, validate_device_return_metadata,
+        };
+        use crate::external_signing::derive_external_signing_operation_plan_v1;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let decode = |encoded: &str| -> Result<Psbt, String> {
+            if encoded.len() > 4 * (4usize * 1024 * 1024).div_ceil(3) {
+                return Err("Device PSBT exceeds the resource limit".into());
+            }
+            let bytes = STANDARD
+                .decode(encoded)
+                .map_err(|_| "Invalid device PSBT base64")?;
+            Psbt::deserialize(&bytes).map_err(|_| "Invalid device PSBT".into())
+        };
+        if signed_passes.is_empty() || signed_passes.len() > 8 {
+            return Err("Security Violation: Invalid device signing pass count".into());
+        }
+        let original = decode(canonical_psbt_base64)?;
+        let selected = self.selected_signing_inputs(
+            &original,
+            Some(&SignOptions {
+                sign_inputs: required_input_indices.map(<[usize]>::to_vec),
+                ..Default::default()
+            }),
+        )?;
+        let operations = derive_external_signing_operation_plan_v1(
+            &original,
+            &selected,
+            finalize,
+            self.network(),
+        )
+        .map_err(|error| error.to_string())?;
+        let signing = self.external_signing_plan_for_device(&original)?;
+        let passes = derive_device_signing_passes(&original, &operations, &signing)
+            .map_err(|error| error.to_string())?;
+        if passes.len() != signed_passes.len() {
+            return Err("Security Violation: Device signing pass coverage changed".into());
+        }
+        let mut merged = original.clone();
+        for (pass, returned) in passes.iter().zip(signed_passes) {
+            let before = decode(&pass.psbt_base64)?;
+            if returned.len() > 4 * (4usize * 1024 * 1024).div_ceil(3) {
+                return Err("Device PSBT exceeds the resource limit".into());
+            }
+            let bytes = STANDARD
+                .decode(returned)
+                .map_err(|_| "Invalid device PSBT base64")?;
+            let after = crate::device_psbt_v2::decode_return(&bytes, &before)?;
+            validate_device_return_metadata(&before, &after, &pass.input_indices)?;
+            let normalized = STANDARD.encode(after.serialize());
+            let checked = self.verify_external_signed_psbt(
+                &pass.psbt_base64,
+                &normalized,
+                Some(&pass.input_indices),
+                false,
+            )?;
+            let checked = decode(&checked)?;
+            for &index in &pass.input_indices {
+                let target = &mut merged.inputs[index];
+                let verified = &checked.inputs[index];
+                target.partial_sigs.clone_from(&verified.partial_sigs);
+                target.tap_key_sig = verified.tap_key_sig;
+                target.tap_script_sigs.clone_from(&verified.tap_script_sigs);
+                target
+                    .final_script_sig
+                    .clone_from(&verified.final_script_sig);
+                target
+                    .final_script_witness
+                    .clone_from(&verified.final_script_witness);
+            }
+        }
+        let merged = STANDARD.encode(merged.serialize());
+        let verified = self.verify_external_signed_psbt(
+            canonical_psbt_base64,
+            &merged,
+            Some(&selected),
+            finalize,
+        )?;
+        if finalize {
+            return Ok(verified);
+        }
+        // This route uses separate SDK copies: selected origins in the
+        // canonical result no longer need the legacy multi-pass cleanup.
+        let mut result = decode(&verified)?;
+        for &index in &selected {
+            result.inputs[index]
+                .bip32_derivation
+                .clone_from(&original.inputs[index].bip32_derivation);
+            result.inputs[index]
+                .tap_key_origins
+                .clone_from(&original.inputs[index].tap_key_origins);
+        }
+        Ok(STANDARD.encode(result.serialize()))
     }
 
     /// Verify a PSBT that was signed externally (e.g. by a hardware wallet).

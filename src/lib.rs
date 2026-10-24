@@ -47,11 +47,13 @@ pub mod crypto;
 /// Current UTXO synchronization, separate from paginated Activity history.
 pub mod current_state;
 pub mod dapp_utxos;
+mod device_psbt_v2;
 #[cfg(any(target_arch = "wasm32", test))]
 mod discovery_activity_memo;
 pub mod error;
 #[cfg(test)]
 mod external_operation_tests;
+pub mod external_passes;
 #[cfg(test)]
 mod external_return_tests;
 /// Vendor-neutral capability negotiation for hardware and other external signers.
@@ -116,12 +118,13 @@ pub use builder::{
     InscriptionTransferConstructionSnapshot, InscriptionTransferFeeInputFact,
     InscriptionTransferInputFact, InscriptionTransferIntentDetails,
     InscriptionTransferIntentRequest, PaymentAddressType, ProfileMode, RuneTransferIntent,
-    RuneTransferResult, ScanPolicy, Seed64, SignOptions, SmartSendWithSalvageIntentDetails,
-    SmartSendWithSalvageIntentRequest, SyncRequestType, SyncSleeper, WalletBuilder, WalletKind,
-    ZincBalance, ZincPersistence, ZincSyncRequest, ZincWallet, ABSURD_FEE_RATE_SAT_VB,
-    ABSURD_FEE_SATS, MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
+    RuneTransferResult, ScanPolicy, Seed64, SignOptions, SigningAddressConstraintV1,
+    SmartSendWithSalvageIntentDetails, SmartSendWithSalvageIntentRequest, SyncRequestType,
+    SyncSleeper, WalletBuilder, WalletKind, ZincBalance, ZincPersistence, ZincSyncRequest,
+    ZincWallet, ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS, MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
 };
 pub use error::{ZincError, ZincResult};
+pub use external_passes::ExternalSigningDevicePassV1;
 pub use external_signing::{
     check_external_signer_compatibility_v2, classify_external_signing_output,
     derive_external_signing_plan_v2, derive_external_signing_requirements_v2,
@@ -4222,6 +4225,39 @@ impl ZincWasmWallet {
                 "Wallet busy (applyExternalSignedTransaction): {error}"
             ))),
         }
+    }
+
+    /// Verify a PSBT signed externally by a hardware wallet.
+    #[wasm_bindgen(js_name = verifyExternalSigningPasses)]
+    pub fn verify_external_signing_passes(
+        &self,
+        canonical_psbt_base64: &str,
+        signed_passes: JsValue,
+        required_input_indices: JsValue,
+        finalize: bool,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let passes: Vec<String> = serde_wasm_bindgen::from_value(signed_passes)
+            .map_err(|_| JsValue::from_str("Invalid device signing passes"))?;
+        let indices: Option<Vec<usize>> =
+            if required_input_indices.is_null() || required_input_indices.is_undefined() {
+                None
+            } else {
+                Some(
+                    serde_wasm_bindgen::from_value(required_input_indices)
+                        .map_err(|_| JsValue::from_str("Invalid required device input indices"))?,
+                )
+            };
+        self.inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (verifyExternalSigningPasses)"))?
+            .verify_external_signing_passes(
+                canonical_psbt_base64,
+                &passes,
+                indices.as_deref(),
+                finalize,
+            )
+            .map_err(JsValue::from)
     }
 
     /// Verify a PSBT signed externally by a hardware wallet.

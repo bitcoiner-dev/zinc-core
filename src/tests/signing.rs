@@ -129,6 +129,7 @@ mod tests {
 
         // 4. Test: Sign ONLY Input 1 (Index 1)
         let options = SignOptions {
+            signing_addresses: None,
             sign_inputs: Some(vec![1]),
             sighash: None,
             finalize: false,
@@ -316,6 +317,7 @@ mod tests {
                 .sign_psbt(
                     &psbt_base64,
                     Some(SignOptions {
+                        signing_addresses: None,
                         sign_inputs: Some(vec![0]),
                         sighash: Some(disallowed_sighash),
                         finalize: false,
@@ -391,6 +393,7 @@ mod tests {
             .sign_psbt(
                 &psbt_base64,
                 Some(SignOptions {
+                    signing_addresses: None,
                     sign_inputs: Some(vec![1]),
                     sighash: None,
                     finalize: false,
@@ -489,6 +492,7 @@ mod tests {
             .sign_psbt(
                 &psbt_base64,
                 Some(SignOptions {
+                    signing_addresses: None,
                     sign_inputs: Some(vec![0]),
                     sighash: None,
                     finalize: false,
@@ -540,6 +544,7 @@ mod tests {
             .sign_psbt(
                 &psbt_base64,
                 Some(SignOptions {
+                    signing_addresses: None,
                     sign_inputs: Some(vec![0]),
                     sighash: None,
                     finalize: false,
@@ -729,6 +734,7 @@ mod tests {
         let signed = builder.sign_psbt(
             &psbt_base64,
             Some(SignOptions {
+                signing_addresses: None,
                 sign_inputs: Some(vec![0]),
                 sighash: None,
                 finalize: false,
@@ -998,6 +1004,7 @@ mod pairing_identity {
         let signed_b64 = match wallet.sign_psbt(
             &b64,
             Some(SignOptions {
+                signing_addresses: None,
                 sign_inputs: None,
                 sighash: None,
                 finalize: false,
