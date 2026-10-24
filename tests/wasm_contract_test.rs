@@ -69,13 +69,29 @@ fn message_proof_wasm_rejects_extra_options_versions_and_duplicate_fields() {
     for (key, value) in [
         ("version", serde_json::json!(2)),
         ("isMessage", serde_json::json!(true)),
-        ("scheme", serde_json::json!("bip322-full")),
+        ("scheme", serde_json::json!("bip322-unknown")),
+        ("scheme", serde_json::json!("proof-of-funds")),
         ("message", serde_json::json!("x".repeat(4097))),
     ] {
         let mut changed = req.clone();
         changed[key] = value;
         assert!(w.sign_message_proof(&changed.to_string()).is_err());
     }
+    // Full is now a qualified domain, not an unknown-format refusal. Exercise
+    // the actual WASM boundary and verify the returned encoding in the full
+    // proof domain; malformed full fields must still fail closed.
+    let mut full = req.clone();
+    full["scheme"] = serde_json::json!("bip322-full");
+    let full_proof = w.sign_message_proof(&full.to_string()).unwrap();
+    assert!(full_proof.starts_with("ful"));
+    let parsed = serde_json::from_value(full.clone()).unwrap();
+    let facts =
+        zinc_core::message_signing::full::verify(&parsed, bitcoin::Network::Regtest, &full_proof)
+            .unwrap();
+    assert!(facts.selected_outputs.is_empty());
+    assert!(!facts.current_unspent_established);
+    full["txVersion"] = serde_json::json!(1);
+    assert!(w.sign_message_proof(&full.to_string()).is_err());
     let duplicate = req.to_string().replacen('{', "{\"version\":1,", 1);
     assert!(w.sign_message_proof(&duplicate).is_err());
 }
