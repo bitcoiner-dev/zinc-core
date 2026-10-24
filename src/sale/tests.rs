@@ -1012,7 +1012,11 @@ fn fixed_index_custom_script_refuses_sibling_origin_and_explicit_path() {
             script_fixture_profile(false, origins, true, Some(3));
         if origins {
             let mut psbt = decode(&request.entries[0].psbt);
-            for (_, (_, (_, path))) in psbt.inputs[0].tap_key_origins.iter_mut() {
+            for (_, path) in psbt.inputs[0]
+                .tap_key_origins
+                .values_mut()
+                .map(|(_, origin)| origin)
+            {
                 *path = "m/86'/1'/0'/0/4".parse().unwrap();
             }
             request.entries[0].psbt = encode(&psbt);
