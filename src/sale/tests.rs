@@ -921,3 +921,19 @@ fn standard_sale_selection_cannot_smuggle_unapproved_script_operations() {
         assert!(wallet.sale_reviews.is_empty());
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn overlapping_backend_resolutions_retain_only_one_completed_sale_authority() {
+    let (mut wallet, request, assets) = script_fixture(false, false);
+    let first = resolved(&mut wallet, &request, assets.clone());
+    let mut second_request = request.clone();
+    second_request.entries[0].caption = Some("Second explicit review".into());
+    let second = resolved(&mut wallet, &second_request, assets);
+    wallet.apply_sale_review(first).unwrap();
+    wallet.preflight_psbt_batch(&request).unwrap();
+    wallet.apply_sale_review(second).unwrap();
+    assert_eq!(wallet.sale_reviews.len(), 1);
+    assert!(wallet.preflight_psbt_batch(&request).is_err());
+    wallet.preflight_psbt_batch(&second_request).unwrap();
+}

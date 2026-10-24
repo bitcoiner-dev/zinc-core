@@ -1103,6 +1103,10 @@ impl ZincWallet {
             version: 1,
             entries: reviews,
         };
+        // A late async resolution cannot grow an unbounded proof cache. Only
+        // this completed review remains authoritative; an evicted review fails
+        // closed at preflight/signing rather than reviving another request.
+        self.sale_reviews.clear();
         self.sale_reviews.insert(
             request_hash(&capture.request)?,
             VerifiedSaleBatch {
