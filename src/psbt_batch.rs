@@ -365,6 +365,7 @@ pub struct ResolvedPsbtOperationV1 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PsbtEntrySigningPlanV1 {
+    pub review_facts: crate::review_facts::ReviewFactsV1,
     pub id: String,
     pub unsigned_txid: String,
     pub input_count: usize,
@@ -405,6 +406,7 @@ impl PsbtBatchSigningPlanV1 {
         }
         let mut ids = HashSet::new();
         for entry in &self.entries {
+            entry.review_facts.validate(entry.input_count)?;
             if !ids.insert(&entry.id)
                 || entry.id.is_empty()
                 || entry.id.len() > 64

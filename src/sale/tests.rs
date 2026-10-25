@@ -2258,3 +2258,32 @@ fn external_standard_batch_producer_cannot_borrow_reviewed_sale_policy() {
         assert!(wallet.sign_psbt_batch(&req).is_err());
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn typed_sale_original_suffix_caution_survives_cached_review_and_final_plan() {
+    use base64::Engine;
+    let (mut wallet, mut request, assets) = standard();
+    for entry in &mut request.entries {
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode(&entry.psbt)
+            .unwrap();
+        bytes.push(0);
+        entry.psbt = base64::engine::general_purpose::STANDARD.encode(bytes);
+    }
+    let review = authorize(&mut wallet, &mut request, assets);
+    let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+    for (entry, analysis) in plan.entries.iter().zip(review.entries) {
+        assert_eq!(entry.review_facts.findings, analysis.analysis.findings);
+        assert!(entry
+            .review_facts
+            .findings
+            .iter()
+            .any(|f| f.code == crate::review_facts::FindingCode::TrailingPsbtData));
+        assert_ne!(
+            entry.review_facts.level,
+            crate::ordinals::shield::WarningLevel::Safe
+        );
+    }
+    wallet.sign_psbt_batch(&request).unwrap();
+}

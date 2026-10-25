@@ -1,4 +1,4 @@
-//! Fixed-price listing primitives inspired by ord.net passthrough sale PSBTs.
+//! Fixed-price passthrough sale PSBT primitives.
 //!
 //! This module is intentionally separate from the generic wallet signer. Listing
 //! sales require `SIGHASH_SINGLE | SIGHASH_ANYONECANPAY`, which is unsafe unless
@@ -206,7 +206,7 @@ pub struct ListingBuyerFundingInput {
     pub witness_utxo: TxOut,
 }
 
-/// Optional CPFP anchor output for fee bumping, per ord.net specification.
+/// Optional CPFP anchor output for fee bumping, for the passthrough sale format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnchorOutput {
     /// Script receiving the anchor output (buyer-controlled for CPFP spending).
@@ -295,7 +295,7 @@ pub struct FinalizedListingSaleResultV1 {
     pub passthrough_witness_items: usize,
 }
 
-/// Build the ord.net-style script-path leaf: `multi_a(2, seller, coordinator)`.
+/// Build the two-party script-path leaf: `multi_a(2, seller, coordinator)`.
 pub fn passthrough_tapscript(
     seller_pubkey: XOnlyPublicKey,
     coordinator_pubkey: XOnlyPublicKey,

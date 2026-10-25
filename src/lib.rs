@@ -93,6 +93,7 @@ pub mod psbt_batch;
 mod public_account_keys;
 pub mod purchase;
 mod review_authority;
+pub mod review_facts;
 pub mod sale;
 pub mod sale_package;
 mod sale_script;

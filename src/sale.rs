@@ -944,6 +944,7 @@ impl ZincWallet {
             )
             .map_err(|_| "sale.analysis_failed")?;
             self.apply_wallet_context_to_analysis(&mut analysis);
+            crate::review_facts::apply_encoding_findings(&mut analysis, &entry.psbt)?;
             for index in &owned_indices {
                 analysis.inputs[*index].is_mine = true;
             }
@@ -1242,7 +1243,9 @@ impl ZincWallet {
         };
         let proof = self.require_sale_review(request)?;
         let mut entries = Vec::new();
-        for (entry, prepared) in request.entries.iter().zip(&proof.entries) {
+        for (entry_index, (entry, prepared)) in
+            request.entries.iter().zip(&proof.entries).enumerate()
+        {
             let mut operations = Vec::new();
             for index in &prepared.standard_indices {
                 let keys = input_key_sources(&prepared.psbt, *index)?;
@@ -1307,7 +1310,19 @@ impl ZincWallet {
                     });
                 }
             }
+            let review = &proof.review.entries[entry_index];
+            let constrained = review.action.evidence_status == "verified-current-sources"
+                && ["exact-transaction", "mandatory-same-input-all-signature"]
+                    .contains(&review.action.commitment_scope.as_str());
+            let review_facts = crate::review_facts::derive_review_facts(
+                &prepared.psbt,
+                &review.analysis,
+                &operations,
+                |script| self.owns_output_script(script),
+                constrained,
+            );
             entries.push(PsbtEntrySigningPlanV1 {
+                review_facts,
                 id: entry.id.clone(),
                 unsigned_txid: prepared.psbt.unsigned_tx.compute_txid().to_string(),
                 input_count: prepared.psbt.inputs.len(),

@@ -223,3 +223,26 @@ roots, transactions, prepared requests and actual Ledger SDK PSBT v2 returns;
 no recovery phrase or private key is included. Compiled WASM tests call the real
 JavaScript class methods, verify those returns, and exercise source, lock, bound
 and late-return refusals. Host and physical qualification remain separate.
+
+## Typed review presentation (unreleased)
+
+Every `PsbtEntrySigningPlanV1` contains `reviewFacts` schema 1: Core's presentation
+level, typed findings, an informational-incoming flag and optional exact incoming
+postage allocations. `AnalysisResult.findings` is the same machine-readable
+finding set; legacy `warnings` remain human-readable detail only. Warning wording,
+site origin and captions do not participate in classification. Existing signing
+and asset rules, current confirmed-parent requirements and authority bindings are
+unchanged. Core regenerates these facts when preflighting the final signing or
+external-return request; hosts cannot supply review facts as authority.
+
+Informational incoming presentation requires verified complete assets and flow,
+owned selected ALL/DEFAULT operations, owned inscription destinations and whole
+foreign postage preservation without gratuitous tail padding. Typed danger and
+other substantive findings retain their risk floor. Foreign commitments are read
+from the actual PSBT in Core, not inferred from one marketplace's format.
+
+Established resolver failures use bounded `REVIEW_BLOCKED_V1:` JSON diagnostics
+with a closed code, optional input index and conservatively established ownership.
+The public `review_facts::parse_review_blocked_error` parser rejects unknown
+versions/codes, extra keys and oversized payloads. Diagnostics include no outpoints,
+source URLs or transaction bodies. Unknown legacy failures remain refusals.

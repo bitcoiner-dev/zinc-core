@@ -130,6 +130,9 @@ pub struct AnalysisResult {
     #[serde(default)]
     /// Human-readable warnings explaining risky conditions.
     pub warnings: Vec<String>, // Human readable warnings (e.g. SIGHASH types)
+    /// Stable machine findings. Human warning text never confers authority.
+    #[serde(default)]
+    pub findings: Vec<crate::review_facts::ReviewFindingV1>,
     #[serde(default)]
     /// Input metadata used for analysis explainability.
     pub inputs: Vec<InputInfo>,
@@ -283,6 +286,13 @@ pub fn analyze_psbt_with_context(
     // Partial scope cannot see unscoped inputs' runes: never emit exact
     // amounts that might be wrong.
     if ctx.input_scope.is_some() {
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::PartialScope,
+                WarningLevel::Warn,
+                None,
+            ));
         analysis.warnings.push(
             "Rune flow is not simulated under partial-scope analysis; rune movement may be incomplete.".to_string(),
         );
@@ -311,6 +321,24 @@ pub fn analyze_psbt_with_context(
         }
     }
 
+    if !flow.warnings.is_empty()
+        || flow.danger
+        || flow.actions.etching.is_some()
+        || flow.actions.mint_amount_unknown
+        || flow.actions.default_transfer_without_runestone
+    {
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::RuneFlow,
+                if flow.danger {
+                    WarningLevel::Danger
+                } else {
+                    WarningLevel::Warn
+                },
+                None,
+            ));
+    }
     analysis.warnings.extend(flow.warnings);
     let escalate_to_warn = flow.actions.etching.is_some()
         || flow.actions.mint_amount_unknown
@@ -406,6 +434,13 @@ fn apply_rare_sat_flow(analysis: &mut AnalysisResult, known: &KnownRareSats) {
         .any(|input| !input.rare_sats.is_empty());
     if !analysis.rare_sats_burned.is_empty() {
         analysis.warning_level = WarningLevel::Danger;
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::RareSatBurn,
+                WarningLevel::Danger,
+                None,
+            ));
         analysis.warnings.push(format!(
             "{} protected rare sat(s) would be paid as miner fee.",
             analysis.rare_sats_burned.len()
@@ -414,6 +449,13 @@ fn apply_rare_sat_flow(analysis: &mut AnalysisResult, known: &KnownRareSats) {
         if analysis.warning_level == WarningLevel::Safe {
             analysis.warning_level = WarningLevel::Warn;
         }
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::RareSatMovement,
+                WarningLevel::Warn,
+                None,
+            ));
         analysis.warnings.push(
             "This transaction moves protected rare sats. Verify their highlighted destination before signing."
                 .to_string(),
@@ -436,6 +478,13 @@ pub fn apply_asset_verification(analysis: &mut AnalysisResult, assets_verified: 
         return;
     }
 
+    analysis
+        .findings
+        .push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::AssetsUnverified,
+            WarningLevel::Warn,
+            None,
+        ));
     analysis.warnings.push(
         "Inscription and rune data for this wallet is unverified. A clean result here does not mean this transaction is safe."
             .to_string(),
@@ -622,6 +671,7 @@ pub fn analyze_psbt_with_scope(
     let mut inscription_destinations = HashMap::new();
     let mut fee_sats = 0;
     let mut warnings = Vec::new();
+    let mut findings = Vec::new();
 
     let mut inputs_info = Vec::new();
     let mut outputs_info = Vec::new();
@@ -645,6 +695,11 @@ pub fn analyze_psbt_with_scope(
 
             if anyone_can_pay {
                 warning_level = WarningLevel::Warn;
+                findings.push(crate::review_facts::ReviewFindingV1::new(
+                    crate::review_facts::FindingCode::AnyoneCanPay,
+                    WarningLevel::Warn,
+                    Some(i),
+                ));
                 warnings.push(format!(
                     "Input #{i} uses ANYONECANPAY. Inputs can be added."
                 ));
@@ -654,6 +709,11 @@ pub fn analyze_psbt_with_scope(
                 2 => {
                     // SIGHASH_NONE
                     warning_level = WarningLevel::Danger;
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::SighashNone,
+                        WarningLevel::Danger,
+                        Some(i),
+                    ));
                     warnings.push(format!(
                         "Input #{i} uses SIGHASH_NONE. Outputs can be changed!"
                     ));
@@ -664,6 +724,11 @@ pub fn analyze_psbt_with_scope(
                     if warning_level != WarningLevel::Danger {
                         warning_level = WarningLevel::Warn;
                     }
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::SighashSingle,
+                        WarningLevel::Warn,
+                        Some(i),
+                    ));
                     warnings.push(format!(
                         "Input #{i} uses SIGHASH_SINGLE. Check output matching."
                     ));
@@ -1017,6 +1082,11 @@ pub fn analyze_psbt_with_scope(
                     );
                     inscriptions_burned.push(key.clone());
                     warning_level = WarningLevel::Danger;
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::InscriptionBurn,
+                        WarningLevel::Danger,
+                        None,
+                    ));
                     warnings.push(format!(
                         "Inscription {} is routed to an unspendable OP_RETURN output and will be permanently burned.",
                         shorten_id(key)
@@ -1035,6 +1105,13 @@ pub fn analyze_psbt_with_scope(
 
                 // Burial Check: Merging into large UTXO (> 10k sats)
                 // Only warn if not already Danger
+                if output_value > 10_000 {
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::LargePostage,
+                        WarningLevel::Warn,
+                        None,
+                    ));
+                }
                 if output_value > 10_000 && warning_level == WarningLevel::Safe {
                     warning_level = WarningLevel::Warn;
                 }
@@ -1042,6 +1119,11 @@ pub fn analyze_psbt_with_scope(
                 // Warn if UTXO size changed (Output Value != Input Value)
                 if output_value != *original_input_value {
                     warning_level = WarningLevel::Warn;
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::PostageChanged,
+                        WarningLevel::Warn,
+                        None,
+                    ));
                     warnings.push(format!(
                         "Inscription {} UTXO size changed ({} -> {} sats). Verify this is intended.", 
                         shorten_id(key), original_input_value, output_value
@@ -1077,6 +1159,11 @@ pub fn analyze_psbt_with_scope(
         if !inscription_destinations.contains_key(key) {
             // It wasn't found in any output range -> BURNED
             inscriptions_burned.push(key.clone());
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::InscriptionBurn,
+                WarningLevel::Danger,
+                None,
+            ));
             warning_level = WarningLevel::Danger;
 
             // Record it as burned in destinations too for completeness
@@ -1104,6 +1191,11 @@ pub fn analyze_psbt_with_scope(
     );
 
     if let Some(scope_indices) = normalized_scope {
+        findings.push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::PartialScope,
+            WarningLevel::Warn,
+            None,
+        ));
         warnings.push(format!(
             "Partial-scope audit: analyzed only requested inputs [{}]. Unscoped inputs may alter final inscription movement.",
             scope_indices
@@ -1125,12 +1217,22 @@ pub fn analyze_psbt_with_scope(
     let sat_flow_reliable = !scope_has_unknown_inputs && !sat_flow_arithmetic_overflow;
     if !sat_flow_reliable {
         if scope_has_unknown_inputs {
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::UnknownInputValue,
+                WarningLevel::Warn,
+                None,
+            ));
             warnings.push(
                 "Some inputs have unknown value. Ordinal sat offsets are absolute across all inputs, so inscription destinations and the fee cannot be computed for this transaction."
                     .to_string(),
             );
         }
         if sat_flow_arithmetic_overflow {
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::ValueOverflow,
+                WarningLevel::Danger,
+                None,
+            ));
             warnings.push(
                 "Input or output value totals overflowed u64. Ordinal sat destinations and the fee are unreliable for this malformed transaction."
                     .to_string(),
@@ -1143,6 +1245,11 @@ pub fn analyze_psbt_with_scope(
             }
         } else {
             warning_level = WarningLevel::Danger;
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::UnverifiedDestinations,
+                WarningLevel::Danger,
+                None,
+            ));
             warnings.push(
                 "This transaction moves inscriptions but their destinations could not be verified. Do not assume they are safe."
                     .to_string(),
@@ -1157,6 +1264,65 @@ pub fn analyze_psbt_with_scope(
         }
     }
 
+    // Presentation risks are produced from transaction facts here, never by a
+    // host parsing addresses or English warning strings.
+    if sat_flow_reliable && fee_sats == 0 {
+        findings.push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::ZeroFee,
+            WarningLevel::Warn,
+            None,
+        ));
+    }
+    // Preserve the existing rounded-percent > 50 presentation threshold using
+    // exact integers: positive fees reach it at 50.5% (101/200).
+    if sat_flow_reliable
+        && total_input_value > 0
+        && new_inscriptions.is_empty()
+        && u128::from(fee_sats) * 200 >= u128::from(total_input_value) * 101
+    {
+        findings.push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::ExcessiveFee,
+            WarningLevel::Warn,
+            None,
+        ));
+    }
+    for destination in inscription_destinations.values() {
+        if destination.vout.is_some_and(|vout| {
+            !analysis_psbt.unsigned_tx.output[vout as usize]
+                .script_pubkey
+                .is_p2tr()
+        }) {
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::NonTaprootDestination,
+                WarningLevel::Warn,
+                None,
+            ));
+        }
+    }
+    if outputs_info
+        .iter()
+        .any(|output| output.is_dust && !output.is_op_return)
+    {
+        findings.push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::DustOutput,
+            WarningLevel::Warn,
+            None,
+        ));
+    }
+    // One finding per code/severity/input avoids growing the machine contract
+    // once for every inscription sharing a source. Detail remains in asset facts.
+    let mut seen_findings = HashSet::new();
+    findings.retain(|finding| {
+        seen_findings.insert((
+            finding.code as u8,
+            finding.input_index,
+            match finding.severity {
+                WarningLevel::Safe => 0u8,
+                WarningLevel::Warn => 1,
+                WarningLevel::Danger => 2,
+            },
+        ))
+    });
     Ok(AnalysisResult {
         warning_level,
         new_inscriptions,
@@ -1165,6 +1331,7 @@ pub fn analyze_psbt_with_scope(
 
         fee_sats,
         warnings,
+        findings,
         inputs: inputs_info,
         outputs: outputs_info,
         rare_sats_burned: Vec::new(),

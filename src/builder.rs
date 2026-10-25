@@ -6855,7 +6855,7 @@ impl ZincWallet {
         Ok(())
     }
 
-    fn analyze_psbt_with_wallet_context(
+    pub(crate) fn analyze_psbt_with_wallet_context(
         &self,
         psbt: &Psbt,
     ) -> Result<crate::ordinals::shield::AnalysisResult, String> {
@@ -7557,7 +7557,16 @@ impl ZincWallet {
                     key_form: None,
                 });
             }
+            let analysis = self.review_analysis_for_entry(entry, &psbt)?;
+            let review_facts = crate::review_facts::derive_review_facts(
+                &psbt,
+                &analysis,
+                &operations,
+                |script| self.owns_output_script(script),
+                false,
+            );
             entries.push(PsbtEntrySigningPlanV1 {
+                review_facts,
                 id: entry.id.clone(),
                 unsigned_txid: psbt.unsigned_tx.compute_txid().to_string(),
                 input_count: psbt.inputs.len(),
@@ -8529,6 +8538,13 @@ impl ZincWallet {
             self.enrich_rune_amounts(&mut actions.burned);
             if actions.default_transfer_without_runestone && !default_transfer_target_is_mine {
                 analysis.warning_level = crate::ordinals::shield::WarningLevel::Danger;
+                analysis
+                    .findings
+                    .push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::RuneBurn,
+                        crate::ordinals::shield::WarningLevel::Danger,
+                        None,
+                    ));
                 analysis.warnings.push(
                     "Runes on the inputs would default-transfer to an output that does not belong to this wallet.".to_string(),
                 );
@@ -8561,7 +8577,8 @@ impl ZincWallet {
         // so an unselected ECDSA input cannot block a Taproot-only request here.
         self.enrich_and_validate_prevouts(&mut psbt)?;
 
-        let result = self.analyze_psbt_with_wallet_context(&psbt)?;
+        let mut result = self.analyze_psbt_with_wallet_context(&psbt)?;
+        crate::review_facts::apply_encoding_findings(&mut result, psbt_base64)?;
 
         serde_json::to_string(&result).map_err(|e| e.to_string())
     }

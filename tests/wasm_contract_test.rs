@@ -356,3 +356,41 @@ fn payment_address_type_defaults_to_native_and_round_trips() {
     w.set_payment_address_type("nested").expect("set nested");
     assert_eq!(w.get_payment_address_type(), "nested");
 }
+
+#[wasm_bindgen_test]
+fn analysis_wasm_serializes_typed_findings_without_warning_text_authority() {
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
+        "../test-vectors/external-operation-plan-v1.json"
+    ))
+    .unwrap();
+    // Existing public non-secret vector; no new wallet material is introduced.
+    let w = ZincWasmWallet::new(
+        "bitcoin",
+        PHRASE,
+        Some("unified".into()),
+        None,
+        Some(0),
+        None,
+        None,
+    )
+    .unwrap();
+    let result: serde_json::Value = serde_json::from_str(
+        &w.analyze_psbt(vector["preparedPsbtBase64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let findings = result["findings"]
+        .as_array()
+        .expect("typed findings required");
+    assert!(findings
+        .iter()
+        .any(|f| f["code"] == "assets_unverified" && f["severity"] == "Warn"));
+    assert_eq!(result["assets_verified"], false);
+    assert!(findings
+        .iter()
+        .all(|f| f
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| ["code", "severity", "inputIndex"].contains(&key.as_str()))));
+}

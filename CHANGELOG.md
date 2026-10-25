@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Generic signing interoperability
+- Return versioned Core-owned review facts and typed findings for exact batch
+  entries; classify informational incoming postage from authenticated sat flow
+  and actual commitments without English-warning or marketplace-name policy.
+  Expose specific bounded resolver blockers while retaining existing confirmed
+  parent, authority, asset-preservation and final-signing requirements.
 - Expose separate WASM hardware purchase review, batch planning, preparation and
   original-request return verification with bounded JSON transport and lock
   cancellation. Preserve Account defaults for existing hardware constructor calls

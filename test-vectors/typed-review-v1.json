@@ -1,0 +1,856 @@
+[
+  {
+    "analyses": [
+      {
+        "assets_verified": true,
+        "fee_rate_sat_vb": 3.2051282051282053,
+        "fee_sats": 1000,
+        "findings": [
+          {
+            "code": "anyone_can_pay",
+            "inputIndex": 0,
+            "severity": "Warn"
+          },
+          {
+            "code": "sighash_single",
+            "inputIndex": 0,
+            "severity": "Warn"
+          },
+          {
+            "code": "large_postage",
+            "severity": "Warn"
+          }
+        ],
+        "foreign_facts": {
+          "evidenceStatus": "verified",
+          "ownedOutputIndices": [
+            0,
+            2
+          ],
+          "requestSha256": "7c3b6cd91d01ad18d5592001239358a6800295aea66c711c24b3c5b51b3bf7c6",
+          "reviewId": "9699cd6e6d36ef74679404719856e75ffb941ed2f3528dfe72b86a82319baf20",
+          "unsignedTxid": "001dcda033e33a1dd84786e4f37ca7dac2f685cb9b22f59e15ae9fa1f3f8388a",
+          "version": 1
+        },
+        "inputs": [
+          {
+            "address": "bcrt1p33wm0auhr9kkahzd6l0kqj85af4cswn276hsxg6zpz85xe2r0y8s7hfsm7",
+            "inscriptions": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "is_mine": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51208c5db7f797196d6edc4dd7df6048f4ea6b883a6af6af032342088f436543790f",
+            "txid": "3fdb1e8c30b83890c254977f3daf3e836ebf10c8820dd1c7d1bae07f9fb8ea53",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1p28chdwv7zdl94xgcc3vphe2t3c9xwkrlgdeunaa3v04vxhee906s0xe5c2",
+            "inscriptions": [],
+            "is_mine": true,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "512051f176b99e137e5a9918c4581be54b8e0a67587f4373c9f7b163eac35f392bf5",
+            "txid": "33e6f40be90a09aa55593520f0b4b2db01ac00fb002a5a038935bec84925c61c",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1p28chdwv7zdl94xgcc3vphe2t3c9xwkrlgdeunaa3v04vxhee906s0xe5c2",
+            "inscriptions": [],
+            "is_mine": true,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "512051f176b99e137e5a9918c4581be54b8e0a67587f4373c9f7b163eac35f392bf5",
+            "txid": "3a343b23f0009e6d61902924ee2bda7d115bf43cfd88315e70f9a6add03754bc",
+            "value": 20000,
+            "vout": 0
+          }
+        ],
+        "inscription_destinations": {
+          "ababababababababababababababababababababababababababababababababi0": {
+            "offset": 0,
+            "vout": 0
+          }
+        },
+        "inscriptions_burned": [],
+        "new_inscriptions": [],
+        "outputs": [
+          {
+            "address": "bcrt1pwfzh3z5g55unzrte4m2qucm2wcq35tp90gz3j94f96alj382ldqq4vxj7f",
+            "inscriptions": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51207245788a88a539310d79aed40e636a76011a2c257a051916a92ebbf944eafb40",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1p33wm0auhr9kkahzd6l0kqj85af4cswn276hsxg6zpz85xe2r0y8s7hfsm7",
+            "inscriptions": [],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51208c5db7f797196d6edc4dd7df6048f4ea6b883a6af6af032342088f436543790f",
+            "value": 19000,
+            "vout": 1
+          },
+          {
+            "address": "bcrt1p28chdwv7zdl94xgcc3vphe2t3c9xwkrlgdeunaa3v04vxhee906s0xe5c2",
+            "inscriptions": [],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "512051f176b99e137e5a9918c4581be54b8e0a67587f4373c9f7b163eac35f392bf5",
+            "value": 20000,
+            "vout": 2
+          }
+        ],
+        "rare_sats_burned": [],
+        "sat_flow_reliable": true,
+        "warning_level": "Warn",
+        "warnings": [
+          "Input #0 uses ANYONECANPAY. Inputs can be added.",
+          "Input #0 uses SIGHASH_SINGLE. Check output matching."
+        ]
+      }
+    ],
+    "plan": {
+      "entries": [
+        {
+          "finalize": false,
+          "id": "purchase",
+          "inputCount": 3,
+          "operations": [
+            {
+              "address": "bcrt1p28chdwv7zdl94xgcc3vphe2t3c9xwkrlgdeunaa3v04vxhee906s0xe5c2",
+              "derivationPath": "m/86'/1'/0'/0/1",
+              "inputIndex": 1,
+              "kind": "p2tr-key-path",
+              "outpoint": "33e6f40be90a09aa55593520f0b4b2db01ac00fb002a5a038935bec84925c61c:0",
+              "publicKey": "53ba5da79709980f4b72533c07e3634c4f94d4c9214d8c144d2e867170c5604b",
+              "sighash": 0,
+              "valueSats": 20000
+            }
+          ],
+          "reviewFacts": {
+            "findings": [
+              {
+                "code": "anyone_can_pay",
+                "inputIndex": 0,
+                "severity": "Warn"
+              },
+              {
+                "code": "sighash_single",
+                "inputIndex": 0,
+                "severity": "Warn"
+              },
+              {
+                "code": "large_postage",
+                "severity": "Warn"
+              }
+            ],
+            "incomingPostageAllocations": {
+              "0": {
+                "fromWalletSats": 0,
+                "outputValueSats": 20000
+              }
+            },
+            "informationalOnly": true,
+            "level": "Safe",
+            "version": 1
+          },
+          "unsignedTxid": "001dcda033e33a1dd84786e4f37ca7dac2f685cb9b22f59e15ae9fa1f3f8388a"
+        }
+      ],
+      "requestSha256": "0c567a36bb9b6543487e11f360753bf954ceb56113914773384d6a88122b93db",
+      "stateSha256": "b3fa814ef1dfde6d44cf3dc3346e419f705789fba302c9f9a9765565e69c0ce6",
+      "version": 1
+    },
+    "request": {
+      "entries": [
+        {
+          "caption": "Untrusted site caption",
+          "encoding": "base64",
+          "id": "purchase",
+          "options": {
+            "finalize": false,
+            "signInputs": [
+              1
+            ]
+          },
+          "psbt": "cHNidP8BAP0GAQIAAAADU+q4n3/gutHH0Q2CyBC/boM+rz1/l1TCkDi4MIwe2z8AAAAAAP////8cxiVJyL41iQNaKgD7AKwB27K08CA1WVWqCQrpC/TmMwAAAAAA/////7xUN9CtpvlwXjGI/Tz0WxF92ivuJCmQYW2eAPAjOzQ6AAAAAAD/////AyBOAAAAAAAAIlEgckV4ioilOTENea7UDmNqdgEaLCV6BRkWqS67+UTq+0A4SgAAAAAAACJRIIxdt/eXGW1u3E3X32BI9OpriDpq9q8DI0IIj0NlQ3kPIE4AAAAAAAAiUSBR8Xa5nhN+WpkYxFgb5UuOCmdYf0NzyfexY+rDXzkr9QAAAAAAAQErIE4AAAAAAAAiUSCMXbf3lxltbtxN199gSPTqa4g6avavAyNCCI9DZUN5DwEDBIMAAAABE0FCSptqkrpAsePTclIkj3Dnmff8osgZsBi+U+zLOgT1i8Fl2Rjxo1Iz0LeK+gQhTbLku/ELEaRTq/ULu2djRdJqgwP6AQICAwQAAQBeAgAAAAEoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKAAAAAAA/////wEgTgAAAAAAACJRIFHxdrmeE35amRjEWBvlS44KZ1h/Q3PJ97Fj6sNfOSv1AAAAAAEBKyBOAAAAAAAAIlEgUfF2uZ4TflqZGMRYG+VLjgpnWH9Dc8n3sWPqw185K/UAAQBeAgAAAAEpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKQAAAAAA/////wEgTgAAAAAAACJRIFHxdrmeE35amRjEWBvlS44KZ1h/Q3PJ97Fj6sNfOSv1AAAAAAEBKyBOAAAAAAAAIlEgUfF2uZ4TflqZGMRYG+VLjgpnWH9Dc8n3sWPqw185K/UAAAAA"
+        }
+      ],
+      "review": {
+        "requestSha256": "0c567a36bb9b6543487e11f360753bf954ceb56113914773384d6a88122b93db",
+        "stateSha256": "b3fa814ef1dfde6d44cf3dc3346e419f705789fba302c9f9a9765565e69c0ce6"
+      },
+      "version": 1
+    }
+  },
+  {
+    "analyses": [
+      {
+        "action_semantics": {
+          "acquiredOutputValueSats": 20000,
+          "action": "purchase",
+          "commitmentScope": "selected-wallet-ALL-or-DEFAULT",
+          "distinctSatCount": 1,
+          "evidenceStatus": "verified",
+          "inputLotCount": 1,
+          "inscriptions": [
+            {
+              "destinationAddress": "bcrt1pwfzh3z5g55unzrte4m2qucm2wcq35tp90gz3j94f96alj382ldqq4vxj7f",
+              "destinationOffset": 0,
+              "destinationVout": 0,
+              "id": "ababababababababababababababababababababababababababababababababi0",
+              "outputValueSats": 20000,
+              "sourceOffset": 0,
+              "sourceOutpoint": "3fdb1e8c30b83890c254977f3daf3e836ebf10c8820dd1c7d1bae07f9fb8ea53:0"
+            }
+          ],
+          "itemCount": 1,
+          "minerFeeSats": 1000,
+          "outcome": "requested",
+          "paymentAllocationStatus": "unknown-role-attribution",
+          "requestSha256": "08a822994e52683cc4eafe8856dff340fa4a1ae49c063156f16522dd3316d308",
+          "reviewId": "5f0b3f7ff40f6511f72ceb0e7179e05079da55efedc6af31c3d783019ca13df7",
+          "unsignedTxid": "001dcda033e33a1dd84786e4f37ca7dac2f685cb9b22f59e15ae9fa1f3f8388a",
+          "version": 1,
+          "walletInputsSats": 40000,
+          "walletOutputsSats": 40000,
+          "walletValueDeltaSats": 0
+        },
+        "assets_verified": true,
+        "fee_rate_sat_vb": 3.2051282051282053,
+        "fee_sats": 1000,
+        "findings": [
+          {
+            "code": "anyone_can_pay",
+            "inputIndex": 0,
+            "severity": "Warn"
+          },
+          {
+            "code": "sighash_single",
+            "inputIndex": 0,
+            "severity": "Warn"
+          },
+          {
+            "code": "large_postage",
+            "severity": "Warn"
+          }
+        ],
+        "inputs": [
+          {
+            "address": "bcrt1p33wm0auhr9kkahzd6l0kqj85af4cswn276hsxg6zpz85xe2r0y8s7hfsm7",
+            "inscriptions": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "is_mine": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51208c5db7f797196d6edc4dd7df6048f4ea6b883a6af6af032342088f436543790f",
+            "txid": "3fdb1e8c30b83890c254977f3daf3e836ebf10c8820dd1c7d1bae07f9fb8ea53",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1p28chdwv7zdl94xgcc3vphe2t3c9xwkrlgdeunaa3v04vxhee906s0xe5c2",
+            "inscriptions": [],
+            "is_mine": true,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "512051f176b99e137e5a9918c4581be54b8e0a67587f4373c9f7b163eac35f392bf5",
+            "txid": "33e6f40be90a09aa55593520f0b4b2db01ac00fb002a5a038935bec84925c61c",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1p28chdwv7zdl94xgcc3vphe2t3c9xwkrlgdeunaa3v04vxhee906s0xe5c2",
+            "inscriptions": [],
+            "is_mine": true,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "512051f176b99e137e5a9918c4581be54b8e0a67587f4373c9f7b163eac35f392bf5",
+            "txid": "3a343b23f0009e6d61902924ee2bda7d115bf43cfd88315e70f9a6add03754bc",
+            "value": 20000,
+            "vout": 0
+          }
+        ],
+        "inscription_destinations": {
+          "ababababababababababababababababababababababababababababababababi0": {
+            "offset": 0,
+            "vout": 0
+          }
+        },
+        "inscriptions_burned": [],
+        "new_inscriptions": [],
+        "outputs": [
+          {
+            "address": "bcrt1pwfzh3z5g55unzrte4m2qucm2wcq35tp90gz3j94f96alj382ldqq4vxj7f",
+            "inscriptions": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51207245788a88a539310d79aed40e636a76011a2c257a051916a92ebbf944eafb40",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1p33wm0auhr9kkahzd6l0kqj85af4cswn276hsxg6zpz85xe2r0y8s7hfsm7",
+            "inscriptions": [],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51208c5db7f797196d6edc4dd7df6048f4ea6b883a6af6af032342088f436543790f",
+            "value": 19000,
+            "vout": 1
+          },
+          {
+            "address": "bcrt1p28chdwv7zdl94xgcc3vphe2t3c9xwkrlgdeunaa3v04vxhee906s0xe5c2",
+            "inscriptions": [],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "512051f176b99e137e5a9918c4581be54b8e0a67587f4373c9f7b163eac35f392bf5",
+            "value": 20000,
+            "vout": 2
+          }
+        ],
+        "rare_sats_burned": [],
+        "sat_flow_reliable": true,
+        "warning_level": "Warn",
+        "warnings": [
+          "Input #0 uses ANYONECANPAY. Inputs can be added.",
+          "Input #0 uses SIGHASH_SINGLE. Check output matching."
+        ]
+      }
+    ],
+    "plan": {
+      "entries": [
+        {
+          "finalize": false,
+          "id": "purchase",
+          "inputCount": 3,
+          "operations": [
+            {
+              "address": "bcrt1p28chdwv7zdl94xgcc3vphe2t3c9xwkrlgdeunaa3v04vxhee906s0xe5c2",
+              "derivationPath": "m/86'/1'/0'/0/1",
+              "inputIndex": 1,
+              "kind": "p2tr-key-path",
+              "outpoint": "33e6f40be90a09aa55593520f0b4b2db01ac00fb002a5a038935bec84925c61c:0",
+              "publicKey": "53ba5da79709980f4b72533c07e3634c4f94d4c9214d8c144d2e867170c5604b",
+              "sighash": 0,
+              "valueSats": 20000
+            }
+          ],
+          "reviewFacts": {
+            "findings": [
+              {
+                "code": "anyone_can_pay",
+                "inputIndex": 0,
+                "severity": "Warn"
+              },
+              {
+                "code": "sighash_single",
+                "inputIndex": 0,
+                "severity": "Warn"
+              },
+              {
+                "code": "large_postage",
+                "severity": "Warn"
+              }
+            ],
+            "incomingPostageAllocations": {
+              "0": {
+                "fromWalletSats": 0,
+                "outputValueSats": 20000
+              }
+            },
+            "informationalOnly": true,
+            "level": "Safe",
+            "version": 1
+          },
+          "unsignedTxid": "001dcda033e33a1dd84786e4f37ca7dac2f685cb9b22f59e15ae9fa1f3f8388a"
+        }
+      ],
+      "requestSha256": "141ed2e00a98fee08372bdce864dce179e4f6f14e4226d270b54dbf3fba8d44e",
+      "stateSha256": "4577cb069a3e646cdb6a2769465bbf6b1607260748e78f42e2c13702ffb41313",
+      "version": 1
+    },
+    "request": {
+      "entries": [
+        {
+          "caption": "Untrusted site caption",
+          "encoding": "base64",
+          "id": "purchase",
+          "options": {
+            "finalize": false,
+            "signInputs": [
+              1
+            ]
+          },
+          "psbt": "cHNidP8BAP0GAQIAAAADU+q4n3/gutHH0Q2CyBC/boM+rz1/l1TCkDi4MIwe2z8AAAAAAP////8cxiVJyL41iQNaKgD7AKwB27K08CA1WVWqCQrpC/TmMwAAAAAA/////7xUN9CtpvlwXjGI/Tz0WxF92ivuJCmQYW2eAPAjOzQ6AAAAAAD/////AyBOAAAAAAAAIlEgckV4ioilOTENea7UDmNqdgEaLCV6BRkWqS67+UTq+0A4SgAAAAAAACJRIIxdt/eXGW1u3E3X32BI9OpriDpq9q8DI0IIj0NlQ3kPIE4AAAAAAAAiUSBR8Xa5nhN+WpkYxFgb5UuOCmdYf0NzyfexY+rDXzkr9QAAAAAAAQErIE4AAAAAAAAiUSCMXbf3lxltbtxN199gSPTqa4g6avavAyNCCI9DZUN5DwEDBIMAAAABE0FCSptqkrpAsePTclIkj3Dnmff8osgZsBi+U+zLOgT1i8Fl2Rjxo1Iz0LeK+gQhTbLku/ELEaRTq/ULu2djRdJqgwP6AQICAwQAAQBeAgAAAAEoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKAAAAAAA/////wEgTgAAAAAAACJRIFHxdrmeE35amRjEWBvlS44KZ1h/Q3PJ97Fj6sNfOSv1AAAAAAEBKyBOAAAAAAAAIlEgUfF2uZ4TflqZGMRYG+VLjgpnWH9Dc8n3sWPqw185K/UAAQBeAgAAAAEpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKQAAAAAA/////wEgTgAAAAAAACJRIFHxdrmeE35amRjEWBvlS44KZ1h/Q3PJ97Fj6sNfOSv1AAAAAAEBKyBOAAAAAAAAIlEgUfF2uZ4TflqZGMRYG+VLjgpnWH9Dc8n3sWPqw185K/UAAAAA",
+          "purchase": {
+            "inscriptionIds": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "reviewId": "5f0b3f7ff40f6511f72ceb0e7179e05079da55efedc6af31c3d783019ca13df7"
+          }
+        }
+      ],
+      "review": {
+        "requestSha256": "141ed2e00a98fee08372bdce864dce179e4f6f14e4226d270b54dbf3fba8d44e",
+        "stateSha256": "4577cb069a3e646cdb6a2769465bbf6b1607260748e78f42e2c13702ffb41313"
+      },
+      "version": 1
+    }
+  },
+  {
+    "analyses": [
+      {
+        "assets_verified": true,
+        "fee_rate_sat_vb": 3.115264797507788,
+        "fee_sats": 1000,
+        "findings": [
+          {
+            "code": "anyone_can_pay",
+            "inputIndex": 0,
+            "severity": "Warn"
+          },
+          {
+            "code": "sighash_single",
+            "inputIndex": 0,
+            "severity": "Warn"
+          },
+          {
+            "code": "large_postage",
+            "severity": "Warn"
+          }
+        ],
+        "foreign_facts": {
+          "evidenceStatus": "verified",
+          "ownedOutputIndices": [
+            0,
+            2
+          ],
+          "requestSha256": "b56e300845a262e618720c9ac22e2711865f41371badb94734b7064ed8a6d9f1",
+          "reviewId": "2627b414c76e57485d9d5a462ad43f31ee081ef9a9816932c24d5fb6022ba7de",
+          "unsignedTxid": "6284f4692ea91489a7f8eb0b36972c9825909150e5148ace6f6fdf08edf2d58c",
+          "version": 1
+        },
+        "inputs": [
+          {
+            "address": "bcrt1p33wm0auhr9kkahzd6l0kqj85af4cswn276hsxg6zpz85xe2r0y8s7hfsm7",
+            "inscriptions": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "is_mine": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51208c5db7f797196d6edc4dd7df6048f4ea6b883a6af6af032342088f436543790f",
+            "txid": "3fdb1e8c30b83890c254977f3daf3e836ebf10c8820dd1c7d1bae07f9fb8ea53",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1qs0jr9gzc3lh44qez0f553na06nql463ylektg7",
+            "inscriptions": [],
+            "is_mine": true,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "001483e432a0588fef5a83227a6948cfafd4c1faea24",
+            "txid": "5d97ee0b39f924fe09395ea9810cfc6d27ad4e3eafe68dcdcfea6431955ffbd3",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1qs0jr9gzc3lh44qez0f553na06nql463ylektg7",
+            "inscriptions": [],
+            "is_mine": true,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "001483e432a0588fef5a83227a6948cfafd4c1faea24",
+            "txid": "0aaaa5dd43c99ee4a38762a3e03cd978306a65e408b5448cffac614bdd6d4c1a",
+            "value": 20000,
+            "vout": 0
+          }
+        ],
+        "inscription_destinations": {
+          "ababababababababababababababababababababababababababababababababi0": {
+            "offset": 0,
+            "vout": 0
+          }
+        },
+        "inscriptions_burned": [],
+        "new_inscriptions": [],
+        "outputs": [
+          {
+            "address": "bcrt1pwfzh3z5g55unzrte4m2qucm2wcq35tp90gz3j94f96alj382ldqq4vxj7f",
+            "inscriptions": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51207245788a88a539310d79aed40e636a76011a2c257a051916a92ebbf944eafb40",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1p33wm0auhr9kkahzd6l0kqj85af4cswn276hsxg6zpz85xe2r0y8s7hfsm7",
+            "inscriptions": [],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51208c5db7f797196d6edc4dd7df6048f4ea6b883a6af6af032342088f436543790f",
+            "value": 19000,
+            "vout": 1
+          },
+          {
+            "address": "bcrt1qs0jr9gzc3lh44qez0f553na06nql463ylektg7",
+            "inscriptions": [],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "001483e432a0588fef5a83227a6948cfafd4c1faea24",
+            "value": 20000,
+            "vout": 2
+          }
+        ],
+        "rare_sats_burned": [],
+        "sat_flow_reliable": true,
+        "warning_level": "Warn",
+        "warnings": [
+          "Input #0 uses ANYONECANPAY. Inputs can be added.",
+          "Input #0 uses SIGHASH_SINGLE. Check output matching."
+        ]
+      }
+    ],
+    "plan": {
+      "entries": [
+        {
+          "finalize": false,
+          "id": "purchase",
+          "inputCount": 3,
+          "operations": [
+            {
+              "address": "bcrt1qs0jr9gzc3lh44qez0f553na06nql463ylektg7",
+              "derivationPath": "m/84'/1'/0'/0/1",
+              "inputIndex": 1,
+              "kind": "ecdsa-key",
+              "outpoint": "5d97ee0b39f924fe09395ea9810cfc6d27ad4e3eafe68dcdcfea6431955ffbd3:0",
+              "publicKey": "03a5156526a56669f9043c1918f7f6919cd6beb0a216620bf9042cd47dc516b7c8",
+              "sighash": 1,
+              "valueSats": 20000
+            }
+          ],
+          "reviewFacts": {
+            "findings": [
+              {
+                "code": "anyone_can_pay",
+                "inputIndex": 0,
+                "severity": "Warn"
+              },
+              {
+                "code": "sighash_single",
+                "inputIndex": 0,
+                "severity": "Warn"
+              },
+              {
+                "code": "large_postage",
+                "severity": "Warn"
+              }
+            ],
+            "incomingPostageAllocations": {
+              "0": {
+                "fromWalletSats": 0,
+                "outputValueSats": 20000
+              }
+            },
+            "informationalOnly": true,
+            "level": "Safe",
+            "version": 1
+          },
+          "unsignedTxid": "6284f4692ea91489a7f8eb0b36972c9825909150e5148ace6f6fdf08edf2d58c"
+        }
+      ],
+      "requestSha256": "f6b53543b1afd5a9d5bbf62c88614af6ed18226dc658c29e1cfe42f584aa5e60",
+      "stateSha256": "0fe62471cc46d836ea3d8ca7d69907ed89aa6c956c3682654db7cbaf73587f40",
+      "version": 1
+    },
+    "request": {
+      "entries": [
+        {
+          "caption": "Untrusted site caption",
+          "encoding": "base64",
+          "id": "purchase",
+          "options": {
+            "finalize": false,
+            "signInputs": [
+              1
+            ]
+          },
+          "psbt": "cHNidP8BAPoCAAAAA1PquJ9/4LrRx9ENgsgQv26DPq89f5dUwpA4uDCMHts/AAAAAAD/////0/tflTFk6s/NjeavPk6tJ238DIGpXjkJ/iT5OQvul10AAAAAAP////8aTG3dS2Gs/4xEtQjkZWoweNk84KNih6PknslD3aWqCgAAAAAA/////wMgTgAAAAAAACJRIHJFeIqIpTkxDXmu1A5janYBGiwlegUZFqkuu/lE6vtAOEoAAAAAAAAiUSCMXbf3lxltbtxN199gSPTqa4g6avavAyNCCI9DZUN5DyBOAAAAAAAAFgAUg+QyoFiP71qDInppSM+v1MH66iQAAAAAAAEBKyBOAAAAAAAAIlEgjF2395cZbW7cTdffYEj06muIOmr2rwMjQgiPQ2VDeQ8BAwSDAAAAARNBQkqbapK6QLHj03JSJI9w55n3/KLIGbAYvlPsyzoE9YvBZdkY8aNSM9C3ivoEIU2y5LvxCxGkU6v1C7tnY0XSaoMD+gECAgMEAAEAUgIAAAABKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgAAAAAAP////8BIE4AAAAAAAAWABSD5DKgWI/vWoMiemlIz6/UwfrqJAAAAAABAR8gTgAAAAAAABYAFIPkMqBYj+9agyJ6aUjPr9TB+uokAAEAUgIAAAABKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkAAAAAAP////8BIE4AAAAAAAAWABSD5DKgWI/vWoMiemlIz6/UwfrqJAAAAAABAR8gTgAAAAAAABYAFIPkMqBYj+9agyJ6aUjPr9TB+uokAAAAAA=="
+        }
+      ],
+      "review": {
+        "requestSha256": "f6b53543b1afd5a9d5bbf62c88614af6ed18226dc658c29e1cfe42f584aa5e60",
+        "stateSha256": "0fe62471cc46d836ea3d8ca7d69907ed89aa6c956c3682654db7cbaf73587f40"
+      },
+      "version": 1
+    }
+  },
+  {
+    "analyses": [
+      {
+        "action_semantics": {
+          "acquiredOutputValueSats": 20000,
+          "action": "purchase",
+          "commitmentScope": "selected-wallet-ALL-or-DEFAULT",
+          "distinctSatCount": 1,
+          "evidenceStatus": "verified",
+          "inputLotCount": 1,
+          "inscriptions": [
+            {
+              "destinationAddress": "bcrt1pwfzh3z5g55unzrte4m2qucm2wcq35tp90gz3j94f96alj382ldqq4vxj7f",
+              "destinationOffset": 0,
+              "destinationVout": 0,
+              "id": "ababababababababababababababababababababababababababababababababi0",
+              "outputValueSats": 20000,
+              "sourceOffset": 0,
+              "sourceOutpoint": "3fdb1e8c30b83890c254977f3daf3e836ebf10c8820dd1c7d1bae07f9fb8ea53:0"
+            }
+          ],
+          "itemCount": 1,
+          "minerFeeSats": 1000,
+          "outcome": "requested",
+          "paymentAllocationStatus": "unknown-role-attribution",
+          "requestSha256": "88712344b5376252701f588fc2d7c36129f3e57da1e6c47a1309a637b30cfedf",
+          "reviewId": "66d318bf9be927396afa1e733d6f9db7751303ab2b47a7419d69a5b2649ae406",
+          "unsignedTxid": "6284f4692ea91489a7f8eb0b36972c9825909150e5148ace6f6fdf08edf2d58c",
+          "version": 1,
+          "walletInputsSats": 40000,
+          "walletOutputsSats": 40000,
+          "walletValueDeltaSats": 0
+        },
+        "assets_verified": true,
+        "fee_rate_sat_vb": 3.115264797507788,
+        "fee_sats": 1000,
+        "findings": [
+          {
+            "code": "anyone_can_pay",
+            "inputIndex": 0,
+            "severity": "Warn"
+          },
+          {
+            "code": "sighash_single",
+            "inputIndex": 0,
+            "severity": "Warn"
+          },
+          {
+            "code": "large_postage",
+            "severity": "Warn"
+          }
+        ],
+        "inputs": [
+          {
+            "address": "bcrt1p33wm0auhr9kkahzd6l0kqj85af4cswn276hsxg6zpz85xe2r0y8s7hfsm7",
+            "inscriptions": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "is_mine": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51208c5db7f797196d6edc4dd7df6048f4ea6b883a6af6af032342088f436543790f",
+            "txid": "3fdb1e8c30b83890c254977f3daf3e836ebf10c8820dd1c7d1bae07f9fb8ea53",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1qs0jr9gzc3lh44qez0f553na06nql463ylektg7",
+            "inscriptions": [],
+            "is_mine": true,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "001483e432a0588fef5a83227a6948cfafd4c1faea24",
+            "txid": "5d97ee0b39f924fe09395ea9810cfc6d27ad4e3eafe68dcdcfea6431955ffbd3",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1qs0jr9gzc3lh44qez0f553na06nql463ylektg7",
+            "inscriptions": [],
+            "is_mine": true,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "001483e432a0588fef5a83227a6948cfafd4c1faea24",
+            "txid": "0aaaa5dd43c99ee4a38762a3e03cd978306a65e408b5448cffac614bdd6d4c1a",
+            "value": 20000,
+            "vout": 0
+          }
+        ],
+        "inscription_destinations": {
+          "ababababababababababababababababababababababababababababababababi0": {
+            "offset": 0,
+            "vout": 0
+          }
+        },
+        "inscriptions_burned": [],
+        "new_inscriptions": [],
+        "outputs": [
+          {
+            "address": "bcrt1pwfzh3z5g55unzrte4m2qucm2wcq35tp90gz3j94f96alj382ldqq4vxj7f",
+            "inscriptions": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51207245788a88a539310d79aed40e636a76011a2c257a051916a92ebbf944eafb40",
+            "value": 20000,
+            "vout": 0
+          },
+          {
+            "address": "bcrt1p33wm0auhr9kkahzd6l0kqj85af4cswn276hsxg6zpz85xe2r0y8s7hfsm7",
+            "inscriptions": [],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "51208c5db7f797196d6edc4dd7df6048f4ea6b883a6af6af032342088f436543790f",
+            "value": 19000,
+            "vout": 1
+          },
+          {
+            "address": "bcrt1qs0jr9gzc3lh44qez0f553na06nql463ylektg7",
+            "inscriptions": [],
+            "is_change": false,
+            "is_dust": false,
+            "is_op_return": false,
+            "rare_sats": [],
+            "runes": [],
+            "script_pubkey": "001483e432a0588fef5a83227a6948cfafd4c1faea24",
+            "value": 20000,
+            "vout": 2
+          }
+        ],
+        "rare_sats_burned": [],
+        "sat_flow_reliable": true,
+        "warning_level": "Warn",
+        "warnings": [
+          "Input #0 uses ANYONECANPAY. Inputs can be added.",
+          "Input #0 uses SIGHASH_SINGLE. Check output matching."
+        ]
+      }
+    ],
+    "plan": {
+      "entries": [
+        {
+          "finalize": false,
+          "id": "purchase",
+          "inputCount": 3,
+          "operations": [
+            {
+              "address": "bcrt1qs0jr9gzc3lh44qez0f553na06nql463ylektg7",
+              "derivationPath": "m/84'/1'/0'/0/1",
+              "inputIndex": 1,
+              "kind": "ecdsa-key",
+              "outpoint": "5d97ee0b39f924fe09395ea9810cfc6d27ad4e3eafe68dcdcfea6431955ffbd3:0",
+              "publicKey": "03a5156526a56669f9043c1918f7f6919cd6beb0a216620bf9042cd47dc516b7c8",
+              "sighash": 1,
+              "valueSats": 20000
+            }
+          ],
+          "reviewFacts": {
+            "findings": [
+              {
+                "code": "anyone_can_pay",
+                "inputIndex": 0,
+                "severity": "Warn"
+              },
+              {
+                "code": "sighash_single",
+                "inputIndex": 0,
+                "severity": "Warn"
+              },
+              {
+                "code": "large_postage",
+                "severity": "Warn"
+              }
+            ],
+            "incomingPostageAllocations": {
+              "0": {
+                "fromWalletSats": 0,
+                "outputValueSats": 20000
+              }
+            },
+            "informationalOnly": true,
+            "level": "Safe",
+            "version": 1
+          },
+          "unsignedTxid": "6284f4692ea91489a7f8eb0b36972c9825909150e5148ace6f6fdf08edf2d58c"
+        }
+      ],
+      "requestSha256": "1997065f7533ff5da5cb7d9236034ad00add948f0d676596548e1d3d07c40085",
+      "stateSha256": "0780319e49e995a6bb399b661df81286e1b81fa723a420d5d85e3358895aa2d8",
+      "version": 1
+    },
+    "request": {
+      "entries": [
+        {
+          "caption": "Untrusted site caption",
+          "encoding": "base64",
+          "id": "purchase",
+          "options": {
+            "finalize": false,
+            "signInputs": [
+              1
+            ]
+          },
+          "psbt": "cHNidP8BAPoCAAAAA1PquJ9/4LrRx9ENgsgQv26DPq89f5dUwpA4uDCMHts/AAAAAAD/////0/tflTFk6s/NjeavPk6tJ238DIGpXjkJ/iT5OQvul10AAAAAAP////8aTG3dS2Gs/4xEtQjkZWoweNk84KNih6PknslD3aWqCgAAAAAA/////wMgTgAAAAAAACJRIHJFeIqIpTkxDXmu1A5janYBGiwlegUZFqkuu/lE6vtAOEoAAAAAAAAiUSCMXbf3lxltbtxN199gSPTqa4g6avavAyNCCI9DZUN5DyBOAAAAAAAAFgAUg+QyoFiP71qDInppSM+v1MH66iQAAAAAAAEBKyBOAAAAAAAAIlEgjF2395cZbW7cTdffYEj06muIOmr2rwMjQgiPQ2VDeQ8BAwSDAAAAARNBQkqbapK6QLHj03JSJI9w55n3/KLIGbAYvlPsyzoE9YvBZdkY8aNSM9C3ivoEIU2y5LvxCxGkU6v1C7tnY0XSaoMD+gECAgMEAAEAUgIAAAABKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgAAAAAAP////8BIE4AAAAAAAAWABSD5DKgWI/vWoMiemlIz6/UwfrqJAAAAAABAR8gTgAAAAAAABYAFIPkMqBYj+9agyJ6aUjPr9TB+uokAAEAUgIAAAABKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkAAAAAAP////8BIE4AAAAAAAAWABSD5DKgWI/vWoMiemlIz6/UwfrqJAAAAAABAR8gTgAAAAAAABYAFIPkMqBYj+9agyJ6aUjPr9TB+uokAAAAAA==",
+          "purchase": {
+            "inscriptionIds": [
+              "ababababababababababababababababababababababababababababababababi0"
+            ],
+            "reviewId": "66d318bf9be927396afa1e733d6f9db7751303ab2b47a7419d69a5b2649ae406"
+          }
+        }
+      ],
+      "review": {
+        "requestSha256": "1997065f7533ff5da5cb7d9236034ad00add948f0d676596548e1d3d07c40085",
+        "stateSha256": "0780319e49e995a6bb399b661df81286e1b81fa723a420d5d85e3358895aa2d8"
+      },
+      "version": 1
+    }
+  }
+]
