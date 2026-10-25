@@ -168,13 +168,21 @@ impl PsbtBatchRequestV1 {
             }
             let psbt = Psbt::deserialize(&bytes).map_err(|_| "Invalid PSBT")?;
             if psbt.version != 0
-                || ![1, 2].contains(&psbt.unsigned_tx.version.0)
+                || ![1, 2, 3].contains(&psbt.unsigned_tx.version.0)
                 || psbt.inputs.is_empty()
                 || psbt.inputs.len() > 256
                 || psbt.outputs.is_empty()
                 || psbt.outputs.len() > 256
             {
                 return Err("Unsupported batch PSBT version or shape".into());
+            }
+            // V3 changes relay/package policy, not PSBT encoding or signing
+            // authority. Qualify generic exact-transaction software review
+            // separately from declared sale/purchase and device operations.
+            // This does not establish package relay or collection-offer intent.
+            if psbt.unsigned_tx.version.0 == 3 && (entry.purchase.is_some() || entry.sale.is_some())
+            {
+                return Err("signing.transaction_version_unqualified".into());
             }
             if let Some(operations) = &entry.operations {
                 if operations.is_empty() || operations.len() > 256 {

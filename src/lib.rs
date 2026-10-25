@@ -5038,4 +5038,5 @@ pub mod tests;
 #[cfg(all(test, target_arch = "wasm32"))]
 pub mod tests {
     pub mod scoped_signing;
+    pub mod v3_funding;
 }

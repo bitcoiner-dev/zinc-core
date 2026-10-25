@@ -1,5 +1,7 @@
 //! Selected signers must never touch foreign or unselected PSBT records.
-use crate::builder::{AddressScheme, Seed64, SignOptions, WalletBuilder, ZincWallet};
+use crate::builder::{
+    AddressScheme, PaymentAddressType, Seed64, SignOptions, WalletBuilder, ZincWallet,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bdk_wallet::chain::{BlockId, ConfirmationBlockTime, TxGraph};
 use bdk_wallet::KeychainKind;
@@ -33,8 +35,26 @@ fn funding(script_pubkey: ScriptBuf, tag: u8) -> Transaction {
     }
 }
 pub(crate) fn setup(scheme: AddressScheme) -> (ZincWallet, Psbt, Transaction) {
+    setup_versioned(
+        scheme,
+        PaymentAddressType::NativeSegwit,
+        bitcoin::transaction::Version::TWO,
+        1_000,
+    )
+}
+
+// Reuse the existing public deterministic fixture material across transaction
+// versions and payment branches. No live wallet requests or new secrets enter
+// these tests; the foreign signature is calculated after setting the version.
+pub(crate) fn setup_versioned(
+    scheme: AddressScheme,
+    payment_type: PaymentAddressType,
+    version: bitcoin::transaction::Version,
+    fee_sats: u64,
+) -> (ZincWallet, Psbt, Transaction) {
     let mut wallet = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([42; 64]))
         .with_scheme(scheme)
+        .with_payment_address_type(payment_type)
         .build()
         .unwrap();
     let branch = wallet
@@ -45,6 +65,18 @@ pub(crate) fn setup(scheme: AddressScheme) -> (ZincWallet, Psbt, Transaction) {
         .reveal_next_address(KeychainKind::External)
         .address
         .script_pubkey();
+    let redeem_script = (scheme == AddressScheme::Dual
+        && payment_type == PaymentAddressType::NestedSegwit)
+        .then(|| {
+            branch
+                .public_descriptor(KeychainKind::External)
+                .at_derivation_index(0)
+                .unwrap()
+                .derived_descriptor(&Secp256k1::new())
+                .unwrap()
+                .explicit_script()
+                .unwrap()
+        });
     let first = funding(script.clone(), 40);
     let second = funding(script.clone(), 41);
     let mut graph = TxGraph::<ConfirmationBlockTime>::default();
@@ -76,7 +108,7 @@ pub(crate) fn setup(scheme: AddressScheme) -> (ZincWallet, Psbt, Transaction) {
         43,
     );
     let mut psbt = Psbt::from_unsigned_tx(Transaction {
-        version: bitcoin::transaction::Version::TWO,
+        version,
         lock_time: bitcoin::absolute::LockTime::ZERO,
         input: [&foreign, &first, &second]
             .map(|tx| TxIn {
@@ -85,7 +117,7 @@ pub(crate) fn setup(scheme: AddressScheme) -> (ZincWallet, Psbt, Transaction) {
             })
             .to_vec(),
         output: vec![TxOut {
-            value: Amount::from_sat(59_000),
+            value: Amount::from_sat(60_000 - fee_sats),
             script_pubkey: script,
         }],
     })
@@ -94,6 +126,8 @@ pub(crate) fn setup(scheme: AddressScheme) -> (ZincWallet, Psbt, Transaction) {
         input.witness_utxo = Some(previous.output[0].clone());
         input.non_witness_utxo = Some(previous.clone());
     }
+    psbt.inputs[1].redeem_script = redeem_script.clone();
+    psbt.inputs[2].redeem_script = redeem_script;
     psbt.inputs[0].sighash_type = Some(TapSighashType::SinglePlusAnyoneCanPay.into());
     let hash = SighashCache::new(&psbt.unsigned_tx)
         .taproot_key_spend_signature_hash(

@@ -7457,6 +7457,18 @@ impl ZincWallet {
         external: bool,
     ) -> Result<(), String> {
         request.validate()?;
+        if external {
+            use base64::Engine;
+            for entry in &request.entries {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&entry.psbt)
+                    .map_err(|_| "Invalid PSBT base64")?;
+                let psbt = Psbt::deserialize(&bytes).map_err(|_| "Invalid PSBT")?;
+                if psbt.unsigned_tx.version.0 == 3 {
+                    return Err("signing.external_transaction_version_unqualified".into());
+                }
+            }
+        }
         crate::review_authority::ReviewAuthority::capture(self, external)?;
         if request.entries.iter().any(|entry| entry.sale.is_some()) {
             self.require_sale_review(request)?;
