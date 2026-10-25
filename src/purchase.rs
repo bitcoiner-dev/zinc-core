@@ -14,6 +14,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+const MAX_GENERIC_PARENT_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PurchaseDeclarationV1 {
@@ -107,6 +109,7 @@ struct PurchaseContext {
     observed_chain: Option<u64>,
     observed_assets: Option<u64>,
     height: u32,
+    tip_hash: bitcoin::BlockHash,
 }
 pub struct PurchaseReviewCapture {
     context: PurchaseContext,
@@ -114,6 +117,8 @@ pub struct PurchaseReviewCapture {
     psbt: Psbt,
     foreign: BTreeMap<OutPoint, bitcoin::TxOut>,
     network: bitcoin::Network,
+    generic: bool,
+    generic_capture_id: Option<String>,
 }
 pub struct ResolvedPurchaseReview {
     capture: PurchaseReviewCapture,
@@ -167,13 +172,14 @@ fn context_current(wallet: &ZincWallet, context: &PurchaseContext) -> bool {
         && context.observed_chain == wallet.chain_observed_at_unix
         && context.observed_assets == wallet.ordinals_observed_at_unix
         && context.height == wallet.chain_tip_height()
+        && context.tip_hash == wallet.vault_wallet.local_chain().tip().hash()
 }
 impl ZincWallet {
     pub fn capture_purchase_review(
         &mut self,
         entry: &PsbtSigningEntryV1,
     ) -> Result<PurchaseReviewCapture, String> {
-        self.capture_purchase_review_for_signer(entry, false)
+        self.capture_foreign_review(entry, false, true)
     }
 
     /// Capture the same current-source purchase facts for a public hardware
@@ -182,13 +188,14 @@ impl ZincWallet {
         &mut self,
         entry: &PsbtSigningEntryV1,
     ) -> Result<PurchaseReviewCapture, String> {
-        self.capture_purchase_review_for_signer(entry, true)
+        self.capture_foreign_review(entry, true, true)
     }
 
-    fn capture_purchase_review_for_signer(
+    fn capture_foreign_review(
         &mut self,
         entry: &PsbtSigningEntryV1,
         external: bool,
+        purchase: bool,
     ) -> Result<PurchaseReviewCapture, String> {
         PsbtBatchRequestV1 {
             review: None,
@@ -196,11 +203,15 @@ impl ZincWallet {
             entries: vec![entry.clone()],
         }
         .validate()?;
-        let declaration = entry
-            .purchase
-            .as_ref()
-            .ok_or("purchase.invalid_declaration")?;
-        declaration.validate()?;
+        if purchase {
+            entry
+                .purchase
+                .as_ref()
+                .ok_or("purchase.invalid_declaration")?
+                .validate()?;
+        } else if entry.purchase.is_some() || entry.sale.is_some() {
+            return Err("generic.invalid_request".into());
+        }
         if !fresh(self) {
             return Err("purchase.unavailable".into());
         }
@@ -243,30 +254,27 @@ impl ZincWallet {
                 observed_chain: self.chain_observed_at_unix,
                 observed_assets: self.ordinals_observed_at_unix,
                 height: self.chain_tip_height(),
+                tip_hash: self.vault_wallet.local_chain().tip().hash(),
             },
             entry: entry.clone(),
             psbt,
             foreign,
             network: self.network(),
+            generic: !purchase,
+            generic_capture_id: None,
         })
     }
-    pub fn apply_purchase_review(
-        &mut self,
-        resolved: ResolvedPurchaseReview,
-    ) -> Result<PurchaseReviewV1, String> {
-        let capture = resolved.capture;
-        if !context_current(self, &capture.context)
-            || resolved.observed_at > wasm_now_secs()
-            || wasm_now_secs() - resolved.observed_at > 120
-        {
-            return Err("purchase.stale_review".into());
-        }
-        let entry_psbt = Self::encode_psbt_base64(&capture.psbt);
-        let mut psbt = capture.psbt;
+    fn analyze_authenticated_foreign_review(
+        &self,
+        capture: &PurchaseReviewCapture,
+        foreign_transactions: &BTreeMap<Txid, Transaction>,
+        foreign_assets: &ResolvedAssets,
+    ) -> Result<(Psbt, AnalysisResult), String> {
+        let mut psbt = capture.psbt.clone();
         for (index, input) in psbt.inputs.iter_mut().enumerate() {
             let txid = psbt.unsigned_tx.input[index].previous_output.txid;
             if input.non_witness_utxo.is_none() {
-                input.non_witness_utxo = resolved.foreign_transactions.get(&txid).cloned();
+                input.non_witness_utxo = foreign_transactions.get(&txid).cloned();
             }
         }
         let options = capture.entry.effective_options()?;
@@ -279,7 +287,7 @@ impl ZincWallet {
         for inscription in self
             .inscriptions
             .iter()
-            .chain(resolved.foreign_assets.inscriptions.iter())
+            .chain(foreign_assets.inscriptions.iter())
         {
             known
                 .entry((
@@ -293,7 +301,7 @@ impl ZincWallet {
         for (outpoint, held) in self
             .outpoint_runes
             .iter()
-            .chain(resolved.foreign_assets.outpoint_runes.iter())
+            .chain(foreign_assets.outpoint_runes.iter())
         {
             runes.insert((outpoint.txid, outpoint.vout), held.clone());
         }
@@ -301,14 +309,14 @@ impl ZincWallet {
         for (outpoint, summary) in self
             .rare_sat_outpoints
             .iter()
-            .chain(resolved.foreign_assets.rare_sat_outpoints.iter())
+            .chain(foreign_assets.rare_sat_outpoints.iter())
         {
             rare.insert((outpoint.txid, outpoint.vout), summary.sats.clone());
         }
         let mint_terms = self
             .rune_info_cache
             .iter()
-            .chain(resolved.foreign_assets.rune_infos.iter())
+            .chain(foreign_assets.rune_infos.iter())
             .filter_map(|(id, info)| {
                 info.terms_amount
                     .as_ref()
@@ -330,6 +338,25 @@ impl ZincWallet {
         )
         .map_err(|_| "purchase.analysis_failed")?;
         self.apply_wallet_context_to_analysis(&mut analysis);
+        Ok((prepared, analysis))
+    }
+    pub fn apply_purchase_review(
+        &mut self,
+        resolved: ResolvedPurchaseReview,
+    ) -> Result<PurchaseReviewV1, String> {
+        let capture = resolved.capture;
+        if !context_current(self, &capture.context)
+            || resolved.observed_at > wasm_now_secs()
+            || wasm_now_secs() - resolved.observed_at > 120
+        {
+            return Err("purchase.stale_review".into());
+        }
+        let entry_psbt = Self::encode_psbt_base64(&capture.psbt);
+        let (prepared, analysis) = self.analyze_authenticated_foreign_review(
+            &capture,
+            &resolved.foreign_transactions,
+            &resolved.foreign_assets,
+        )?;
         if !analysis.sat_flow_reliable
             || !analysis.inscriptions_burned.is_empty()
             || !analysis.rare_sats_burned.is_empty()
@@ -576,6 +603,13 @@ impl ZincWallet {
             .purchase_reviews
             .get(&review.action.review_id)
             .ok_or("purchase.stale_review")?;
+        self.materialize_foreign_parents(entry, &proof.foreign_transactions)
+    }
+    fn materialize_foreign_parents(
+        &self,
+        entry: &PsbtSigningEntryV1,
+        verified_parents: &BTreeMap<Txid, Transaction>,
+    ) -> Result<String, String> {
         let mut psbt = Psbt::deserialize(
             &STANDARD
                 .decode(&entry.psbt)
@@ -589,9 +623,8 @@ impl ZincWallet {
         let mut parents = Vec::new();
         for (index, input) in psbt.inputs.iter().enumerate() {
             if input.non_witness_utxo.is_none() {
-                if let Some(parent) = proof
-                    .foreign_transactions
-                    .get(&psbt.unsigned_tx.input[index].previous_output.txid)
+                if let Some(parent) =
+                    verified_parents.get(&psbt.unsigned_tx.input[index].previous_output.txid)
                 {
                     let bytes = parent.total_size();
                     let added = bytes
@@ -672,7 +705,33 @@ impl PurchaseReviewCapture {
         {
             return Err("purchase.indexer_or_wallet_stale".into());
         }
+        // Generic site requests have no declared package semantics. Anchor all
+        // foreign observations to the captured wallet chain and a stable tip.
+        let stable_tip = if self.generic {
+            let genesis = chain
+                .get_block_hash(0)
+                .await
+                .map_err(|_| "generic.backend_unavailable")?;
+            if genesis != bitcoin::blockdata::constants::genesis_block(self.network).block_hash()
+                || chain
+                    .get_block_hash(self.context.height)
+                    .await
+                    .map_err(|_| "generic.backend_unavailable")?
+                    != self.context.tip_hash
+            {
+                return Err("generic.chain_mismatch".into());
+            }
+            Some(
+                chain
+                    .get_block_hash(chain_height)
+                    .await
+                    .map_err(|_| "generic.backend_unavailable")?,
+            )
+        } else {
+            None
+        };
         let mut transactions = BTreeMap::new();
+        let mut parent_bytes = 0usize;
         for (outpoint, expected) in &self.foreign {
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 transactions.entry(outpoint.txid)
@@ -693,6 +752,25 @@ impl PurchaseReviewCapture {
                         .is_none_or(|height| height > ord_height || height > chain_height)
                 {
                     return Err("purchase.prevout_unverified".into());
+                }
+                if self.generic {
+                    let height = status.block_height.ok_or("generic.prevout_unverified")?;
+                    if status.block_hash
+                        != Some(
+                            chain
+                                .get_block_hash(height)
+                                .await
+                                .map_err(|_| "generic.backend_unavailable")?,
+                        )
+                    {
+                        return Err("generic.prevout_unverified".into());
+                    }
+                }
+                if self.generic {
+                    parent_bytes = parent_bytes
+                        .checked_add(tx.total_size())
+                        .filter(|bytes| *bytes <= MAX_GENERIC_PARENT_BYTES)
+                        .ok_or("generic.parent_resource_limit")?;
                 }
                 slot.insert(tx);
             }
@@ -723,6 +801,21 @@ impl PurchaseReviewCapture {
             .resolve_assets_for_owned_utxos(&utxos, &scripts, self.network)
             .await
             .map_err(|_| "purchase.asset_identity_unverified")?;
+        if let Some(tip) = stable_tip {
+            if chain
+                .get_height()
+                .await
+                .map_err(|_| "generic.backend_unavailable")?
+                != chain_height
+                || chain
+                    .get_block_hash(chain_height)
+                    .await
+                    .map_err(|_| "generic.backend_unavailable")?
+                    != tip
+            {
+                return Err("generic.chain_changed".into());
+            }
+        }
         Ok(ResolvedPurchaseReview {
             capture: self,
             foreign_transactions: transactions,
@@ -731,6 +824,398 @@ impl PurchaseReviewCapture {
             sources_sha256: sources_hash(ord.configured_base_url(), esplora_url),
         })
     }
+}
+
+/// Authenticated transaction facts for an ordinary site PSBT. No site caption
+/// or guessed marketplace role is promoted into action semantics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenericPsbtReviewV1 {
+    pub version: u8,
+    pub evidence_status: String,
+    pub review_id: String,
+    pub request_sha256: String,
+    pub unsigned_txid: String,
+    /// Descriptor-confirmed ownership, including external receive addresses.
+    pub owned_output_indices: Vec<usize>,
+    pub analysis: AnalysisResult,
+}
+pub(crate) struct VerifiedGenericReview {
+    context: PurchaseContext,
+    entry_psbt: String,
+    request_hash: String,
+    foreign_transactions: BTreeMap<Txid, Transaction>,
+    observed_at: u64,
+    sources_sha256: String,
+    review: GenericPsbtReviewV1,
+}
+impl ZincWallet {
+    fn generic_entry_has_foreign_inputs(&self, entry: &PsbtSigningEntryV1) -> Result<bool, String> {
+        let mut psbt = Psbt::deserialize(
+            &STANDARD
+                .decode(&entry.psbt)
+                .map_err(|_| "generic.invalid_request")?,
+        )
+        .map_err(|_| "generic.invalid_request")?;
+        self.enrich_and_validate_prevouts(&mut psbt)?;
+        for index in 0..psbt.inputs.len() {
+            let prevout = psbt
+                .spend_utxo(index)
+                .map_err(|_| "generic.missing_prevout")?;
+            if !self.owns_output_script(&prevout.script_pubkey) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    pub fn capture_generic_psbt_review(
+        &mut self,
+        entry: &PsbtSigningEntryV1,
+    ) -> Result<PurchaseReviewCapture, String> {
+        self.capture_generic_psbt_review_for_signer(entry, false)
+    }
+    pub fn capture_external_generic_psbt_review(
+        &mut self,
+        entry: &PsbtSigningEntryV1,
+    ) -> Result<PurchaseReviewCapture, String> {
+        self.capture_generic_psbt_review_for_signer(entry, true)
+    }
+    fn capture_generic_psbt_review_for_signer(
+        &mut self,
+        entry: &PsbtSigningEntryV1,
+        external: bool,
+    ) -> Result<PurchaseReviewCapture, String> {
+        PsbtBatchRequestV1 {
+            version: 1,
+            review: None,
+            entries: vec![entry.clone()],
+        }
+        .validate()?;
+        if entry.purchase.is_some() || entry.sale.is_some() {
+            return Err("generic.invalid_request".into());
+        }
+        ReviewAuthority::capture(self, external)?;
+        if !self.generic_entry_has_foreign_inputs(entry)? {
+            return Err("generic.not_required".into());
+        }
+        let mut capture = self
+            .capture_foreign_review(entry, external, false)
+            .map_err(generic_error)?;
+        let hash = entry_hash(entry)?;
+        let now = wasm_now_secs();
+        let live: BTreeSet<_> = self
+            .generic_reviews
+            .iter()
+            .filter(|(_, proof)| {
+                context_current(self, &proof.context)
+                    && proof.observed_at <= now
+                    && now - proof.observed_at <= 120
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.generic_reviews
+            .retain(|id, proof| proof.request_hash != hash && live.contains(id));
+        self.generic_review_captures
+            .retain(|_, (_, at)| *at <= now && now - *at <= 120);
+        if !self.generic_review_captures.contains_key(&hash)
+            && self.generic_review_captures.len() >= 16
+        {
+            return Err("generic.review_capacity".into());
+        }
+        let mut nonce = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let capture_id = hex::encode(nonce);
+        capture.generic_capture_id = Some(capture_id.clone());
+        self.generic_review_captures.insert(hash, (capture_id, now));
+
+        Ok(capture)
+    }
+    pub fn apply_generic_psbt_review(
+        &mut self,
+        resolved: ResolvedPurchaseReview,
+    ) -> Result<GenericPsbtReviewV1, String> {
+        let capture = &resolved.capture;
+        if capture.entry.purchase.is_some() || capture.entry.sale.is_some() {
+            return Err("generic.invalid_request".into());
+        }
+        if !context_current(self, &capture.context)
+            || resolved.observed_at > wasm_now_secs()
+            || wasm_now_secs() - resolved.observed_at > 120
+        {
+            return Err("generic.stale_review".into());
+        }
+        let capture_hash = entry_hash(&capture.entry)?;
+        if capture.generic_capture_id.as_ref().is_none_or(|id| {
+            self.generic_review_captures
+                .get(&capture_hash)
+                .is_none_or(|(current, _)| current != id)
+        }) {
+            return Err("generic.stale_review".into());
+        }
+        // Consume the lookup ticket before fallible analysis. An older async
+        // result cannot replace a newer review of the same original request.
+        self.generic_review_captures.remove(&capture_hash);
+        resolved
+            .foreign_transactions
+            .values()
+            .try_fold(0usize, |total, parent| {
+                total
+                    .checked_add(parent.total_size())
+                    .filter(|bytes| *bytes <= MAX_GENERIC_PARENT_BYTES)
+            })
+            .ok_or("generic.parent_resource_limit")?;
+        for (outpoint, expected) in &capture.foreign {
+            let parent = resolved
+                .foreign_transactions
+                .get(&outpoint.txid)
+                .filter(|parent| parent.compute_txid() == outpoint.txid)
+                .ok_or("generic.prevout_unverified")?;
+            if parent.output.get(outpoint.vout as usize) != Some(expected) {
+                return Err("generic.prevout_unverified".into());
+            }
+        }
+        if resolved.foreign_assets.inscriptions.iter().any(|asset| {
+            capture
+                .foreign
+                .get(&asset.satpoint.outpoint)
+                .is_none_or(|out| asset.satpoint.offset >= out.value.to_sat())
+        }) {
+            return Err("generic.asset_identity_unverified".into());
+        }
+        let (prepared, analysis) = self
+            .analyze_authenticated_foreign_review(
+                capture,
+                &resolved.foreign_transactions,
+                &resolved.foreign_assets,
+            )
+            .map_err(generic_error)?;
+        if !analysis.sat_flow_reliable
+            || !analysis.inscriptions_burned.is_empty()
+            || !analysis.rare_sats_burned.is_empty()
+            || analysis
+                .rune_actions
+                .as_ref()
+                .is_some_and(|a| a.is_cenotaph || !a.burned.is_empty())
+        {
+            return Err("generic.asset_preservation_failed".into());
+        }
+        // A foreign inscription is not permission to split its postage among
+        // other recipients or fees. Preserve its entire source interval in its
+        // actual destination output; the destination need not be ours.
+        let mut start = 0u64;
+        for (index, input) in prepared.unsigned_tx.input.iter().enumerate() {
+            let value = prepared
+                .spend_utxo(index)
+                .map_err(|_| "generic.missing_prevout")?
+                .value
+                .to_sat();
+            let end = start.checked_add(value).ok_or("generic.money_overflow")?;
+            for asset in resolved
+                .foreign_assets
+                .inscriptions
+                .iter()
+                .filter(|asset| asset.satpoint.outpoint == input.previous_output)
+            {
+                let destination = analysis
+                    .inscription_destinations
+                    .get(&asset.id)
+                    .and_then(|dest| dest.vout)
+                    .ok_or("generic.asset_preservation_failed")?
+                    as usize;
+                let output_start = prepared
+                    .unsigned_tx
+                    .output
+                    .iter()
+                    .take(destination)
+                    .try_fold(0u64, |total, output| {
+                        total.checked_add(output.value.to_sat())
+                    })
+                    .ok_or("generic.money_overflow")?;
+                let output_end = output_start
+                    .checked_add(prepared.unsigned_tx.output[destination].value.to_sat())
+                    .ok_or("generic.money_overflow")?;
+                if start < output_start || end > output_end {
+                    return Err("generic.postage_not_preserved".into());
+                }
+            }
+            start = end;
+        }
+        let hash = entry_hash(&capture.entry)?;
+        let mut nonce = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let review_id = hex::encode(nonce);
+        let review = GenericPsbtReviewV1 {
+            version: 1,
+            evidence_status: "verified".into(),
+            review_id: review_id.clone(),
+            request_sha256: hash.clone(),
+            unsigned_txid: prepared.unsigned_tx.compute_txid().to_string(),
+            owned_output_indices: prepared
+                .unsigned_tx
+                .output
+                .iter()
+                .enumerate()
+                .filter_map(|(index, output)| {
+                    self.owns_output_script(&output.script_pubkey)
+                        .then_some(index)
+                })
+                .collect(),
+            analysis,
+        };
+        self.generic_reviews.retain(|_, proof| {
+            proof.observed_at <= wasm_now_secs() && wasm_now_secs() - proof.observed_at <= 120
+        });
+        if self.generic_reviews.len() >= 16 {
+            return Err("generic.review_capacity".into());
+        }
+        self.generic_reviews.insert(
+            review_id,
+            VerifiedGenericReview {
+                context: resolved.capture.context,
+                entry_psbt: resolved.capture.entry.psbt,
+                request_hash: hash,
+                foreign_transactions: resolved.foreign_transactions,
+                observed_at: resolved.observed_at,
+                sources_sha256: resolved.sources_sha256,
+                review: review.clone(),
+            },
+        );
+        Ok(review)
+    }
+    fn require_generic_review(
+        &self,
+        entry: &PsbtSigningEntryV1,
+    ) -> Result<&VerifiedGenericReview, String> {
+        let hash = entry_hash(entry)?;
+        self.generic_reviews
+            .values()
+            .find(|proof| {
+                proof.request_hash == hash
+                    && context_current(self, &proof.context)
+                    && proof.observed_at <= wasm_now_secs()
+                    && wasm_now_secs() - proof.observed_at <= 120
+            })
+            .ok_or_else(|| "generic.review_required".into())
+    }
+    pub(crate) fn require_generic_review_if_foreign(
+        &self,
+        entry: &PsbtSigningEntryV1,
+    ) -> Result<(), String> {
+        if entry.purchase.is_none()
+            && entry.sale.is_none()
+            && self.generic_entry_has_foreign_inputs(entry)?
+        {
+            self.require_generic_review(entry)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn external_generic_psbt(
+        &self,
+        entry: &PsbtSigningEntryV1,
+    ) -> Result<String, String> {
+        if !self.generic_entry_has_foreign_inputs(entry)? {
+            return Ok(entry.psbt.clone());
+        }
+        let proof = self.require_generic_review(entry)?;
+        self.materialize_foreign_parents(entry, &proof.foreign_transactions)
+            .map_err(generic_error)
+    }
+    pub fn generic_psbt_review_for_sources(
+        &self,
+        entry: &PsbtSigningEntryV1,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<GenericPsbtReviewV1, String> {
+        if !self.generic_entry_has_foreign_inputs(entry)? {
+            return Err("generic.not_required".into());
+        }
+        let proof = self.require_generic_review(entry)?;
+        if proof.sources_sha256 != sources_hash(ord_url, esplora_url) {
+            return Err("generic.sources_changed".into());
+        }
+        Ok(proof.review.clone())
+    }
+    pub(crate) fn generic_review_plan_bindings(
+        &self,
+        request: &PsbtBatchRequestV1,
+    ) -> Result<Vec<Option<String>>, String> {
+        request
+            .entries
+            .iter()
+            .map(|entry| {
+                if entry.purchase.is_none()
+                    && entry.sale.is_none()
+                    && self.generic_entry_has_foreign_inputs(entry)?
+                {
+                    Ok(Some(
+                        self.require_generic_review(entry)?.review.review_id.clone(),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect()
+    }
+    pub(crate) fn authenticated_generic_prevouts(
+        &self,
+        psbt: &Psbt,
+    ) -> BTreeMap<Txid, Transaction> {
+        let encoded = Self::encode_psbt_base64(psbt);
+        self.generic_reviews
+            .values()
+            .filter(|proof| {
+                proof.entry_psbt == encoded
+                    && context_current(self, &proof.context)
+                    && proof.observed_at <= wasm_now_secs()
+                    && wasm_now_secs() - proof.observed_at <= 120
+            })
+            .flat_map(|proof| {
+                proof
+                    .foreign_transactions
+                    .iter()
+                    .map(|(id, tx)| (*id, tx.clone()))
+            })
+            .collect()
+    }
+}
+fn generic_error(error: String) -> String {
+    error.replacen("purchase.", "generic.", 1)
+}
+
+// Unit fixtures already carry their public synthetic parent transactions. This
+// helper exercises capture/apply; async resolver authentication is tested below.
+#[cfg(test)]
+pub(crate) fn prepare_generic_fixture_reviews(
+    wallet: &mut ZincWallet,
+    entries: &[PsbtSigningEntryV1],
+) -> Result<(), String> {
+    for entry in entries {
+        let capture = if matches!(wallet.kind, crate::WalletKind::Hardware { .. }) {
+            wallet.capture_external_generic_psbt_review(entry)
+        } else {
+            wallet.capture_generic_psbt_review(entry)
+        };
+        let capture = match capture {
+            Ok(capture) => capture,
+            Err(error) if error == "generic.not_required" => continue,
+            Err(error) => return Err(error),
+        };
+        let foreign_transactions = capture
+            .psbt
+            .inputs
+            .iter()
+            .filter_map(|input| input.non_witness_utxo.clone())
+            .map(|parent| (parent.compute_txid(), parent))
+            .collect();
+        wallet.apply_generic_psbt_review(ResolvedPurchaseReview {
+            capture,
+            foreign_transactions,
+            foreign_assets: ResolvedAssets::default(),
+            observed_at: wasm_now_secs(),
+            sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -832,6 +1317,334 @@ mod tests {
             sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
         }
     }
+
+    fn generic_fixture(scheme: AddressScheme) -> (ZincWallet, PsbtSigningEntryV1, Transaction) {
+        let (wallet, mut entry, foreign) = fixture(scheme, 1);
+        entry.purchase = None;
+        (wallet, entry, foreign)
+    }
+    fn generic_resolved(
+        capture: PurchaseReviewCapture,
+        foreign: Transaction,
+        inscription: bool,
+    ) -> ResolvedPurchaseReview {
+        let mut assets = ResolvedAssets::default();
+        if inscription {
+            let outpoint = OutPoint::new(foreign.compute_txid(), 0);
+            assets.inscriptions.push(Inscription {
+                id: format!("{}i0", "ab".repeat(32)),
+                number: 0,
+                satpoint: Satpoint {
+                    outpoint,
+                    offset: 0,
+                },
+                content_type: Some("image/png".into()),
+                value: Some(20_000),
+                content_length: None,
+                timestamp: None,
+            });
+            assets.protected_outpoints.insert(outpoint);
+        }
+        ResolvedPurchaseReview {
+            capture,
+            foreign_transactions: [(foreign.compute_txid(), foreign)].into_iter().collect(),
+            foreign_assets: assets,
+            observed_at: wasm_now_secs(),
+            sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
+        }
+    }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn generic_foreign_review_authenticates_facts_and_signs_original_selected_input() {
+        for scheme in [AddressScheme::Unified, AddressScheme::Dual] {
+            let (mut wallet, entry, foreign) = generic_fixture(scheme);
+            let original = decode(&entry.psbt);
+            let mut request = PsbtBatchRequestV1 {
+                version: 1,
+                review: None,
+                entries: vec![entry.clone()],
+            };
+            assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let review = wallet
+                .apply_generic_psbt_review(generic_resolved(capture, foreign, true))
+                .unwrap();
+            assert_eq!(review.evidence_status, "verified");
+            assert_eq!(review.owned_output_indices, vec![0, 2]);
+            assert!(
+                !review.analysis.outputs[0].is_change,
+                "external receive ownership must not be inferred from change"
+            );
+            assert_eq!(review.analysis.fee_sats, 1000);
+            assert!(review.analysis.sat_flow_reliable);
+            assert!(review
+                .analysis
+                .inscription_destinations
+                .contains_key(&format!("{}i0", "ab".repeat(32))));
+            let value = serde_json::to_value(&review).unwrap();
+            assert!(value.get("action").is_none());
+            assert!(value["analysis"].get("action_semantics").is_none());
+            assert_eq!(
+                wallet
+                    .generic_psbt_review_for_sources(
+                        &entry,
+                        "https://ord.test/",
+                        "https://chain.test"
+                    )
+                    .unwrap()
+                    .review_id,
+                review.review_id
+            );
+            assert!(wallet
+                .generic_psbt_review_for_sources(&entry, "https://other.test", "https://chain.test")
+                .is_err());
+            request.review = Some(
+                wallet
+                    .preflight_psbt_batch_plan(&request)
+                    .unwrap()
+                    .review_binding(),
+            );
+            let result = wallet.sign_psbt_batch(&request).unwrap();
+            let signed = decode(&result[0].psbt);
+            assert_eq!(signed.inputs[0], original.inputs[0]);
+            assert_eq!(signed.inputs[2], original.inputs[2]);
+            assert_eq!(signed.outputs, original.outputs);
+            assert_eq!(signed.unsigned_tx, original.unsigned_tx);
+            verify_selected(&signed, 1);
+        }
+    }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn generic_review_binds_controls_original_bytes_and_expiry() {
+        let (mut wallet, entry, foreign) = generic_fixture(AddressScheme::Dual);
+        let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+        let review = wallet
+            .apply_generic_psbt_review(generic_resolved(capture, foreign, false))
+            .unwrap();
+        for case in 0..4 {
+            let mut changed = entry.clone();
+            match case {
+                0 => changed.id.push('x'),
+                1 => changed.options.finalize = true,
+                2 => changed.options.sign_inputs = Some(vec![2]),
+                3 => {
+                    let mut psbt = decode(&entry.psbt);
+                    psbt.unsigned_tx.lock_time = bitcoin::absolute::LockTime::from_consensus(1);
+                    changed.psbt = encode(&psbt);
+                }
+                _ => unreachable!(),
+            }
+            assert!(wallet
+                .generic_psbt_review_for_sources(&changed, "https://ord.test", "https://chain.test")
+                .is_err());
+            assert!(wallet
+                .preflight_psbt_batch_plan(&PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![changed]
+                })
+                .is_err());
+        }
+        wallet
+            .generic_reviews
+            .get_mut(&review.review_id)
+            .unwrap()
+            .observed_at = 0;
+        assert!(wallet
+            .generic_psbt_review_for_sources(&entry, "https://ord.test", "https://chain.test")
+            .is_err());
+        assert!(wallet
+            .preflight_psbt_batch_plan(&PsbtBatchRequestV1 {
+                version: 1,
+                review: None,
+                entries: vec![entry]
+            })
+            .is_err());
+    }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn generic_review_rejects_context_races_at_apply_and_use() {
+        for case in 0..8 {
+            for after_apply in [false, true] {
+                let (mut wallet, entry, foreign) = generic_fixture(AddressScheme::Dual);
+                crate::review_authority::use_hardware_profile(&mut wallet);
+                let capture = wallet.capture_external_generic_psbt_review(&entry).unwrap();
+                let proof = generic_resolved(capture, foreign, false);
+                if after_apply {
+                    wallet.apply_generic_psbt_review(proof).unwrap();
+                    mutate_external_profile(&mut wallet, case);
+                    assert!(
+                        wallet
+                            .generic_psbt_review_for_sources(
+                                &entry,
+                                "https://ord.test",
+                                "https://chain.test"
+                            )
+                            .is_err(),
+                        "case {case}"
+                    );
+                } else {
+                    mutate_external_profile(&mut wallet, case);
+                    assert!(
+                        wallet.apply_generic_psbt_review(proof).is_err(),
+                        "case {case}"
+                    );
+                }
+            }
+        }
+    }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn generic_review_rejects_wrong_parent_and_foreign_postage_split() {
+        for case in 0..4 {
+            let (mut wallet, mut entry, foreign) = generic_fixture(AddressScheme::Dual);
+            if case == 2 {
+                let mut psbt = decode(&entry.psbt);
+                psbt.unsigned_tx.output[0].value = Amount::from_sat(19_999);
+                entry.psbt = encode(&psbt);
+            }
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let mut resolved = generic_resolved(capture, foreign, true);
+            if case == 0 {
+                resolved.foreign_transactions.clear();
+            }
+            if case == 1 {
+                resolved
+                    .foreign_transactions
+                    .values_mut()
+                    .next()
+                    .unwrap()
+                    .output[0]
+                    .value = Amount::from_sat(1);
+            }
+            if case == 3 {
+                resolved
+                    .foreign_transactions
+                    .values_mut()
+                    .next()
+                    .unwrap()
+                    .input[0]
+                    .witness = bitcoin::Witness::from_slice(&[vec![0u8; MAX_GENERIC_PARENT_BYTES]]);
+            }
+            assert!(
+                wallet.apply_generic_psbt_review(resolved).is_err(),
+                "case {case}"
+            );
+            assert!(wallet.generic_reviews.is_empty());
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn generic_review_refresh_retires_the_approved_plan_and_own_only_needs_no_lookup() {
+        let (mut wallet, entry, foreign) = generic_fixture(AddressScheme::Dual);
+        let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+        let first = wallet
+            .apply_generic_psbt_review(generic_resolved(capture, foreign.clone(), false))
+            .unwrap();
+        let mut request = PsbtBatchRequestV1 {
+            version: 1,
+            review: None,
+            entries: vec![entry.clone()],
+        };
+        request.review = Some(
+            wallet
+                .preflight_psbt_batch_plan(&request)
+                .unwrap()
+                .review_binding(),
+        );
+        let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+        assert!(wallet.sign_psbt_batch(&request).is_err());
+        let second = wallet
+            .apply_generic_psbt_review(generic_resolved(capture, foreign, false))
+            .unwrap();
+        assert_ne!(first.review_id, second.review_id);
+        assert!(wallet.sign_psbt_batch(&request).is_err());
+        let mut own = decode(&entry.psbt);
+        own.unsigned_tx.input.remove(0);
+        own.inputs.remove(0);
+        own.unsigned_tx.output = vec![TxOut {
+            value: Amount::from_sat(39_000),
+            script_pubkey: own.inputs[1]
+                .witness_utxo
+                .as_ref()
+                .unwrap()
+                .script_pubkey
+                .clone(),
+        }];
+        own.outputs = vec![Default::default()];
+        let own_entry = batch_entry("own-only", &own, 0, false);
+        let count = wallet.generic_reviews.len();
+        assert!(
+            matches!(wallet.capture_generic_psbt_review(&own_entry),Err(e) if e=="generic.not_required")
+        );
+        assert!(
+            matches!(wallet.generic_psbt_review_for_sources(&own_entry,"https://ord.test","https://chain.test"),Err(e) if e=="generic.not_required")
+        );
+        assert_eq!(wallet.generic_reviews.len(), count);
+        wallet
+            .preflight_psbt_batch_plan(&PsbtBatchRequestV1 {
+                version: 1,
+                review: None,
+                entries: vec![own_entry],
+            })
+            .unwrap();
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn generic_review_late_capture_cannot_replace_a_newer_request_review() {
+        for late_after_apply in [false, true] {
+            let (mut wallet, entry, foreign) = generic_fixture(AddressScheme::Dual);
+            let older = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let older = generic_resolved(older, foreign.clone(), false);
+            let newer = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let newer = generic_resolved(newer, foreign, false);
+            let latest = if late_after_apply {
+                let latest = wallet.apply_generic_psbt_review(newer).unwrap();
+                assert!(wallet.apply_generic_psbt_review(older).is_err());
+                latest
+            } else {
+                assert!(wallet.apply_generic_psbt_review(older).is_err());
+                wallet.apply_generic_psbt_review(newer).unwrap()
+            };
+            assert_eq!(
+                wallet
+                    .generic_psbt_review_for_sources(
+                        &entry,
+                        "https://ord.test",
+                        "https://chain.test"
+                    )
+                    .unwrap()
+                    .review_id,
+                latest.review_id
+            );
+            assert_eq!(wallet.generic_reviews.len(), 1);
+        }
+    }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn generic_review_public_hardware_authority_is_distinct_and_revocable() {
+        let (mut wallet, entry, foreign) = generic_fixture(AddressScheme::Dual);
+        assert!(wallet.capture_external_generic_psbt_review(&entry).is_err());
+        crate::review_authority::use_hardware_profile(&mut wallet);
+        assert!(wallet.capture_generic_psbt_review(&entry).is_err());
+        let capture = wallet.capture_external_generic_psbt_review(&entry).unwrap();
+        wallet
+            .apply_generic_psbt_review(generic_resolved(capture, foreign, false))
+            .unwrap();
+        let prepared = decode(&wallet.external_generic_psbt(&entry).unwrap());
+        assert!(prepared.inputs[0].non_witness_utxo.is_some());
+        let request = PsbtBatchRequestV1 {
+            version: 1,
+            review: None,
+            entries: vec![entry.clone()],
+        };
+        wallet.preflight_external_psbt_batch_plan(&request).unwrap();
+        assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+        wallet.invalidate_interoperability_reviews();
+        assert!(wallet.external_generic_psbt(&entry).is_err());
+    }
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn external_purchase_review_uses_public_profile_without_enabling_hot_signing() {
@@ -891,9 +1704,11 @@ mod tests {
             ],
             review: None,
         };
+        prepare_generic_fixture_reviews(&mut wallet, &batch.entries).unwrap();
         let software = wallet.preflight_psbt_batch_plan(&batch).unwrap();
         assert!(wallet.preflight_external_psbt_batch_plan(&batch).is_err());
         crate::review_authority::use_hardware_profile(&mut wallet);
+        prepare_generic_fixture_reviews(&mut wallet, &batch.entries).unwrap();
         let external = wallet.preflight_external_psbt_batch_plan(&batch).unwrap();
         assert_eq!(software.request_sha256, external.request_sha256);
         assert_ne!(software.state_sha256, external.state_sha256);
@@ -1319,6 +2134,114 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn generic_resolver_authenticates_network_tip_parent_unspent_and_assets() {
+        for case in [
+            "valid",
+            "wrong-genesis",
+            "wrong-tip",
+            "wrong-parent-block",
+            "wrong-tx",
+            "spent",
+            "indexer-lag",
+            "wrong-ord-value",
+            "wrong-asset-location",
+            "tip-changed",
+        ] {
+            let (mut wallet, entry, foreign) = generic_fixture(AddressScheme::Dual);
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+            let outpoint = OutPoint::new(foreign.compute_txid(), 0);
+            let id = format!("{}i0", "ab".repeat(32));
+            server
+                .mock("GET", "/blocks/tip/height")
+                .with_body("100")
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/blockheight")
+                .with_body(if case == "indexer-lag" { "99" } else { "100" })
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/block-height/0")
+                .with_body(if case == "wrong-genesis" {
+                    "00".repeat(32)
+                } else {
+                    bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                        .block_hash()
+                        .to_string()
+                })
+                .create_async()
+                .await;
+            if case == "tip-changed" {
+                server
+                    .mock("GET", "/block-height/100")
+                    .with_body("00".repeat(32))
+                    .expect(3)
+                    .create_async()
+                    .await;
+                server
+                    .mock("GET", "/block-height/100")
+                    .with_body("11".repeat(32))
+                    .create_async()
+                    .await;
+            } else {
+                server
+                    .mock("GET", "/block-height/100")
+                    .with_body(if case == "wrong-tip" {
+                        "11".repeat(32)
+                    } else {
+                        "00".repeat(32)
+                    })
+                    .create_async()
+                    .await;
+            }
+            let mut raw = foreign.clone();
+            if case == "wrong-tx" {
+                raw.output[0].value = Amount::from_sat(1);
+            }
+            server
+                .mock(
+                    "GET",
+                    format!("/tx/{}/raw", foreign.compute_txid()).as_str(),
+                )
+                .with_body(bitcoin::consensus::serialize(&raw))
+                .create_async()
+                .await;
+            server.mock("GET",format!("/tx/{}/status",foreign.compute_txid()).as_str()).with_body(serde_json::json!({"confirmed":true,"block_height":100,"block_hash":if case=="wrong-parent-block" {"11".repeat(32)} else {"00".repeat(32)},"block_time":1}).to_string()).create_async().await;
+            server
+                .mock(
+                    "GET",
+                    format!("/tx/{}/outspend/0", foreign.compute_txid()).as_str(),
+                )
+                .with_body(serde_json::json!({"spent":case=="spent"}).to_string())
+                .create_async()
+                .await;
+            server.mock("POST","/outputs").with_body(serde_json::json!([{"indexed":true,"outpoint":outpoint.to_string(),"transaction":outpoint.txid.to_string(),"value":if case=="wrong-ord-value" {1}else {20_000},"sat_ranges":[[10,20010]],"address":bitcoin::Address::from_script(&foreign.output[0].script_pubkey,bitcoin::Network::Regtest).unwrap().to_string(),"inscriptions":[id],"runes":{}}]).to_string()).create_async().await;
+            server.mock("GET",format!("/inscription/{id}").as_str()).with_body(serde_json::json!({"id":id,"number":1,"satpoint":format!("{}:{}:0",outpoint.txid,i32::from(case=="wrong-asset-location")),"content_type":"image/png","value":20_000}).to_string()).create_async().await;
+            let result = capture
+                .resolve(
+                    &crate::ordinals::OrdClient::new(server.url()),
+                    &server.url(),
+                )
+                .await;
+            if case == "valid" {
+                let review = wallet.apply_generic_psbt_review(result.unwrap()).unwrap();
+                assert!(review.analysis.inscription_destinations.contains_key(&id));
+            } else {
+                if case == "tip-changed" {
+                    assert!(
+                        matches!(&result,Err(error) if error=="generic.chain_changed"),
+                        "{case}: wrong rejection stage"
+                    );
+                }
+                assert!(result.is_err(), "{case}");
+                assert!(wallet.generic_reviews.is_empty());
+            }
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn configured_backend_resolution_authenticates_foreign_tx_status_value_and_asset_identity(

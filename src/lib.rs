@@ -3755,6 +3755,114 @@ impl ZincWasmWallet {
         }
     }
 
+    /// Authenticate foreign input facts without guessing marketplace intent.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareGenericPsbtReview)]
+    pub fn prepare_generic_psbt_review(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.prepare_generic_psbt_review_for_signer(
+            entry_json,
+            ord_url,
+            esplora_url,
+            bulk_inscriptions,
+            false,
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareExternalGenericPsbtReview)]
+    pub fn prepare_external_generic_psbt_review(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.prepare_generic_psbt_review_for_signer(
+            entry_json,
+            ord_url,
+            esplora_url,
+            bulk_inscriptions,
+            true,
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn prepare_generic_psbt_review_for_signer(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+        external: bool,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        if entry_json.len() > crate::psbt_batch::MAX_BATCH_REQUEST_BYTES.saturating_sub(32) {
+            return Err(JsValue::from_str("Generic request exceeds size bound"));
+        }
+        let request_json = format!("{{\"version\":1,\"entries\":[{entry_json}]}}");
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(&request_json)
+            .map_err(JsValue::from)?;
+        let capture = {
+            let mut wallet = self
+                .inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?;
+            if external {
+                wallet.capture_external_generic_psbt_review(&request.entries[0])
+            } else {
+                wallet.capture_generic_psbt_review(&request.entries[0])
+            }
+        }
+        .map_err(JsValue::from)?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let ord = crate::ordinals::OrdClient::new(ord_url);
+            let ord = if bulk_inscriptions == Some(true) {
+                ord.with_bulk_inscriptions()
+            } else {
+                ord
+            };
+            let resolved = reads
+                .run(capture.resolve(&ord, &esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("generic.stale_review"))?
+                .map_err(|error| JsValue::from_str(&error.replacen("purchase.", "generic.", 1)))?;
+            let review = inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?
+                .apply_generic_psbt_review(resolved)
+                .map_err(JsValue::from)?;
+            serde_json::to_string(&review)
+                .map(JsValue::from)
+                .map_err(|_| JsValue::from_str("Generic review serialization failed"))
+        }))
+    }
+    #[wasm_bindgen(js_name = getGenericPsbtReview)]
+    pub fn get_generic_psbt_review(
+        &self,
+        entry_json: &str,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request_json = format!("{{\"version\":1,\"entries\":[{entry_json}]}}");
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(&request_json)
+            .map_err(JsValue::from)?;
+        let review = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .generic_psbt_review_for_sources(&request.entries[0], ord_url, esplora_url)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&review)
+            .map_err(|_| JsValue::from_str("Generic review serialization failed"))
+    }
+
     /// Resolve purchase facts for the software signing profile.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = preparePurchaseReview)]

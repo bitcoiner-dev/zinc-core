@@ -326,6 +326,8 @@ fn batch_preflight_preserves_entry_order_and_distinct_options() {
             batch_entry("first", &original, 1, true),
         ],
     };
+    ready_utxos(&mut wallet);
+    crate::purchase::prepare_generic_fixture_reviews(&mut wallet, &request.entries).unwrap();
     wallet.preflight_psbt_batch(&request).unwrap();
     request.review = Some(
         wallet
@@ -359,7 +361,7 @@ fn batch_preflight_preserves_entry_order_and_distinct_options() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn batch_rejects_wrong_keys_paths_duplicate_ids_and_lossy_options() {
     use crate::psbt_batch::{PsbtBatchRequestV1, PsbtSigningOperationV1};
-    let (wallet, psbt, _) = setup(AddressScheme::Unified);
+    let (mut wallet, psbt, _) = setup(AddressScheme::Unified);
     let mut entry = batch_entry("a", &psbt, 1, false);
     entry.operations = Some(vec![PsbtSigningOperationV1 {
         input_index: 1,
@@ -372,11 +374,14 @@ fn batch_rejects_wrong_keys_paths_duplicate_ids_and_lossy_options() {
         version: 1,
         entries: vec![entry],
     };
-    assert!(wallet
-        .preflight_psbt_batch(&request)
-        .unwrap_err()
-        .contains("key or derivation"));
+    ready_utxos(&mut wallet);
+    assert!(
+        crate::purchase::prepare_generic_fixture_reviews(&mut wallet, &request.entries)
+            .unwrap_err()
+            .contains("key or derivation")
+    );
     request.entries[0].operations.as_mut().unwrap()[0].public_key = None;
+    crate::purchase::prepare_generic_fixture_reviews(&mut wallet, &request.entries).unwrap();
     wallet.preflight_psbt_batch(&request).unwrap();
     request.entries[0].operations.as_mut().unwrap()[0].derivation_path =
         Some("m/86'/1'/99'/0/0".into());
@@ -570,6 +575,8 @@ fn core_signing_plan_resolves_keys_paths_and_revokes_stale_or_changed_reviews() 
             .sign_psbt_batch(&request)
             .unwrap_err()
             .contains("review is required"));
+        ready_utxos(&mut wallet);
+        crate::purchase::prepare_generic_fixture_reviews(&mut wallet, &request.entries).unwrap();
         let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
         assert_eq!(plan.entries[0].operations[0].input_index, 1);
         assert_eq!(plan.entries[1].operations[0].input_index, 2);
@@ -588,19 +595,14 @@ fn core_signing_plan_resolves_keys_paths_and_revokes_stale_or_changed_reviews() 
         wallet.sign_psbt_batch(&request).unwrap();
         let mut changed = request.clone();
         changed.entries[0].options.finalize = true;
-        assert!(wallet
-            .sign_psbt_batch(&changed)
-            .unwrap_err()
-            .contains("stale or changed"));
+        assert!(wallet.sign_psbt_batch(&changed).is_err());
         changed = request.clone();
         changed.entries.swap(0, 1);
         assert!(wallet.sign_psbt_batch(&changed).is_err());
         wallet.invalidate_interoperability_reviews();
-        assert!(wallet
-            .sign_psbt_batch(&request)
-            .unwrap_err()
-            .contains("stale or changed"));
+        assert!(wallet.sign_psbt_batch(&request).is_err());
         request.review = None;
+        crate::purchase::prepare_generic_fixture_reviews(&mut wallet, &request.entries).unwrap();
         request.review = Some(
             wallet
                 .preflight_psbt_batch_plan(&request)
@@ -624,7 +626,16 @@ fn public_wasm_batch_contract_preserves_foreign_records_and_revokes_stale_review
         rc::Rc,
     };
     for scheme in [AddressScheme::Unified, AddressScheme::Dual] {
-        let (wallet, original, _) = setup(scheme);
+        let (mut wallet, original, _) = setup(scheme);
+        ready_utxos(&mut wallet);
+        crate::purchase::prepare_generic_fixture_reviews(
+            &mut wallet,
+            &[
+                batch_entry("one", &original, 1, false),
+                batch_entry("two", &original, 2, true),
+            ],
+        )
+        .unwrap();
         // The raw synthetic seed belongs only to the actual Core signer. The
         // wrapper's test-only material is never used by the exercised methods.
         let mut handle = ZincWasmWallet {

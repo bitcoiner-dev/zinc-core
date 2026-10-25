@@ -67,6 +67,8 @@ fn fixture(selective: bool) -> (ZincWallet, PsbtBatchRequestV1) {
         ],
         review: None,
     };
+    crate::tests::scoped_signing::ready_utxos(&mut wallet);
+    crate::purchase::prepare_generic_fixture_reviews(&mut wallet, &request.entries).unwrap();
     request.review = Some(
         wallet
             .preflight_external_psbt_batch_plan(&request)

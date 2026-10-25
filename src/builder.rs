@@ -1330,6 +1330,9 @@ pub struct ZincWallet {
     pub(crate) sale_reviews: std::collections::BTreeMap<String, crate::sale::VerifiedSaleBatch>,
     pub(crate) purchase_reviews:
         std::collections::BTreeMap<String, crate::purchase::VerifiedPurchaseReview>,
+    pub(crate) generic_reviews:
+        std::collections::BTreeMap<String, crate::purchase::VerifiedGenericReview>,
+    pub(crate) generic_review_captures: std::collections::BTreeMap<String, (String, u64)>,
     // We use Option for payment_wallet to support Unified mode (where only taproot exists)
     // In Unified mode, payment calls are routed to taproot.
     /// Taproot wallet (always present).
@@ -3746,6 +3749,8 @@ impl ZincWallet {
 
     pub fn invalidate_interoperability_reviews(&mut self) {
         self.purchase_reviews.clear();
+        self.generic_reviews.clear();
+        self.generic_review_captures.clear();
         self.sale_reviews.clear();
         self.dapp_read_generation = self.dapp_read_generation.wrapping_add(1);
     }
@@ -6642,7 +6647,8 @@ impl ZincWallet {
 
         known_utxos.extend(self.cancellation_txouts().cloned());
 
-        let purchase_prevouts = self.authenticated_purchase_prevouts(psbt);
+        let mut purchase_prevouts = self.authenticated_purchase_prevouts(psbt);
+        purchase_prevouts.extend(self.authenticated_generic_prevouts(psbt));
         for i in 0..psbt.inputs.len() {
             let outpoint = psbt.unsigned_tx.input[i].previous_output;
             if psbt.inputs[i].non_witness_utxo.is_none() {
@@ -7461,6 +7467,7 @@ impl ZincWallet {
         }
         for entry in &request.entries {
             self.require_purchase_review(entry)?;
+            self.require_generic_review_if_foreign(entry)?;
             let options = entry.effective_options()?;
             let (_, psbt, indices) =
                 self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
@@ -7558,6 +7565,7 @@ impl ZincWallet {
             self.asset_data_generation(),
             self.wallet_data_generation(),
             self.dapp_read_generation,
+            self.generic_review_plan_bindings(request)?,
             crate::review_authority::ReviewAuthority::capture(self, external)?,
         ))
         .map_err(|_| "Invalid review state")?;
@@ -8716,7 +8724,7 @@ impl ZincWallet {
     }
 
     /// Explicit witness proof for an owned active-account address. Native simple
-    /// and historical Nested SegWit compatibility remain distinct request schemes.
+    /// and historical Nested `SegWit` compatibility remain distinct request schemes.
     /// No caller-provided PSBT enters this message-only signing domain.
     pub fn sign_message_simple(
         &self,
@@ -9611,6 +9619,8 @@ impl WalletBuilder {
             current_state: None,
             sale_reviews: Default::default(),
             purchase_reviews: Default::default(),
+            generic_reviews: Default::default(),
+            generic_review_captures: Default::default(),
             dapp_read_generation: 0,
             vault_wallet,
             payment_wallet,
@@ -9773,6 +9783,8 @@ impl WalletBuilder {
             current_state: None,
             sale_reviews: Default::default(),
             purchase_reviews: Default::default(),
+            generic_reviews: Default::default(),
+            generic_review_captures: Default::default(),
             dapp_read_generation: 0,
             vault_wallet,
             payment_wallet,

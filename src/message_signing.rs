@@ -56,7 +56,7 @@ pub enum SimpleProofFormat {
 pub enum SimpleProofScheme {
     #[serde(rename = "bip322-simple")]
     Bip322Simple,
-    /// Historical witness-only Nested SegWit transport. Never emitted with an
+    /// Historical witness-only Nested `SegWit` transport. Never emitted with an
     /// `smp` prefix or selected as an error-driven fallback from another scheme.
     #[serde(rename = "bip322-p2sh-p2wpkh")]
     Bip322P2shP2wpkh,

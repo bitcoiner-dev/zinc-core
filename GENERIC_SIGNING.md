@@ -127,6 +127,36 @@ producer. Sale/proof policy registration, preparation, execution and
 return verification remain separate unfinished work. Hardware profiles remain
 refused by software batch signing.
 
+## Generic foreign-input reviews
+
+Ordinary site batches with foreign inputs require an authenticated generic
+review before preflight. They do not need a purchase or sale declaration. Call
+`capture_generic_psbt_review` (or `capture_external_generic_psbt_review` for a
+public hardware profile), resolve its opaque capture outside the wallet guard,
+and apply with `apply_generic_psbt_review`. WASM provides the corresponding
+`prepareGenericPsbtReview` and `prepareExternalGenericPsbtReview` asynchronous
+methods. All-owned entries return `generic.not_required` before network access
+or cache changes. `generic_psbt_review_for_sources` / `getGenericPsbtReview`
+rechecks the exact entry and configured sources before consuming displayed facts.
+
+The resolver authenticates full foreign parents, values, scripts, confirmed
+block membership, unspent status and indexed assets. It checks network genesis,
+the captured local chain tip and a stable backend height/hash across the lookup.
+A sealed review binds original PSBT bytes, per-entry controls, profile, network,
+source URLs, wallet/read/chain/asset generations and a 120 second expiry. Generic
+proof IDs also enter the batch state binding: refreshing identical entry bytes
+retires an earlier approved plan. Final signing and external-return verification
+revalidate the proof and original approved plan. Missing or stale evidence fails
+closed, including for a foreign input the wallet does not sign.
+
+The returned analysis includes independently resolved foreign assets and exact
+sat flow; `ownedOutputIndices` identifies descriptor-confirmed output ownership,
+including external receive addresses, without guessed marketplace roles or action semantics. All existing
+selected-input, sighash, burn and wallet asset-preservation rules still apply;
+foreign inscription postage must remain together in its actual destination.
+Authenticated missing parent fields are internal or bounded device copies. Site
+PSBT records and unsigned transaction bytes are preserved in returned results.
+
 ## Standard and purchase device batches
 
 `prepare_external_psbt_batch_signing_request` requires the exact approved batch
@@ -134,7 +164,7 @@ binding and a hardware public profile. It preflights every entry and checks its
 standard-policy device capabilities before returning any dispatchable envelope.
 Each entry retains its own selected inputs and finalization. Its exact device
 operations must agree with the reviewed batch plan. Missing foreign parents for
-purchases are materialized only from that entry's current sealed source proof;
+purchases and ordinary generic entries are materialized only from that entry's current sealed source proof;
 supplied records remain subject to the original prevout checks. The exact added
 PSBT field sizes are checked before cloning parents, retaining the existing
 4 MiB device-PSBT decoder limit.

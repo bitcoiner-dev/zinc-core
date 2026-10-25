@@ -100,7 +100,9 @@ impl ZincWallet {
                     reject(PrepareExternalSigningErrorV2::PreparationFailed { message })
                 })?
             } else {
-                entry.psbt.clone()
+                self.external_generic_psbt(entry).map_err(|message| {
+                    reject(PrepareExternalSigningErrorV2::PreparationFailed { message })
+                })?
             };
             let prepared = self
                 .prepare_external_signing_request(&canonical, Some(options), capabilities)
