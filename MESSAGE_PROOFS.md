@@ -1,10 +1,11 @@
 # Message proof domains
 
-The simple-login interface is unchanged. The `message_signing::full` module is
-private-candidate implementation work for interoperability milestone 5. It is
-not yet enabled by the application's dapp handlers or committed WASM bindings.
-Native/WASM engine tests and an independent consumer are necessary evidence,
-but do not qualify installed application flows by themselves.
+The simple-login interface is unchanged. The `message_signing::full` module
+provides full proofs and proofs of funds through Core's native and WASM wallet
+APIs. Application integrations must enforce the separate request domains and
+consent requirements described below. Native/WASM engine tests and an independent
+consumer are necessary evidence, but do not qualify installed application flows
+by themselves.
 
 Full requests explicitly name `bip322-full`, UTF-8 and prefixed encoding. Core
 constructs the BIP-322 virtual parent and child itself and returns `ful` followed
