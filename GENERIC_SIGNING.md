@@ -50,7 +50,9 @@ old captures cannot manufacture fresh authority. Standalone refund requests may
 spend authenticated confirmed funding without reviving an expired acceptance.
 
 Arbitrary Script, branching Miniscript, generic reveal envelopes, undefined/NONE
-modes, unbound protected partial signatures and v3 transactions remain refused.
+modes and unbound protected partial signatures remain refused. Version-3
+declared sale/purchase and device batches remain refused; the ordinary generic
+software exception is described below.
 Existing first-party/reveal/BIP322 paths are unchanged. Native/WASM and actual
 browser/mobile qualification are separate evidence, not implied by this document.
 
@@ -156,6 +158,20 @@ selected-input, sighash, burn and wallet asset-preservation rules still apply;
 foreign inscription postage must remain together in its actual destination.
 Authenticated missing parent fields are internal or bounded device copies. Site
 PSBT records and unsigned transaction bytes are preserved in returned results.
+
+Ordinary generic software entries accept transaction versions 1, 2 and 3 in
+PSBT v0. Version 3 uses the existing standard descriptor-key ALL/DEFAULT subset;
+it does not enable custom selected scripts, declared sale/purchase operations
+or device batches. A zero-fee parent still authenticates every input amount and
+retains the same asset, sighash, fee and exact-request authority checks.
+
+Version 3 opts into [TRUC relay policy](https://bips.dev/431/); accepting its
+transaction format does not prove mempool admission, a valid parent/child
+package or its future total fee. The generic review displays the exact supplied
+transaction. It cannot identify a future collection inscription or establish
+criteria, expiry, recovery or settlement from a site caption or OP_RETURN bytes.
+Unknown outputs remain unknown; they are not descriptor-owned change simply
+because a commitment names an apparent internal key or merkle root.
 
 ## Standard and purchase device batches
 

@@ -39,6 +39,15 @@ versions 1/2 and confirmed foreign parents. It does not authorize seller partial
 signing or hardware batch signing. The verified sale/offer/package path below
 has its own narrower script and ancestry rules.
 
+Ordinary generic software entries also accept transaction version 3 within
+PSBT v0, using the same selected descriptor keys, ALL/DEFAULT signatures,
+authenticated parents, classification and exact approval binding. Zero-fee
+parents retain all input-value and asset checks. Version-3 declared purchases,
+sales and device batches remain unqualified and are refused. This format support
+does not establish TRUC package relay, collection-offer criteria, recovery control
+or future settlement. An OP_RETURN payload does not confer output ownership.
+See [generic foreign-input reviews](GENERIC_SIGNING.md#generic-foreign-input-reviews).
+
 ## Message proofs (unreleased)
 
 `ZincWallet::sign_message_simple` accepts `SimpleMessageRequestV1`. The WASM
