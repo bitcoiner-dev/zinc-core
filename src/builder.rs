@@ -8715,7 +8715,8 @@ impl ZincWallet {
         crate::message_signing::full::sign(request, self.network(), key, funds)
     }
 
-    /// BIP-322 simple proofs for an explicitly selected, active-account address.
+    /// Explicit witness proof for an owned active-account address. Native simple
+    /// and historical Nested SegWit compatibility remain distinct request schemes.
     /// No caller-provided PSBT enters this message-only signing domain.
     pub fn sign_message_simple(
         &self,

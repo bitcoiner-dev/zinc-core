@@ -63,3 +63,20 @@ The specification and public full/funds vectors use Bitcoin BIPs revision
 no recovery phrases were added. Decoder counts, script/witness elements and
 encoded proof size are bounded before general Bitcoin decoding. Unsupported
 resource combinations are refused, not claimed as universally supported.
+
+## Historical Nested SegWit witness compatibility
+
+`bip322-p2sh-p2wpkh` is a distinct explicit request scheme using only
+`bare-base64` format. It implements the historical witness-only Nested SegWit
+transport used by Xverse-compatible integrations. It is not finalized BIP-322
+simple: `bip322-simple` still refuses P2SH, and the `smp` prefix is never used
+for this compatibility domain. Standard full proofs remain unchanged.
+
+The verifier accepts exactly a compressed public key and a low-S SIGHASH_ALL
+ECDSA signature. It reconstructs only the P2WPKH redeem script, requires its P2SH
+hash to equal the requested address, and binds the signature to the exact UTF-8
+message and P2SH virtual output. Arbitrary P2SH scripts, extra witness elements,
+other sighashes, and address/format substitutions are refused. Signing resolves
+only the explicitly selected owned active-account address through the existing
+software key boundary. Hardware and watch-only profiles retain their exclusions.
+No network read, real transaction, or caller-supplied PSBT enters this proof.

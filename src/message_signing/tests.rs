@@ -385,3 +385,231 @@ fn wasm_message_proof_busy_and_watch_handles_fail_without_panicking() {
         "watch handles cannot sign"
     );
 }
+
+fn nested_request(address: String, message: &str) -> SimpleMessageRequestV1 {
+    let mut req = request(address, message);
+    req.scheme = SimpleProofScheme::Bip322P2shP2wpkh;
+    req.format = SimpleProofFormat::BareBase64;
+    req
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn nested_compat_external_vector_and_exact_domain() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../assets/bip322/nested-compat.json")).unwrap();
+    let mut req = nested_request(
+        v["address"].as_str().unwrap().into(),
+        v["message"].as_str().unwrap(),
+    );
+    let proof = v["proof"].as_str().unwrap();
+    verify_simple(&req, Network::Bitcoin, proof).unwrap();
+    let address = req.validate(Network::Bitcoin).unwrap();
+    let (spend, sign) = virtual_transactions(&address, &req.message);
+    assert_eq!(spend.compute_txid().to_string(), v["toSpendTxid"]);
+    let redeem = ScriptBuf::from_hex(v["redeemScriptHex"].as_str().unwrap()).unwrap();
+    let hash = SighashCache::new(&sign)
+        .p2wpkh_signature_hash(0, &redeem, Amount::ZERO, EcdsaSighashType::All)
+        .unwrap();
+    assert_eq!(hash.to_string(), v["sighashHex"]);
+    req.message.push('!');
+    assert_eq!(
+        verify_simple(&req, Network::Bitcoin, proof),
+        Err(MessageSigningError::InvalidProof)
+    );
+    req.message.pop();
+    req.scheme = SimpleProofScheme::Bip322Simple;
+    assert_eq!(
+        verify_simple(&req, Network::Bitcoin, proof),
+        Err(MessageSigningError::UnsupportedScript)
+    );
+    req.scheme = SimpleProofScheme::Bip322P2shP2wpkh;
+    req.format = SimpleProofFormat::Prefixed;
+    assert_eq!(
+        verify_simple(&req, Network::Bitcoin, &format!("smp{proof}")),
+        Err(MessageSigningError::InvalidRequest)
+    );
+    req.format = SimpleProofFormat::BareBase64;
+    assert_eq!(
+        verify_simple(&req, Network::Regtest, proof),
+        Err(MessageSigningError::InvalidRequest)
+    );
+    req.address = wallet(0).peek_taproot_address(0).to_string();
+    assert_eq!(
+        verify_simple(&req, Network::Regtest, proof),
+        Err(MessageSigningError::UnsupportedScript)
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn nested_compat_owned_accounts_indices_and_no_wallet_mutation() {
+    for mode in [DerivationMode::Account, DerivationMode::Index] {
+        let mut w = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([42; 64]))
+            .with_scheme(AddressScheme::Dual)
+            .with_payment_address_type(PaymentAddressType::NestedSegwit)
+            .with_account_index(7)
+            .with_derivation_mode(mode)
+            .build()
+            .unwrap();
+        for chain in [
+            bdk_wallet::KeychainKind::External,
+            bdk_wallet::KeychainKind::Internal,
+        ] {
+            w.payment_wallet
+                .as_mut()
+                .unwrap()
+                .reveal_addresses_to(chain, 37)
+                .for_each(drop);
+            for index in [0, 37] {
+                let address = w
+                    .payment_wallet
+                    .as_ref()
+                    .unwrap()
+                    .peek_address(chain, index)
+                    .address;
+                let before = serde_json::to_value(w.export_changeset().unwrap()).unwrap();
+                for message in [
+                    "",
+                    "ORD.NET wallet verification\nexact message",
+                    " \n leading and trailing \n ",
+                    "é",
+                    "e\u{301}",
+                    "测试 😄\u{202e}\0",
+                ] {
+                    let req = nested_request(address.to_string(), message);
+                    let proof = w.sign_message_simple(&req).unwrap();
+                    verify_simple(&req, Network::Regtest, &proof).unwrap();
+                    assert!(!proof.starts_with("smp"));
+                }
+                assert_eq!(
+                    serde_json::to_value(w.export_changeset().unwrap()).unwrap(),
+                    before
+                );
+            }
+        }
+        let restored = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([42; 64]))
+            .with_scheme(AddressScheme::Dual)
+            .with_payment_address_type(PaymentAddressType::NestedSegwit)
+            .with_account_index(7)
+            .with_derivation_mode(mode)
+            .persistence(w.export_changeset().unwrap())
+            .build()
+            .unwrap();
+        let req = nested_request(w.peek_payment_address(0).unwrap().to_string(), "reload");
+        assert_eq!(
+            w.sign_message_simple(&req).unwrap(),
+            restored.sign_message_simple(&req).unwrap()
+        );
+        let wrong_account =
+            WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([42; 64]))
+                .with_scheme(AddressScheme::Dual)
+                .with_payment_address_type(PaymentAddressType::NestedSegwit)
+                .with_account_index(8)
+                .with_derivation_mode(mode)
+                .build()
+                .unwrap();
+        assert_eq!(
+            wrong_account.sign_message_simple(&req),
+            Err(MessageSigningError::AddressNotOwned)
+        );
+        // This profile layout does not admit nested watch addresses at all.
+        // It must not acquire a local signer through the compatibility domain.
+        assert!(WalletBuilder::from_watch_only(Network::Regtest)
+            .with_watch_address(&req.address)
+            .is_err());
+        w.lock_private_material();
+        assert_eq!(
+            w.sign_message_simple(&req),
+            Err(MessageSigningError::CapabilityMissing)
+        );
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn nested_compat_rejects_witness_key_address_sighash_and_encoding_substitution() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../assets/bip322/nested-compat.json")).unwrap();
+    let req = nested_request(
+        v["address"].as_str().unwrap().into(),
+        v["message"].as_str().unwrap(),
+    );
+    let proof = v["proof"].as_str().unwrap();
+    let raw = STANDARD.decode(proof).unwrap();
+    let original = consensus::deserialize::<Witness>(&raw).unwrap().to_vec();
+    let encode_nested =
+        |stack: &[Vec<u8>]| STANDARD.encode(consensus::serialize(&Witness::from_slice(stack)));
+    for mutate in 0..7 {
+        let mut stack = original.clone();
+        match mutate {
+            0 => stack[0][10] ^= 1,
+            1 => stack[1][10] ^= 1,
+            2 => {
+                *stack[0].last_mut().unwrap() = 0x81;
+            }
+            3 => stack.push(vec![]),
+            4 => {
+                stack.remove(0);
+            }
+            5 => {
+                let public = secp256k1::PublicKey::from_slice(&stack[1]).unwrap();
+                stack[1] = public.serialize_uncompressed().to_vec();
+            }
+            _ => {
+                let mut sig = bitcoin::ecdsa::Signature::from_slice(&stack[0]).unwrap();
+                let mut compact = sig.signature.serialize_compact();
+                let mut borrow = 0_i16;
+                for i in (0..32).rev() {
+                    let value = i16::from(secp256k1::constants::CURVE_ORDER[i])
+                        - i16::from(compact[32 + i])
+                        - borrow;
+                    compact[32 + i] = u8::try_from(value.rem_euclid(256)).unwrap();
+                    borrow = i16::from(value < 0);
+                }
+                sig.signature = secp256k1::ecdsa::Signature::from_compact(&compact).unwrap();
+                stack[0] = sig.to_vec();
+            }
+        }
+        assert_eq!(
+            verify_simple(&req, Network::Bitcoin, &encode_nested(&stack)),
+            Err(MessageSigningError::InvalidProof)
+        );
+    }
+    for bad in [
+        format!("smp{proof}"),
+        format!("{proof}\n"),
+        format!("{proof}="),
+        STANDARD.encode([raw.clone(), vec![0]].concat()),
+        STANDARD.encode([253, 255, 255]),
+    ] {
+        assert_eq!(
+            verify_simple(&req, Network::Bitcoin, &bad),
+            Err(MessageSigningError::InvalidProof)
+        );
+    }
+    let mut wrong = req.clone();
+    let other_nested = WalletBuilder::from_seed(Network::Bitcoin, Seed64::from_array([42; 64]))
+        .with_scheme(AddressScheme::Dual)
+        .with_payment_address_type(PaymentAddressType::NestedSegwit)
+        .build()
+        .unwrap();
+    wrong.address = other_nested.peek_payment_address(0).unwrap().to_string();
+    assert_eq!(
+        verify_simple(&wrong, Network::Bitcoin, proof),
+        Err(MessageSigningError::InvalidProof)
+    );
+    let other = wallet(0);
+    let public =
+        bitcoin::CompressedPublicKey(secp256k1::PublicKey::from_slice(&original[1]).unwrap());
+    wrong.address = Address::p2wpkh(&public, Network::Bitcoin).to_string();
+    assert_eq!(
+        verify_simple(&wrong, Network::Bitcoin, proof),
+        Err(MessageSigningError::UnsupportedScript)
+    );
+    wrong.address = other.peek_taproot_address(0).to_string();
+    assert_eq!(
+        verify_simple(&wrong, Network::Regtest, proof),
+        Err(MessageSigningError::UnsupportedScript)
+    );
+}

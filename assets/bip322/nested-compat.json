@@ -1,0 +1,16 @@
+{
+  "provenance": "existing public BIP39 all-zero vector, BIP49 account0/external0; keys only derived in memory",
+  "dialect": "historical nested witness-only BIP322 compatibility; implicit OP_0 PUSH20 HASH160(pubkey) redeemScript",
+  "address": "37VucYSaXLCAsxYyAPfbSi9eh4iEcbShgf",
+  "message": "Zinc public nested BIP-322 compatibility regression\nexact UTF-8: ☃",
+  "proof": "AkcwRAIgGhDvW46TKeLwm8DoSh/XKBOmKhZblI44bHiqzKEMThoCIFMyexIdYYyaRqhd5HchHASuT7xfUGEvALrUa1aX2Z4TASEDmztpS4/FteB/sGnHg8rHVPXTjD4IvtGWDjH9sd2jXCQ=",
+  "redeemScriptHex": "0014f990679acafe25c27615373b40bf22446d24ff44",
+  "toSpendTxid": "e4912f506699fdcd53c97fdacd36a9d2a3124209307148c6abdebf4b5eaf27e6",
+  "sighashHex": "c1c620dd632f887b1df0a75f40e466082076d99b5528ac93bda94c485b458c22",
+  "standardSimpleEligible": false,
+  "independentChecks": [
+    "bip322-js3.0.0 strict verifier",
+    "bitcoinjs BIP143 digest + secp256k1 ECDSA verify",
+    "explicit redeemScript hash binding"
+  ]
+}

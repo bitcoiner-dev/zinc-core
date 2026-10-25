@@ -1,6 +1,9 @@
 //! Bounded BIP-322 simple proofs. This module constructs its own virtual
 //! transactions; it never accepts a caller-supplied transaction or spend bypass.
-//! Only native P2WPKH and BIP86 key-path P2TR are qualified here.
+//! Standard simple proofs cover native P2WPKH and BIP86 key-path P2TR.
+//! The explicitly named P2SH-P2WPKH compatibility domain uses the historical
+//! witness-only encoding with a uniquely reconstructed, address-bound redeem script.
+//! It is not the finalized BIP-322 simple format or a fallback from that format.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bitcoin::{
@@ -53,6 +56,10 @@ pub enum SimpleProofFormat {
 pub enum SimpleProofScheme {
     #[serde(rename = "bip322-simple")]
     Bip322Simple,
+    /// Historical witness-only Nested SegWit transport. Never emitted with an
+    /// `smp` prefix or selected as an error-driven fallback from another scheme.
+    #[serde(rename = "bip322-p2sh-p2wpkh")]
+    Bip322P2shP2wpkh,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -93,8 +100,20 @@ impl SimpleMessageRequestV1 {
             .require_network(network)
             .map_err(|_| MessageSigningError::InvalidRequest)?;
         let script = address.script_pubkey();
-        if !script.is_p2wpkh() && !script.is_p2tr() {
-            return Err(MessageSigningError::UnsupportedScript);
+        match self.scheme {
+            SimpleProofScheme::Bip322Simple => {
+                if !script.is_p2wpkh() && !script.is_p2tr() {
+                    return Err(MessageSigningError::UnsupportedScript);
+                }
+            }
+            SimpleProofScheme::Bip322P2shP2wpkh => {
+                if self.format != SimpleProofFormat::BareBase64 {
+                    return Err(MessageSigningError::InvalidRequest);
+                }
+                if !script.is_p2sh() {
+                    return Err(MessageSigningError::UnsupportedScript);
+                }
+            }
         }
         Ok(address)
     }
@@ -166,18 +185,27 @@ pub(crate) fn sign_simple(
     key: SecretKey,
 ) -> Result<String, MessageSigningError> {
     let key = TemporarySecret(key);
+    if request.validate(network)? != *address {
+        return Err(MessageSigningError::InvalidRequest);
+    }
     let secp = Secp256k1::new();
     let (spend, sign) = virtual_transactions(address, &request.message);
     let mut cache = SighashCache::new(&sign);
     let script = address.script_pubkey();
-    let witness = if script.is_p2wpkh() {
+    let witness = if script.is_p2wpkh() || script.is_p2sh() {
         let public =
             bitcoin::CompressedPublicKey(secp256k1::PublicKey::from_secret_key(&secp, &key.0));
-        if ScriptBuf::new_p2wpkh(&public.wpubkey_hash()) != script {
+        let redeem = ScriptBuf::new_p2wpkh(&public.wpubkey_hash());
+        let expected = if script.is_p2sh() {
+            redeem.to_p2sh()
+        } else {
+            redeem.clone()
+        };
+        if expected != script {
             return Err(MessageSigningError::AddressNotOwned);
         }
         let hash = cache
-            .p2wpkh_signature_hash(0, &script, Amount::ZERO, EcdsaSighashType::All)
+            .p2wpkh_signature_hash(0, &redeem, Amount::ZERO, EcdsaSighashType::All)
             .map_err(|_| MessageSigningError::InvalidRequest)?;
         let signature = bitcoin::ecdsa::Signature::sighash_all(
             secp.sign_ecdsa(&Message::from_digest(hash.to_byte_array()), &key.0),
@@ -238,7 +266,7 @@ pub fn verify_simple(
     // These qualified witnesses have one or two short elements. Check their
     // lengths before the generic consensus decoder can allocate from hostile
     // CompactSize counts/lengths (its general Bitcoin limits are much larger).
-    let count = if address.script_pubkey().is_p2wpkh() {
+    let count = if address.script_pubkey().is_p2wpkh() || address.script_pubkey().is_p2sh() {
         2
     } else {
         1
@@ -264,10 +292,18 @@ pub fn verify_simple(
     let script = address.script_pubkey();
     let secp = Secp256k1::verification_only();
     let mut cache = SighashCache::new(&sign);
-    if script.is_p2wpkh() && stack.len() == 2 && stack[1].len() == 33 {
+    if (script.is_p2wpkh() || script.is_p2sh()) && stack.len() == 2 && stack[1].len() == 33 {
         let public = bitcoin::CompressedPublicKey::from_slice(stack[1])
             .map_err(|_| MessageSigningError::InvalidProof)?;
-        if ScriptBuf::new_p2wpkh(&public.wpubkey_hash()) != script {
+        // Reconstruct only OP_0 PUSH20 HASH160(compressed_pubkey). The address
+        // must commit to exactly this redeem script; arbitrary P2SH is excluded.
+        let redeem = ScriptBuf::new_p2wpkh(&public.wpubkey_hash());
+        let expected = if script.is_p2sh() {
+            redeem.to_p2sh()
+        } else {
+            redeem.clone()
+        };
+        if expected != script {
             return Err(MessageSigningError::InvalidProof);
         }
         let signature = bitcoin::ecdsa::Signature::from_slice(stack[0])
@@ -278,7 +314,7 @@ pub fn verify_simple(
             return Err(MessageSigningError::InvalidProof);
         }
         let hash = cache
-            .p2wpkh_signature_hash(0, &script, Amount::ZERO, EcdsaSighashType::All)
+            .p2wpkh_signature_hash(0, &redeem, Amount::ZERO, EcdsaSighashType::All)
             .map_err(|_| MessageSigningError::InvalidProof)?;
         secp.verify_ecdsa(
             &Message::from_digest(hash.to_byte_array()),
