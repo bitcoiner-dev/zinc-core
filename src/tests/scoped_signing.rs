@@ -126,7 +126,7 @@ pub(crate) fn setup_versioned(
         input.witness_utxo = Some(previous.output[0].clone());
         input.non_witness_utxo = Some(previous.clone());
     }
-    psbt.inputs[1].redeem_script = redeem_script.clone();
+    psbt.inputs[1].redeem_script.clone_from(&redeem_script);
     psbt.inputs[2].redeem_script = redeem_script;
     psbt.inputs[0].sighash_type = Some(TapSighashType::SinglePlusAnyoneCanPay.into());
     let hash = SighashCache::new(&psbt.unsigned_tx)
