@@ -206,7 +206,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn exact_single_rune_send_uses_ord_default_transfer_shape() {
         let (mut wallet, _, outpoints) = funded_wallet(&[10_000, 20_000]);
         wallet
@@ -235,6 +236,38 @@ mod tests {
             result.analysis.warning_level,
             crate::ordinals::shield::WarningLevel::Safe
         );
+        use crate::review_facts::FindingCode;
+        let raw: crate::ordinals::shield::AnalysisResult =
+            serde_json::from_str(&wallet.analyze_psbt(&result.psbt).unwrap()).unwrap();
+        assert!(raw
+            .findings
+            .iter()
+            .any(|f| f.code == FindingCode::RuneDefaultTransfer));
+        assert!(raw
+            .findings
+            .iter()
+            .any(|f| f.code == FindingCode::RuneDefaultExternal));
+        assert!(result.analysis.findings.iter().all(|f| !matches!(
+            f.code,
+            FindingCode::RuneDefaultTransfer | FindingCode::RuneDefaultExternal
+        )));
+        // A separately meaningful fee condition survives the validated intent.
+        let mut expensive = psbt.clone();
+        assert_eq!(expensive.unsigned_tx.output.len(), 2);
+        expensive.unsigned_tx.output[1].value =
+            Amount::from_sat(10_000 - expensive.unsigned_tx.output[0].value.to_sat());
+        let normalized = wallet
+            .analyze_validated_rune_transfer_psbt(&expensive, &result.intent)
+            .unwrap();
+        assert!(normalized
+            .findings
+            .iter()
+            .any(|f| f.code == FindingCode::ExcessiveFee));
+        assert!(normalized.findings.iter().all(|f| !matches!(
+            f.code,
+            FindingCode::RuneDefaultTransfer | FindingCode::RuneDefaultExternal
+        )));
+
         wallet
             .sign_rune_transfer_psbt(
                 &result.psbt,

@@ -5580,6 +5580,16 @@ impl ZincWallet {
             .as_ref()
             .is_some_and(|actions| actions.default_transfer_without_runestone);
         if is_exact_default_transfer {
+            // Exact intent validation above already checked allocation and
+            // rejects burns, cenotaphs, minting and etching. Retire only the
+            // two generic default-transfer causes, never other typed risks.
+            analysis.findings.retain(|finding| {
+                !matches!(
+                    finding.code,
+                    crate::review_facts::FindingCode::RuneDefaultTransfer
+                        | crate::review_facts::FindingCode::RuneDefaultExternal
+                )
+            });
             analysis.warnings.retain(|warning| {
                 !warning.contains("transaction has no runestone")
                     && !warning.contains("default-transfer to an output that does not belong")
@@ -8541,7 +8551,7 @@ impl ZincWallet {
                 analysis
                     .findings
                     .push(crate::review_facts::ReviewFindingV1::new(
-                        crate::review_facts::FindingCode::RuneBurn,
+                        crate::review_facts::FindingCode::RuneDefaultExternal,
                         crate::ordinals::shield::WarningLevel::Danger,
                         None,
                     ));

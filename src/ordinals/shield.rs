@@ -321,11 +321,19 @@ pub fn analyze_psbt_with_context(
         }
     }
 
-    if !flow.warnings.is_empty()
+    if flow.actions.default_transfer_without_runestone {
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::RuneDefaultTransfer,
+                WarningLevel::Warn,
+                None,
+            ));
+    }
+    if (!flow.warnings.is_empty() && !flow.actions.default_transfer_without_runestone)
         || flow.danger
         || flow.actions.etching.is_some()
         || flow.actions.mint_amount_unknown
-        || flow.actions.default_transfer_without_runestone
     {
         analysis
             .findings

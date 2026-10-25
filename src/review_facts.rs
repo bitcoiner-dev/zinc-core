@@ -24,7 +24,8 @@ pub enum FindingCode {
     RuneFlow,
     RareSatMovement,
     RareSatBurn,
-    RuneBurn,
+    RuneDefaultExternal,
+    RuneDefaultTransfer,
     NonTaprootDestination,
     ZeroFee,
     ExcessiveFee,
@@ -608,6 +609,50 @@ mod tests {
             );
         }
         let point = original.unsigned_tx.input[0].previous_output;
+        let rune_holdings = [(
+            (point.txid, point.vout),
+            vec![("100:1".to_string(), 25u128)],
+        )]
+        .into_iter()
+        .collect();
+        let no_inscriptions = Default::default();
+        let no_rare = Default::default();
+        let no_mints = Default::default();
+        let mut no_destination = original.clone();
+        no_destination.unsigned_tx.output[0].script_pubkey = bitcoin::script::Builder::new()
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+            .into_script();
+        let burned = crate::ordinals::shield::analyze_psbt_with_context(
+            &no_destination,
+            &crate::ordinals::shield::ShieldContext {
+                known_inscriptions: &no_inscriptions,
+                known_runes: &rune_holdings,
+                known_rare_sats: &no_rare,
+                input_scope: None,
+                network: bitcoin::Network::Bitcoin,
+                mint_terms: &no_mints,
+                assets_verified: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            burned
+                .rune_actions
+                .as_ref()
+                .unwrap()
+                .default_transfer_without_runestone
+        );
+        assert!(!burned.rune_actions.as_ref().unwrap().burned.is_empty());
+        assert!(burned
+            .findings
+            .iter()
+            .any(|f| f.code == FindingCode::RuneDefaultTransfer));
+        assert!(burned
+            .findings
+            .iter()
+            .any(|f| f.code == FindingCode::RuneFlow && f.severity == WarningLevel::Danger));
+        assert_eq!(burned.warning_level, WarningLevel::Danger);
+
         let known = [(
             (point.txid, point.vout),
             vec![(format!("{}i0", "ab".repeat(32)), 0)],
