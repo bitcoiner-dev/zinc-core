@@ -225,9 +225,15 @@ pub(crate) fn derive_review_facts(
     });
     let modes_known = analysis.inputs.iter().enumerate().all(|(i, input)| {
         if input.is_mine {
-            matches!(modes[i], None | Some(0 | 1))
+            matches!(modes[i], None | Some(1))
+                || (modes[i] == Some(0)
+                    && psbt.spend_utxo(i).is_ok_and(|p| p.script_pubkey.is_p2tr()))
         } else {
-            matches!(modes[i], Some(0 | 1 | 131))
+            matches!(modes[i], Some(1 | 131))
+                || (modes[i] == Some(0)
+                    && psbt
+                        .spend_utxo(i)
+                        .is_ok_and(|prevout| prevout.script_pubkey.is_p2tr()))
         }
     });
     if selected_all && selected_owned && no_other_assets && permitted_findings && modes_known {
@@ -243,7 +249,11 @@ pub(crate) fn derive_review_facts(
     let selected: HashSet<_> = operations.iter().map(|o| o.input_index).collect();
     let unselected_bound = analysis.inputs.iter().enumerate().all(|(i, input)| {
         selected.contains(&i)
-            || matches!(modes[i], Some(0 | 1))
+            || modes[i] == Some(1)
+            || (modes[i] == Some(0)
+                && psbt
+                    .spend_utxo(i)
+                    .is_ok_and(|prevout| prevout.script_pubkey.is_p2tr()))
             || (input.is_mine && modes[i].is_none())
     });
     if analysis.warning_level == WarningLevel::Safe

@@ -1674,6 +1674,148 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn typed_review_foreign_default_is_script_qualified_and_missing_is_not_zero() {
+        for taproot in [false, true] {
+            for mode in [None, Some(0u32), Some(1)] {
+                let (mut wallet, mut entry, mut foreign) = generic_fixture(AddressScheme::Dual);
+                if !taproot {
+                    foreign.output[0].script_pubkey = bitcoin::ScriptBuf::new_p2wpkh(
+                        &bitcoin::WPubkeyHash::from_byte_array([3; 20]),
+                    );
+                }
+                let mut psbt = decode(&entry.psbt);
+                psbt.unsigned_tx.input[0].previous_output =
+                    OutPoint::new(foreign.compute_txid(), 0);
+                psbt.inputs[0].non_witness_utxo = Some(foreign.clone());
+                psbt.inputs[0].witness_utxo = Some(foreign.output[0].clone());
+                psbt.inputs[0].tap_key_sig = None;
+                psbt.inputs[0].tap_internal_key = None;
+                psbt.inputs[0].tap_merkle_root = None;
+                psbt.inputs[0].tap_key_origins.clear();
+                psbt.inputs[0].tap_scripts.clear();
+                psbt.inputs[0].sighash_type = mode.map(bitcoin::psbt::PsbtSighashType::from_u32);
+                entry.psbt = encode(&psbt);
+                let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+                wallet
+                    .apply_generic_psbt_review(generic_resolved(capture, foreign, true))
+                    .unwrap();
+                let mut request = PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![entry],
+                };
+                let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+                let ordinary = mode == Some(1) || (taproot && mode == Some(0));
+                assert_eq!(
+                    plan.entries[0].review_facts.informational_only, ordinary,
+                    "taproot={taproot},mode={mode:?}"
+                );
+                assert_eq!(
+                    plan.entries[0].review_facts.level,
+                    if ordinary {
+                        crate::ordinals::shield::WarningLevel::Safe
+                    } else {
+                        crate::ordinals::shield::WarningLevel::Warn
+                    }
+                );
+                assert!(plan.entries[0].operations.iter().all(|operation|operation.sighash==1),"selected native ECDSA omission resolves to ALL, independently of foreign metadata");
+                request.review = Some(plan.review_binding());
+                wallet.sign_psbt_batch(&request).unwrap();
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn typed_review_unselected_owned_ecdsa_zero_is_not_default() {
+        for mode in [None, Some(0u32), Some(1)] {
+            let (mut wallet, mut entry, foreign) = generic_fixture(AddressScheme::Dual);
+            let mut psbt = decode(&entry.psbt);
+            psbt.inputs[2].sighash_type = mode.map(bitcoin::psbt::PsbtSighashType::from_u32);
+            entry.psbt = encode(&psbt);
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            wallet
+                .apply_generic_psbt_review(generic_resolved(capture, foreign, true))
+                .unwrap();
+            let mut request = PsbtBatchRequestV1 {
+                version: 1,
+                review: None,
+                entries: vec![entry],
+            };
+            let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+            assert_eq!(
+                plan.entries[0].review_facts.informational_only,
+                mode != Some(0)
+            );
+            assert_eq!(
+                plan.entries[0].review_facts.level,
+                if mode == Some(0) {
+                    crate::ordinals::shield::WarningLevel::Warn
+                } else {
+                    crate::ordinals::shield::WarningLevel::Safe
+                }
+            );
+            request.review = Some(plan.review_binding());
+            wallet.sign_psbt_batch(&request).unwrap();
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn typed_review_public_wasm_wrapper_preserves_actual_stale_marker() {
+        use crate::{
+            DerivationMode, PaymentAddressType, WalletMaterial, WalletState, ZincWasmWallet,
+            VITALITY_MAGIC,
+        };
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+        let (mut wallet, entry, foreign) = generic_fixture(AddressScheme::Dual);
+        let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+        wallet
+            .apply_generic_psbt_review(generic_resolved(capture, foreign, true))
+            .unwrap();
+        let handle = ZincWasmWallet {
+            inner: Rc::new(RefCell::new(wallet)),
+            sync_reads: Default::default(),
+            material: WalletMaterial::Hardware {
+                fingerprint: [0; 4],
+            },
+            state: Cell::new(WalletState {
+                network: bitcoin::Network::Regtest,
+                scheme: AddressScheme::Dual,
+                derivation_mode: DerivationMode::Account,
+                payment_address_type: PaymentAddressType::NativeSegwit,
+                account_index: 0,
+            }),
+            vitality: VITALITY_MAGIC,
+        };
+        let entry_json = serde_json::to_string(&entry).unwrap();
+        assert!(handle
+            .get_generic_psbt_review(&entry_json, "https://ord.test", "https://chain.test")
+            .is_ok());
+        let thrown = handle
+            .get_generic_psbt_review(&entry_json, "https://different.test", "https://chain.test")
+            .unwrap_err();
+        let text = thrown
+            .as_string()
+            .expect("actual public wrapper string error");
+        let parsed = crate::review_facts::parse_review_blocked_error(&text)
+            .expect("closed marker survives JsValue");
+        assert_eq!(
+            parsed.code,
+            crate::review_facts::ReviewBlockedCodeV1::ReviewStale
+        );
+        assert_eq!(
+            parsed.ownership,
+            crate::review_facts::ReviewInputOwnershipV1::Unknown
+        );
+        assert_eq!(parsed.input_index, None);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn typed_review_actual_foreign_modes_never_mask_unknown_bits() {
         for mode in [2u32, 3, 129, 0xa3, 0x183, u32::MAX] {
             let (mut wallet, mut entry, foreign) = generic_fixture(AddressScheme::Dual);

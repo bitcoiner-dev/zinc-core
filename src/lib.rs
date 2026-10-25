@@ -5038,6 +5038,7 @@ pub mod tests;
 // Execute the same selected-signature and batch invariants in actual WASM.
 #[cfg(all(test, target_arch = "wasm32"))]
 pub mod tests {
+    pub mod rune_transfer;
     pub mod scoped_signing;
     pub mod v3_funding;
 }
