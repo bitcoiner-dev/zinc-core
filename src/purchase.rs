@@ -964,6 +964,16 @@ impl ZincWallet {
         &mut self,
         resolved: ResolvedPurchaseReview,
     ) -> Result<GenericPsbtReviewV1, String> {
+        self.apply_generic_psbt_review_with_accounts(resolved, &[])
+    }
+    /// Account indices come only from the privileged host's installed roster.
+    /// This diagnostic never authorizes a plan or modifies signing eligibility.
+    pub fn apply_generic_psbt_review_with_accounts(
+        &mut self,
+        resolved: ResolvedPurchaseReview,
+        known_account_indices: &[u32],
+    ) -> Result<GenericPsbtReviewV1, String> {
+        crate::review_facts::validate_review_account_indices(known_account_indices)?;
         let capture = &resolved.capture;
         if capture.entry.purchase.is_some() || capture.entry.sale.is_some() {
             return Err("generic.invalid_request".into());
@@ -1011,6 +1021,11 @@ impl ZincWallet {
                 .is_none_or(|out| asset.satpoint.offset >= out.value.to_sat())
         }) {
             return Err("generic.asset_identity_unverified".into());
+        }
+        if let Some((account, input)) =
+            self.generic_review_account_mismatch(capture, known_account_indices)?
+        {
+            return Err(crate::review_facts::review_account_mismatch(account, input));
         }
         let (prepared, analysis) = self
             .analyze_authenticated_foreign_review(
@@ -1111,6 +1126,64 @@ impl ZincWallet {
             },
         );
         Ok(review)
+    }
+
+    fn generic_review_account_mismatch(
+        &self,
+        capture: &PurchaseReviewCapture,
+        known_account_indices: &[u32],
+    ) -> Result<Option<(u32, usize)>, String> {
+        // An implicit selection means active-wallet inputs only. Never infer
+        // requested scope from a seller, caption, or address constraint.
+        let Some(indices) = capture.entry.effective_options()?.sign_inputs else {
+            return Ok(None);
+        };
+        if indices.is_empty() || !matches!(self.kind, crate::WalletKind::Seed { .. }) {
+            return Ok(None);
+        }
+        let mut selected = Vec::with_capacity(indices.len());
+        for index in indices {
+            let Some(input) = capture.psbt.inputs.get(index) else {
+                return Ok(None);
+            };
+            let Ok(prevout) = capture.psbt.spend_utxo(index) else {
+                return Ok(None);
+            };
+            if input.final_script_sig.is_some()
+                || input.final_script_witness.is_some()
+                || self.owns_output_script(&prevout.script_pubkey)
+            {
+                return Ok(None);
+            }
+            selected.push((index, prevout.script_pubkey.clone()));
+        }
+        let mut targets = Vec::new();
+        for &index in known_account_indices {
+            if index == self.active_account_index() {
+                continue;
+            }
+            // The existing discovery ceiling bounds this diagnostic too. No
+            // account is discovered, installed, selected, or returned here.
+            let account = self.get_account_range(index, 1)?.remove(0);
+            let scripts: Vec<_> = std::iter::once(account.taproot_address)
+                .chain(account.payment_address)
+                .filter_map(|address| {
+                    address
+                        .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                        .ok()
+                })
+                .filter_map(|address| address.require_network(self.network()).ok())
+                .map(|address| address.script_pubkey())
+                .collect();
+            if selected.iter().all(|(_, script)| scripts.contains(script)) {
+                targets.push(index);
+            }
+        }
+        Ok(if targets.len() == 1 {
+            Some((targets[0], selected[0].0))
+        } else {
+            None
+        })
     }
     pub(crate) fn review_analysis_for_entry(
         &self,
@@ -1272,7 +1345,7 @@ mod tests {
     use crate::builder::AddressScheme;
     use crate::ordinals::types::{Inscription, Satpoint};
     use crate::tests::scoped_signing::{
-        batch_entry, decode, encode, ready_utxos, setup, verify_selected,
+        batch_entry, decode, encode, ready_utxos, setup, setup_versioned, verify_selected,
     };
     use bitcoin::{Amount, TxOut};
 
@@ -1399,6 +1472,362 @@ mod tests {
             foreign_assets: assets,
             observed_at: wasm_now_secs(),
             sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
+        }
+    }
+    fn account_mismatch_fixture() -> (ZincWallet, PsbtSigningEntryV1) {
+        account_mismatch_fixture_for(
+            AddressScheme::Unified,
+            crate::PaymentAddressType::NativeSegwit,
+        )
+    }
+    fn account_mismatch_fixture_for(
+        scheme: AddressScheme,
+        payment_type: crate::PaymentAddressType,
+    ) -> (ZincWallet, PsbtSigningEntryV1) {
+        account_mismatch_fixture_for_mode(scheme, payment_type, crate::DerivationMode::Account)
+    }
+    fn account_mismatch_fixture_for_mode(
+        scheme: AddressScheme,
+        payment_type: crate::PaymentAddressType,
+        derivation_mode: crate::DerivationMode,
+    ) -> (ZincWallet, PsbtSigningEntryV1) {
+        let (owner, original, _) = setup_versioned(
+            scheme,
+            payment_type,
+            bitcoin::transaction::Version::TWO,
+            1_000,
+        );
+        let crate::WalletKind::Seed { master_xprv } = &owner.kind else {
+            unreachable!()
+        };
+        // Reuse the scoped-signing fixture identity; no new seed/key fixture.
+        let mut wallet = crate::WalletBuilder::new(bitcoin::Network::Regtest)
+            .kind(crate::WalletKind::Seed {
+                master_xprv: *master_xprv,
+            })
+            .with_scheme(scheme)
+            .with_derivation_mode(derivation_mode)
+            .with_payment_address_type(payment_type)
+            .with_account_index(1)
+            .build()
+            .unwrap();
+        ready_utxos(&mut wallet);
+        let mut psbt = original.clone();
+        psbt.unsigned_tx.input = vec![original.unsigned_tx.input[1].clone()];
+        psbt.inputs = vec![original.inputs[1].clone()];
+        psbt.unsigned_tx.output[0].value = Amount::from_sat(19_000);
+        // Scoped-signing funds its next receive child; navigation deliberately
+        // recognizes only the installed roster's primary receive addresses.
+        let expected = if scheme == AddressScheme::Dual {
+            owner.peek_payment_address(0).unwrap().script_pubkey()
+        } else {
+            owner.peek_taproot_address(0).script_pubkey()
+        };
+        let mut parent = psbt.inputs[0].non_witness_utxo.clone().unwrap();
+        parent.output[0].script_pubkey = expected.clone();
+        psbt.unsigned_tx.input[0].previous_output = OutPoint::new(parent.compute_txid(), 0);
+        psbt.inputs[0].witness_utxo = Some(parent.output[0].clone());
+        psbt.inputs[0].non_witness_utxo = Some(parent);
+        let account = wallet.get_account_range(0, 1).unwrap().remove(0);
+        let address = if scheme == AddressScheme::Dual {
+            account.payment_address.unwrap()
+        } else {
+            account.taproot_address
+        };
+        assert_eq!(
+            expected,
+            address
+                .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                .unwrap()
+                .require_network(bitcoin::Network::Regtest)
+                .unwrap()
+                .script_pubkey()
+        );
+        let mut entry = batch_entry("account-navigation", &psbt, 0, false);
+        // Deliberately retain the active/granted account address. The hint must
+        // come from the actual authenticated prevout, never this constraint.
+        entry.operations = Some(vec![crate::psbt_batch::PsbtSigningOperationV1 {
+            input_index: 0,
+            address: Some(wallet.peek_taproot_address(0).to_string()),
+            public_key: None,
+            derivation_path: None,
+        }]);
+        (wallet, entry)
+    }
+    fn account_mismatch_resolved(capture: PurchaseReviewCapture) -> ResolvedPurchaseReview {
+        let foreign_transactions = capture
+            .psbt
+            .inputs
+            .iter()
+            .filter_map(|input| input.non_witness_utxo.clone())
+            .map(|parent| (parent.compute_txid(), parent))
+            .collect();
+        ResolvedPurchaseReview {
+            capture,
+            foreign_transactions,
+            foreign_assets: ResolvedAssets::default(),
+            observed_at: wasm_now_secs(),
+            sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
+        }
+    }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn account_mismatch_is_authenticated_selected_known_local_navigation_only() {
+        use crate::review_facts::parse_review_account_mismatch_error as parse;
+        for (scheme, payment_type) in [
+            (
+                AddressScheme::Unified,
+                crate::PaymentAddressType::NativeSegwit,
+            ),
+            (AddressScheme::Dual, crate::PaymentAddressType::NativeSegwit),
+            (AddressScheme::Dual, crate::PaymentAddressType::NestedSegwit),
+        ] {
+            for mode in [crate::DerivationMode::Account, crate::DerivationMode::Index] {
+                let (mut wallet, entry) =
+                    account_mismatch_fixture_for_mode(scheme, payment_type, mode);
+                let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+                let error = wallet
+                    .apply_generic_psbt_review_with_accounts(
+                        account_mismatch_resolved(capture),
+                        &[0, 1],
+                    )
+                    .unwrap_err();
+                assert_eq!(parse(&error).unwrap().account_index, 0);
+                assert!(wallet.generic_reviews.is_empty());
+            }
+        }
+        for case in [
+            "valid",
+            "hidden",
+            "current-only",
+            "implicit",
+            "unknown-selected",
+            "stale",
+            "forged-parent",
+            "invalid-roster",
+            "active-selected",
+            "multiple-targets",
+        ] {
+            let (mut wallet, mut entry) = account_mismatch_fixture();
+            if case == "implicit" {
+                entry.operations = None;
+                entry.options.sign_inputs = None;
+            }
+            if case == "unknown-selected" {
+                let (_, original, _) = setup(AddressScheme::Unified);
+                let mut psbt = decode(&entry.psbt);
+                psbt.unsigned_tx
+                    .input
+                    .push(original.unsigned_tx.input[0].clone());
+                psbt.inputs.push(original.inputs[0].clone());
+                entry.psbt = encode(&psbt);
+                entry.operations = None;
+                entry.options.sign_inputs = Some(vec![1]);
+            }
+            if case == "active-selected" || case == "multiple-targets" {
+                let mut psbt = decode(&entry.psbt);
+                let mut parent = psbt.inputs[0].non_witness_utxo.clone().unwrap();
+                parent.output[0].script_pubkey = if case == "active-selected" {
+                    wallet.peek_taproot_address(0).script_pubkey()
+                } else {
+                    wallet.get_account_range(2, 1).unwrap()[0]
+                        .taproot_address
+                        .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                        .unwrap()
+                        .require_network(bitcoin::Network::Regtest)
+                        .unwrap()
+                        .script_pubkey()
+                };
+                psbt.unsigned_tx.input.push(bitcoin::TxIn {
+                    previous_output: OutPoint::new(parent.compute_txid(), 0),
+                    ..Default::default()
+                });
+                psbt.inputs.push(bitcoin::psbt::Input {
+                    witness_utxo: Some(parent.output[0].clone()),
+                    non_witness_utxo: Some(parent),
+                    ..Default::default()
+                });
+                entry.psbt = encode(&psbt);
+                entry.operations = None;
+                entry.options.sign_inputs = Some(vec![0, 1]);
+                if case == "active-selected" {
+                    assert!(!wallet.owns_output_script(&psbt.spend_utxo(0).unwrap().script_pubkey));
+                    assert!(wallet.owns_output_script(&psbt.spend_utxo(1).unwrap().script_pubkey));
+                    assert_eq!(
+                        entry.effective_options().unwrap().sign_inputs,
+                        Some(vec![0, 1])
+                    );
+                }
+            }
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let mut resolved = account_mismatch_resolved(capture);
+            if case == "stale" {
+                wallet.asset_data_generation += 1;
+            }
+            if case == "forged-parent" {
+                for parent in resolved.foreign_transactions.values_mut() {
+                    parent.output[0].value = Amount::from_sat(1);
+                }
+            }
+            let roster = match case {
+                "hidden" => vec![],
+                "current-only" => vec![1],
+                "invalid-roster" => vec![crate::MAX_DISCOVERY_ACCOUNTS],
+                "multiple-targets" => vec![0, 1, 2],
+                _ => vec![0, 1],
+            };
+            let result = wallet.apply_generic_psbt_review_with_accounts(resolved, &roster);
+            let error = result.unwrap_err();
+            if case == "valid" {
+                assert_eq!(
+                    parse(&error)
+                        .unwrap_or_else(|| panic!("expected navigation, received {error}")),
+                    crate::review_facts::ReviewAccountMismatchV1 {
+                        version: 1,
+                        account_index: 0,
+                        input_index: 0
+                    }
+                );
+                assert!(!error.contains(&entry.psbt));
+            } else {
+                assert!(
+                    parse(&error).is_none(),
+                    "{case} must not produce account navigation"
+                );
+            }
+            assert!(wallet.generic_reviews.is_empty());
+            assert!(wallet
+                .preflight_psbt_batch_plan(&PsbtBatchRequestV1 {
+                    version: 1,
+                    entries: vec![entry],
+                    review: None
+                })
+                .is_err());
+        }
+        for mode in [crate::DerivationMode::Account, crate::DerivationMode::Index] {
+            let (mut wallet, mut entry) = account_mismatch_fixture_for_mode(
+                AddressScheme::Unified,
+                crate::PaymentAddressType::NativeSegwit,
+                mode,
+            );
+            let (owner, _, _) = setup(AddressScheme::Unified);
+            let mut psbt = decode(&entry.psbt);
+            let mut parent = psbt.inputs[0].non_witness_utxo.clone().unwrap();
+            parent.output[0].script_pubkey = owner.peek_taproot_address(2).script_pubkey();
+            psbt.unsigned_tx.input[0].previous_output = OutPoint::new(parent.compute_txid(), 0);
+            psbt.inputs[0].witness_utxo = Some(parent.output[0].clone());
+            psbt.inputs[0].non_witness_utxo = Some(parent);
+            entry.psbt = encode(&psbt);
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let error = wallet
+                .apply_generic_psbt_review_with_accounts(
+                    account_mismatch_resolved(capture),
+                    &[0, 1],
+                )
+                .unwrap_err();
+            assert!(
+                parse(&error).is_none(),
+                "nonprimary/uninstalled child must retain generic refusal"
+            );
+            assert!(wallet.generic_reviews.is_empty());
+            assert!(wallet
+                .preflight_psbt_batch_plan(&PsbtBatchRequestV1 {
+                    version: 1,
+                    entries: vec![entry],
+                    review: None
+                })
+                .is_err());
+        }
+        let (mut wallet, mut entry) = account_mismatch_fixture();
+        let mut psbt = decode(&entry.psbt);
+        psbt.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey =
+            wallet.peek_taproot_address(0).script_pubkey();
+        entry.psbt = encode(&psbt);
+        assert!(
+            wallet.capture_generic_psbt_review(&entry).is_err(),
+            "contradictory witness metadata must refuse before account navigation"
+        );
+        // The existing public wrapper retains its generic refusal contract.
+        let (mut wallet, entry) = account_mismatch_fixture();
+        let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+        assert!(parse(
+            &wallet
+                .apply_generic_psbt_review(account_mismatch_resolved(capture))
+                .unwrap_err()
+        )
+        .is_none());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn account_mismatch_waits_for_the_existing_confirmed_parent_resolver() {
+        for case in ["valid", "unconfirmed", "missing", "wrong-parent", "spent"] {
+            let (mut wallet, entry) = account_mismatch_fixture();
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let parent = capture.psbt.inputs[0].non_witness_utxo.clone().unwrap();
+            let outpoint = OutPoint::new(parent.compute_txid(), 0);
+            let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+            for (path, body) in [
+                ("/blocks/tip/height", "100".into()),
+                ("/blockheight", "100".into()),
+                (
+                    "/block-height/0",
+                    bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                        .block_hash()
+                        .to_string(),
+                ),
+                ("/block-height/100", "00".repeat(32)),
+            ] {
+                server
+                    .mock("GET", path)
+                    .with_body(body)
+                    .create_async()
+                    .await;
+            }
+            let mut raw = parent.clone();
+            if case == "wrong-parent" {
+                raw.output[0].value = Amount::from_sat(1);
+            }
+            server
+                .mock("GET", format!("/tx/{}/raw", outpoint.txid).as_str())
+                .with_status(if case == "missing" { 404 } else { 200 })
+                .with_body(bitcoin::consensus::serialize(&raw))
+                .create_async()
+                .await;
+            server.mock("GET",format!("/tx/{}/status",outpoint.txid).as_str())
+                .with_body(serde_json::json!({"confirmed":case!="unconfirmed","block_height":100,"block_hash":"00".repeat(32),"block_time":1}).to_string()).create_async().await;
+            server
+                .mock("GET", format!("/tx/{}/outspend/0", outpoint.txid).as_str())
+                .with_body(serde_json::json!({"spent":case=="spent"}).to_string())
+                .create_async()
+                .await;
+            let address = bitcoin::Address::from_script(
+                &parent.output[0].script_pubkey,
+                bitcoin::Network::Regtest,
+            )
+            .unwrap();
+            server.mock("POST","/outputs").with_body(serde_json::json!([{"indexed":true,"outpoint":outpoint.to_string(),"transaction":outpoint.txid.to_string(),"value":20_000,"sat_ranges":[[10,20010]],"address":address.to_string(),"inscriptions":[],"runes":{}}]).to_string()).create_async().await;
+            let resolved = capture
+                .resolve(
+                    &crate::ordinals::OrdClient::new(server.url()),
+                    &server.url(),
+                )
+                .await;
+            if case == "valid" {
+                let error = wallet
+                    .apply_generic_psbt_review_with_accounts(resolved.unwrap(), &[0, 1])
+                    .unwrap_err();
+                assert!(
+                    crate::review_facts::parse_review_account_mismatch_error(&error).is_some(),
+                    "expected navigation, received {error}"
+                );
+            } else {
+                let error = resolved
+                    .err()
+                    .expect("parent evidence must refuse before navigation");
+                assert!(crate::review_facts::parse_review_account_mismatch_error(&error).is_none());
+                assert!(crate::review_facts::parse_review_blocked_error(&error).is_some());
+            }
+            assert!(wallet.generic_reviews.is_empty());
         }
     }
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

@@ -432,6 +432,48 @@ pub fn parse_review_blocked_error(error: &str) -> Option<ReviewBlockedV1> {
     }
     Some(value)
 }
+
+/// Local navigation only: no signing plan, account address, or financial facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewAccountMismatchV1 {
+    pub version: u8,
+    pub account_index: u32,
+    pub input_index: usize,
+}
+pub fn parse_review_account_mismatch_error(error: &str) -> Option<ReviewAccountMismatchV1> {
+    if error.len() > 256 {
+        return None;
+    }
+    let payload = error.strip_prefix("REVIEW_ACCOUNT_MISMATCH_V1:")?;
+    let value: ReviewAccountMismatchV1 = serde_json::from_str(payload).ok()?;
+    (value.version == 1
+        && value.account_index < crate::MAX_DISCOVERY_ACCOUNTS
+        && value.input_index < 256)
+        .then_some(value)
+}
+pub fn validate_review_account_indices(indices: &[u32]) -> Result<(), String> {
+    if indices.len() > crate::MAX_DISCOVERY_ACCOUNTS as usize
+        || indices
+            .iter()
+            .any(|index| *index >= crate::MAX_DISCOVERY_ACCOUNTS)
+        || indices.iter().collect::<HashSet<_>>().len() != indices.len()
+    {
+        return Err("generic.invalid_review_accounts".into());
+    }
+    Ok(())
+}
+pub(crate) fn review_account_mismatch(account_index: u32, input_index: usize) -> String {
+    let value = ReviewAccountMismatchV1 {
+        version: 1,
+        account_index,
+        input_index,
+    };
+    format!(
+        "REVIEW_ACCOUNT_MISMATCH_V1:{}",
+        serde_json::to_string(&value).expect("bounded scalar diagnostic")
+    )
+}
 /// Bounded diagnostic transport through the existing string error boundary.
 /// No source URLs, outpoints, script bytes or request bodies are included.
 pub(crate) fn blocked(code: &'static str, input_index: Option<usize>, foreign: bool) -> String {
@@ -445,6 +487,42 @@ pub(crate) fn blocked(code: &'static str, input_index: Option<usize>, foreign: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn account_mismatch_contract_is_closed_bounded_and_not_a_review_blocker() {
+        let marker = review_account_mismatch(0, 255);
+        assert_eq!(
+            parse_review_account_mismatch_error(&marker),
+            Some(ReviewAccountMismatchV1 {
+                version: 1,
+                account_index: 0,
+                input_index: 255
+            })
+        );
+        assert!(parse_review_blocked_error(&marker).is_none());
+        for invalid in [
+            marker.replace("\"version\":1", "\"version\":2"),
+            marker.replace("\"version\":1", "\"version\":1.0"),
+            marker.replace("\"accountIndex\":0", "\"accountIndex\":0e0"),
+            marker.replace("\"accountIndex\":0", "\"accountIndex\":-0"),
+            marker.replace("\"accountIndex\":0", "\"accountIndex\":100"),
+            marker.replace("\"inputIndex\":255", "\"inputIndex\":256"),
+            marker.replace('{', "{\"accountIndex\":1,"),
+            marker.replace('{', "{\"allowed\":true,"),
+            format!("{marker}extra"),
+            format!("REVIEW_ACCOUNT_MISMATCH_V1:{}", " ".repeat(256)),
+        ] {
+            assert!(parse_review_account_mismatch_error(&invalid).is_none());
+        }
+        assert!(validate_review_account_indices(&[0, 99]).is_ok());
+        for indices in [
+            vec![0, 0],
+            vec![crate::MAX_DISCOVERY_ACCOUNTS],
+            vec![0; 101],
+        ] {
+            assert!(validate_review_account_indices(&indices).is_err());
+        }
+    }
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn shared_public_review_vectors_recompute_identical_native_and_wasm_facts() {

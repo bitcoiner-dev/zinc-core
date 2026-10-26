@@ -3765,12 +3765,14 @@ impl ZincWasmWallet {
         ord_url: String,
         esplora_url: String,
         bulk_inscriptions: Option<bool>,
+        known_account_indices_json: Option<String>,
     ) -> Result<js_sys::Promise, JsValue> {
         self.prepare_generic_psbt_review_for_signer(
             entry_json,
             ord_url,
             esplora_url,
             bulk_inscriptions,
+            known_account_indices_json,
             false,
         )
     }
@@ -3782,12 +3784,14 @@ impl ZincWasmWallet {
         ord_url: String,
         esplora_url: String,
         bulk_inscriptions: Option<bool>,
+        known_account_indices_json: Option<String>,
     ) -> Result<js_sys::Promise, JsValue> {
         self.prepare_generic_psbt_review_for_signer(
             entry_json,
             ord_url,
             esplora_url,
             bulk_inscriptions,
+            known_account_indices_json,
             true,
         )
     }
@@ -3798,9 +3802,18 @@ impl ZincWasmWallet {
         ord_url: String,
         esplora_url: String,
         bulk_inscriptions: Option<bool>,
+        known_account_indices_json: Option<String>,
         external: bool,
     ) -> Result<js_sys::Promise, JsValue> {
         self.check_vitality()?;
+        let known_account_indices: Vec<u32> = match known_account_indices_json {
+            Some(json) if json.len() <= 1024 => serde_json::from_str(&json)
+                .map_err(|_| JsValue::from_str("generic.invalid_review_accounts"))?,
+            None => Vec::new(),
+            _ => return Err(JsValue::from_str("generic.invalid_review_accounts")),
+        };
+        crate::review_facts::validate_review_account_indices(&known_account_indices)
+            .map_err(JsValue::from)?;
         if entry_json.len() > crate::psbt_batch::MAX_BATCH_REQUEST_BYTES.saturating_sub(32) {
             return Err(JsValue::from_str("Generic request exceeds size bound"));
         }
@@ -3836,7 +3849,7 @@ impl ZincWasmWallet {
             let review = inner
                 .try_borrow_mut()
                 .map_err(|_| JsValue::from_str("Wallet busy"))?
-                .apply_generic_psbt_review(resolved)
+                .apply_generic_psbt_review_with_accounts(resolved, &known_account_indices)
                 .map_err(JsValue::from)?;
             serde_json::to_string(&review)
                 .map(JsValue::from)
