@@ -6989,16 +6989,18 @@ impl ZincWallet {
                     analysis.fee_sats > ABSURD_UNESTIMATED_FEE_SATS
                 };
             if exceeds_ceiling {
-                return Err(format!(
-                    "Security Violation: Refusing absurd mining fee of {} sats (over {} sat/vB)",
-                    analysis.fee_sats, ABSURD_FEE_RATE_SAT_VB
+                return Err(crate::review_facts::blocked(
+                    "fee_policy_exceeded",
+                    None,
+                    false,
                 ));
             }
         }
         if !analysis.inscriptions_burned.is_empty() {
-            return Err(format!(
-                "Security Violation: Transaction would burn inscription(s): {}",
-                analysis.inscriptions_burned.join(", ")
+            return Err(crate::review_facts::blocked(
+                "inscription_burn",
+                None,
+                false,
             ));
         }
 

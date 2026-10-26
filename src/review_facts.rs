@@ -351,7 +351,7 @@ fn incoming_allocations(
     Some(result)
 }
 
-/// Specific established resolver blockers. Unknown future codes fail parsing.
+/// Specific established review blockers. Unknown future codes fail parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewBlockedCodeV1 {
@@ -370,6 +370,8 @@ pub enum ReviewBlockedCodeV1 {
     UnsupportedRequest,
     StatusUnavailable,
     EvidenceInconsistent,
+    FeePolicyExceeded,
+    InscriptionBurn,
 }
 impl ReviewBlockedCodeV1 {
     pub fn upstream_code(self) -> &'static str {
@@ -389,6 +391,8 @@ impl ReviewBlockedCodeV1 {
             Self::UnsupportedRequest => "REVIEW_UNSUPPORTED_REQUEST",
             Self::StatusUnavailable => "REVIEW_STATUS_UNAVAILABLE",
             Self::EvidenceInconsistent => "REVIEW_EVIDENCE_INCONSISTENT",
+            Self::FeePolicyExceeded => "REVIEW_FEE_POLICY_EXCEEDED",
+            Self::InscriptionBurn => "REVIEW_INSCRIPTION_BURN",
         }
     }
 }
@@ -721,5 +725,41 @@ mod tests {
             r#"{"code":"sighash_single","severity":"Unknown"}"#
         )
         .is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn policy_blockers_have_closed_private_native_and_wasm_contracts() {
+        for (code, expected, upstream) in [
+            (
+                "fee_policy_exceeded",
+                ReviewBlockedCodeV1::FeePolicyExceeded,
+                "REVIEW_FEE_POLICY_EXCEEDED",
+            ),
+            (
+                "inscription_burn",
+                ReviewBlockedCodeV1::InscriptionBurn,
+                "REVIEW_INSCRIPTION_BURN",
+            ),
+        ] {
+            let marker = blocked(code, None, false);
+            let reason = parse_review_blocked_error(&marker).unwrap();
+            assert_eq!(reason.code, expected);
+            assert_eq!(reason.code.upstream_code(), upstream);
+            assert_eq!(reason.input_index, None);
+            assert_eq!(reason.ownership, ReviewInputOwnershipV1::Unknown);
+            assert_eq!(
+                serde_json::to_value(&reason).unwrap(),
+                serde_json::json!({"version":1,"code":code,"ownership":"unknown"})
+            );
+            for invalid in [
+                marker.replace(code, "future_policy"),
+                marker.replace("\"version\":1", "\"version\":2"),
+                marker.replace('{', "{\"feeSats\":1,"),
+                marker.replace('{', "{\"code\":\"unsupported_request\","),
+            ] {
+                assert!(parse_review_blocked_error(&invalid).is_none());
+            }
+        }
     }
 }

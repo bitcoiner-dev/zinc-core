@@ -25,6 +25,7 @@ pub mod offer_nostr;
 pub mod offer_relay;
 pub mod ordinal_shield;
 pub mod persistence_scope;
+pub mod policy_refusals;
 pub mod prevout_authentication;
 pub mod profiles;
 pub mod rune_transfer;

@@ -497,7 +497,11 @@ mod tests {
             if offset == 0 {
                 assert!(result.is_ok());
             } else {
-                assert!(result.unwrap_err().contains("burn inscription"));
+                assert!(
+                    crate::review_facts::parse_review_blocked_error(&result.unwrap_err())
+                        .is_some_and(|reason| reason.code
+                            == crate::review_facts::ReviewBlockedCodeV1::InscriptionBurn)
+                );
             }
         }
     }

@@ -583,14 +583,18 @@ mod tests {
 
         let sign_error = wallet.sign_psbt(&unsigned, None).unwrap_err();
         assert!(
-            sign_error.contains("would burn inscription"),
+            crate::review_facts::parse_review_blocked_error(&sign_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::InscriptionBurn),
             "{sign_error}"
         );
         let prepare_error = wallet
             .prepare_external_sign_psbt(&unsigned, None)
             .unwrap_err();
         assert!(
-            prepare_error.contains("would burn inscription"),
+            crate::review_facts::parse_review_blocked_error(&prepare_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::InscriptionBurn),
             "{prepare_error}"
         );
     }
@@ -628,14 +632,18 @@ mod tests {
 
         let sign_error = wallet.sign_psbt(&op_return_psbt, None).unwrap_err();
         assert!(
-            sign_error.contains("would burn inscription"),
+            crate::review_facts::parse_review_blocked_error(&sign_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::InscriptionBurn),
             "{sign_error}"
         );
         let prepare_error = wallet
             .prepare_external_sign_psbt(&op_return_psbt, None)
             .unwrap_err();
         assert!(
-            prepare_error.contains("would burn inscription"),
+            crate::review_facts::parse_review_blocked_error(&prepare_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::InscriptionBurn),
             "{prepare_error}"
         );
     }
@@ -660,7 +668,9 @@ mod tests {
             setup_with_values(2_000_000, 2_000_000 - absurd_fee);
         let software_error = software_wallet.sign_psbt(&software_psbt, None).unwrap_err();
         assert!(
-            software_error.contains("absurd mining fee"),
+            crate::review_facts::parse_review_blocked_error(&software_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::FeePolicyExceeded),
             "{software_error}"
         );
 
@@ -669,7 +679,9 @@ mod tests {
             .prepare_external_sign_psbt(&external_psbt, None)
             .unwrap_err();
         assert!(
-            external_error.contains("absurd mining fee"),
+            crate::review_facts::parse_review_blocked_error(&external_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::FeePolicyExceeded),
             "{external_error}"
         );
     }
