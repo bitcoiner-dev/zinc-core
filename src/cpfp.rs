@@ -60,7 +60,7 @@ impl Context {
                 use bdk_wallet::miniscript::{descriptor::ShInner, Descriptor};
                 match wallet.public_descriptor(branch) {
                     Descriptor::Tr(tr) if tr.tap_tree().is_none() => {}
-                    Descriptor::Wpkh(_) => {}
+                    Descriptor::Wpkh(_) | Descriptor::Pkh(_) => {}
                     Descriptor::Sh(sh) if matches!(sh.as_inner(), ShInner::Wpkh(_)) => {}
                     _ => return Err(witness_refusal()),
                 }
@@ -691,6 +691,44 @@ fn own_witness(tx: &Transaction, index: usize, prevouts: &[TxOut]) -> Result<(),
     let script = &prevout.script_pubkey;
     let stack = input.witness.to_vec();
     let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+    if script.is_p2pkh() {
+        // Legacy scriptSig is txid-bound; no alternative witness is valid.
+        // Still authenticate the actual wallet ALL signature, not just its address.
+        if !input.witness.is_empty() {
+            return Err(witness_refusal());
+        }
+        let pushes = input
+            .script_sig
+            .instructions_minimal()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| witness_refusal())?;
+        let [bitcoin::script::Instruction::PushBytes(sig), bitcoin::script::Instruction::PushBytes(key)] =
+            pushes.as_slice()
+        else {
+            return Err(witness_refusal());
+        };
+        let key = bitcoin::PublicKey::from_slice(key.as_bytes()).map_err(|_| witness_refusal())?;
+        if ScriptBuf::new_p2pkh(&key.pubkey_hash()) != *script {
+            return Err(witness_refusal());
+        }
+        let sig =
+            bitcoin::ecdsa::Signature::from_slice(sig.as_bytes()).map_err(|_| witness_refusal())?;
+        if sig.sighash_type != bitcoin::EcdsaSighashType::All {
+            return Err(witness_refusal());
+        }
+        let hash = SighashCache::new(tx)
+            .legacy_signature_hash(index, script, sig.sighash_type.to_u32())
+            .map_err(|_| witness_refusal())?;
+        let mut signature = sig.signature;
+        signature.normalize_s();
+        return secp
+            .verify_ecdsa(
+                &bitcoin::secp256k1::Message::from_digest(hash.to_byte_array()),
+                &signature,
+                &key.inner,
+            )
+            .map_err(|_| witness_refusal());
+    }
     if script.is_p2tr() && stack.len() == 1 {
         if !input.script_sig.is_empty() {
             return Err(witness_refusal());

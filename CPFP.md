@@ -13,7 +13,9 @@ input clean, including inputs outside its FIFO interval. Backend observations
 retain the existing backend trust boundary; this is not independent consensus
 validation or a guarantee of relay, confirmation or availability.
 
-Own inputs admit installed key-only Taproot and native/nested SegWit descriptors.
+Own inputs admit installed key-only Taproot, native/nested SegWit and legacy
+P2PKH descriptors. Legacy spends require an empty witness and a verified ALL
+signature; their scriptSig is txid-bound.
 Core verifies their actual ALL/DEFAULT signatures. SegWit signature bytes are
 checked for Ord envelopes under both strict-DER S encodings; the model assumes
 third parties cannot forge a new signature from the wallet key. Foreign SegWit,

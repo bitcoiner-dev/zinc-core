@@ -619,11 +619,12 @@ fn cpfp_body_limits_and_money_range_fail_closed() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn cpfp_own_native_and_nested_segwit_verify_actual_all_signatures() {
+fn cpfp_own_native_nested_and_legacy_verify_actual_all_signatures() {
     use crate::builder::PaymentAddressType;
     for payment in [
         PaymentAddressType::NativeSegwit,
         PaymentAddressType::NestedSegwit,
+        PaymentAddressType::Legacy,
     ] {
         let (wallet, funding, tx, anchor) = fixture_scheme(Some(payment));
         own_witness(&tx, 0, &funding.output).unwrap();
