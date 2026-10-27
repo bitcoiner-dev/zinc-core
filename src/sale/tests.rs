@@ -2287,3 +2287,112 @@ fn typed_sale_original_suffix_caution_survives_cached_review_and_final_plan() {
     }
     wallet.sign_psbt_batch(&request).unwrap();
 }
+
+/// Listing scenarios for the transaction-review gallery, produced by the real
+/// sale review exactly as the host assembles them. Run with
+/// `ZINC_REVIEW_GALLERY_LISTINGS=<fresh path> cargo test -p zinc-core --lib export_review_gallery_listings -- --ignored`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore]
+fn export_review_gallery_listings() {
+    let output = std::env::var("ZINC_REVIEW_GALLERY_LISTINGS").expect("fresh output path required");
+    let listed = |id: u8, outpoint: OutPoint, offset: u64| Inscription {
+        number: 66_000 + i64::from(id),
+        content_type: Some("image/png".into()),
+        ..asset(id, outpoint, offset)
+    };
+    // One seller listing: the inscription coin, the buyer's placeholder input
+    // and the payout to the wallet's own Taproot address.
+    let listing = |offsets: &[u64], runes: &[(&str, u128)]| {
+        let (mut wallet, mut request, _) = standard();
+        let mut psbt = decode(&request.entries[0].psbt);
+        psbt.unsigned_tx.output[1].script_pubkey = wallet.peek_taproot_address(0).script_pubkey();
+        // The listed coin carries the common 10,000-sat postage.
+        let coin = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn { previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([77; 32]), 0), ..Default::default() }],
+            output: vec![TxOut { value: Amount::from_sat(10_000), script_pubkey: psbt.inputs[0].witness_utxo.as_ref().unwrap().script_pubkey.clone() }],
+        };
+        let mut graph = bdk_wallet::chain::TxGraph::<bdk_wallet::chain::ConfirmationBlockTime>::default();
+        let _ = graph.insert_tx(coin.clone());
+        let _ = graph.insert_anchor(coin.compute_txid(), bdk_wallet::chain::ConfirmationBlockTime {
+            block_id: bdk_wallet::chain::BlockId { height: 100, hash: bitcoin::BlockHash::all_zeros() },
+            confirmation_time: 1000,
+        });
+        wallet.vault_wallet.apply_update(bdk_wallet::Update { tx_update: graph.into(), ..Default::default() }).unwrap();
+        ready_utxos(&mut wallet);
+        psbt.unsigned_tx.input[0].previous_output = OutPoint::new(coin.compute_txid(), 0);
+        psbt.inputs[0].witness_utxo = Some(coin.output[0].clone());
+        psbt.inputs[0].non_witness_utxo = Some(coin.clone());
+        psbt.unsigned_tx.output[0].value = Amount::from_sat(10_000);
+        let outpoint = psbt.unsigned_tx.input[0].previous_output;
+        wallet.inscribed_utxos.insert(outpoint);
+        let assets: Vec<_> = offsets.iter().enumerate().map(|(k, offset)| listed(11 + k as u8, outpoint, *offset)).collect();
+        wallet.inscriptions = assets.clone();
+        request.entries[0].psbt = encode(&psbt);
+        request.entries[0].sale = Some(declaration(assets.iter().map(|a| a.id.clone()).collect()));
+        let runes: Vec<(String, u128)> = runes.iter().map(|(id, amount)| (id.to_string(), *amount)).collect();
+        (wallet, request, assets, outpoint, runes)
+    };
+    type Case = (&'static str, &'static str, Vec<u64>, Vec<(&'static str, u128)>);
+    let cases: Vec<Case> = vec![
+        ("list-one", "List one inscription", vec![0], vec![]),
+        ("list-two", "List two inscriptions on one coin", vec![0, 7], vec![]),
+        // Rune listings are not sales here: see the generic gallery export.
+    ];
+    let mut rows = Vec::new();
+    for (id, title, offsets, runes) in cases {
+        let (mut wallet, mut request, assets, outpoint, runes) = listing(&offsets, &runes);
+        let info = serde_json::json!({
+            "taproot": wallet.peek_taproot_address(0).to_string(),
+            "payment": wallet.peek_payment_address(0).map(|address| address.to_string()),
+        });
+        let site = serde_json::to_value(&request).unwrap();
+        let result = (|| -> Result<serde_json::Value, String> {
+            let capture = wallet.capture_sale_review(&request)?;
+            let transactions = capture.psbts.iter()
+                .flat_map(|p| p.inputs.iter().filter_map(|i| i.non_witness_utxo.clone()))
+                .map(|tx| (tx.compute_txid(), tx))
+                .collect();
+            let mut resolved_assets = ResolvedAssets {
+                protected_outpoints: [outpoint].into_iter().collect(),
+                inscriptions: assets.clone(),
+                ..Default::default()
+            };
+            if !runes.is_empty() {
+                resolved_assets.outpoint_runes.insert(outpoint, runes.clone());
+            }
+            let review = wallet.apply_sale_review(ResolvedSaleReview {
+                resolved_height: capture.context.height,
+                capture,
+                transactions,
+                assets: resolved_assets,
+                observed_at: wasm_now_secs(),
+                sources_sha256: sources("https://ord.test", "https://chain.test"),
+            })?;
+            request.review = Some(wallet.preflight_psbt_batch_plan(&request)?.review_binding());
+            let plan = wallet.preflight_psbt_batch_plan(&request)?;
+            let analyses: Vec<_> = review.entries.iter().map(|entry| {
+                let mut analysis = serde_json::to_value(&entry.analysis).unwrap();
+                analysis["action_semantics"] = serde_json::to_value(&entry.action).unwrap();
+                analysis
+            }).collect();
+            Ok(serde_json::json!({"request": request, "analyses": analyses, "plan": plan}))
+        })();
+        let mut row = match result {
+            Ok(prepared) => serde_json::json!({"id": id, "group": "List", "title": title, "wallet": info, "outcome": "ready", "prepared": prepared}),
+            Err(error) => serde_json::json!({"id": id, "group": "List", "title": title, "wallet": info,
+                "outcome": if error.starts_with("REVIEW_BLOCKED_V1:") {"blocked"} else {"refused"}, "error": error, "request": site}),
+        };
+        row["inscriptionInfo"] = assets.iter()
+            .map(|a| (a.id.clone(), serde_json::json!({"number": a.number, "contentType": a.content_type})))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        eprintln!("{id}: {}", row["outcome"]);
+        rows.push(row);
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output).unwrap();
+    file.write_all(serde_json::to_string_pretty(&rows).unwrap().as_bytes()).unwrap();
+}
