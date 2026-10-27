@@ -3583,4 +3583,1470 @@ mod tests {
             }
         }
     }
+
+    // ---------------------------------------------------------------------
+    // Review gallery export. Runs the actual Core capture/resolve/apply,
+    // analysis and preflight paths for synthetic public fixtures, and records
+    // whatever Core decides (ready, typed blocker or refusal). No live data.
+    // ---------------------------------------------------------------------
+    mod review_gallery_export {
+        use super::*;
+        use crate::builder::{PaymentAddressType, SignOptions};
+        use crate::tests::scoped_signing::setup_versioned;
+        use bitcoin::psbt::Psbt;
+        use bitcoin::{OutPoint, ScriptBuf};
+
+        const OWN_INSCRIPTION: &str =
+            "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdi0";
+
+        fn resign_foreign(psbt: &mut Psbt, foreign: &Transaction) {
+            let secp = bitcoin::secp256k1::Secp256k1::new();
+            let key = bitcoin::secp256k1::Keypair::from_secret_key(
+                &secp,
+                &bitcoin::secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+            );
+            use bitcoin::key::TapTweak;
+            let mode = psbt.inputs[0]
+                .sighash_type
+                .map_or(131, bitcoin::psbt::PsbtSighashType::to_u32);
+            let tap = bitcoin::TapSighashType::from_consensus_u8(mode as u8).unwrap();
+            let all = psbt
+                .inputs
+                .iter()
+                .map(|input| input.witness_utxo.clone().unwrap())
+                .collect::<Vec<_>>();
+            let hash = bitcoin::sighash::SighashCache::new(&psbt.unsigned_tx)
+                .taproot_key_spend_signature_hash(
+                    0,
+                    &if mode & 0x80 != 0 {
+                        bitcoin::sighash::Prevouts::One(0, foreign.output[0].clone())
+                    } else {
+                        bitcoin::sighash::Prevouts::All(&all)
+                    },
+                    tap,
+                )
+                .unwrap();
+            psbt.inputs[0].tap_key_sig = Some(bitcoin::taproot::Signature {
+                signature: secp.sign_schnorr_no_aux_rand(
+                    &bitcoin::secp256k1::Message::from_digest(hash.to_byte_array()),
+                    &key.tap_tweak(&secp, None).to_keypair(),
+                ),
+                sighash_type: tap,
+            });
+        }
+
+        /// The purchase fixture with a chosen payment type and an output edit.
+        fn buy_fixture(
+            scheme: AddressScheme,
+            payment: PaymentAddressType,
+            count: u32,
+            edit: impl FnOnce(&mut Psbt, &ZincWallet),
+        ) -> (ZincWallet, PsbtSigningEntryV1, Transaction) {
+            let (mut wallet, mut psbt, foreign) =
+                setup_versioned(scheme, payment, bitcoin::transaction::Version::TWO, 1_000);
+            ready_utxos(&mut wallet);
+            let receive = wallet.peek_taproot_address(0).script_pubkey();
+            let change = psbt.unsigned_tx.output[0].script_pubkey.clone();
+            psbt.unsigned_tx.output = vec![
+                TxOut {
+                    value: Amount::from_sat(20_000),
+                    script_pubkey: receive,
+                },
+                TxOut {
+                    value: Amount::from_sat(19_000),
+                    script_pubkey: foreign.output[0].script_pubkey.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(20_000),
+                    script_pubkey: change,
+                },
+            ];
+            psbt.outputs = vec![Default::default(); 3];
+            edit(&mut psbt, &wallet);
+            psbt.outputs = vec![Default::default(); psbt.unsigned_tx.output.len()];
+            resign_foreign(&mut psbt, &foreign);
+            psbt.inputs[0].non_witness_utxo = None;
+            let mut entry = batch_entry("purchase", &psbt, 1, false);
+            entry.options.sign_inputs = Some(vec![1, 2]);
+            entry.purchase = Some(PurchaseDeclarationV1 {
+                inscription_ids: (0..count)
+                    .map(|i| format!("{}i{i}", "ab".repeat(32)))
+                    .collect(),
+                review_id: None,
+            });
+            (wallet, entry, foreign)
+        }
+
+        /// The number the stand-in indexer reports for a fixture inscription.
+        fn inscription_number(id: &str) -> i64 {
+            if id == OWN_INSCRIPTION {
+                return 81_234;
+            }
+            70_000
+                + id.rsplit('i')
+                    .next()
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .unwrap_or(0)
+        }
+
+        /// The content type the stand-in indexer reports: a few non-image
+        /// inscriptions so hosts exercise their type labels.
+        fn inscription_content_type(id: &str) -> &'static str {
+            if id.ends_with("i1") && id != OWN_INSCRIPTION {
+                "text/html;charset=utf-8"
+            } else if id.ends_with("i2") {
+                "text/plain;charset=utf-8"
+            } else {
+                "image/png"
+            }
+        }
+
+        /// A seller's coin: one output to a key the seller controls.
+        fn seller_parent(
+            tag: u8,
+            value: u64,
+            secret: u8,
+        ) -> (Transaction, bitcoin::secp256k1::Keypair) {
+            let secp = bitcoin::secp256k1::Secp256k1::new();
+            let key = bitcoin::secp256k1::Keypair::from_secret_key(
+                &secp,
+                &bitcoin::secp256k1::SecretKey::from_slice(&[secret; 32]).unwrap(),
+            );
+            let script = ScriptBuf::new_p2tr(&secp, key.x_only_public_key().0, None);
+            let tx = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![bitcoin::TxIn {
+                    previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([tag; 32]), 0),
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(value),
+                    script_pubkey: script,
+                }],
+            };
+            (tx, key)
+        }
+
+        /// The seller pre-signs SINGLE|ANYONECANPAY over its paired output.
+        fn sign_seller(psbt: &mut Psbt, index: usize, key: &bitcoin::secp256k1::Keypair) {
+            use bitcoin::key::TapTweak;
+            let secp = bitcoin::secp256k1::Secp256k1::new();
+            let prev = psbt.inputs[index].witness_utxo.clone().unwrap();
+            let hash = bitcoin::sighash::SighashCache::new(&psbt.unsigned_tx)
+                .taproot_key_spend_signature_hash(
+                    index,
+                    &bitcoin::sighash::Prevouts::One(index, prev),
+                    bitcoin::TapSighashType::SinglePlusAnyoneCanPay,
+                )
+                .unwrap();
+            psbt.inputs[index].tap_key_sig = Some(bitcoin::taproot::Signature {
+                signature: secp.sign_schnorr_no_aux_rand(
+                    &bitcoin::secp256k1::Message::from_digest(hash.to_byte_array()),
+                    &key.tap_tweak(&secp, None).to_keypair(),
+                ),
+                sighash_type: bitcoin::TapSighashType::SinglePlusAnyoneCanPay,
+            });
+            psbt.inputs[index].sighash_type =
+                Some(bitcoin::TapSighashType::SinglePlusAnyoneCanPay.into());
+        }
+
+        /// The deterministic fixture wallet funded with confirmed payment coins
+        /// of the given values, ready for marketplace-shaped PSBTs.
+        fn funded_wallet(values: &[u64]) -> (ZincWallet, Vec<Transaction>) {
+            use bdk_wallet::chain::{BlockId, ConfirmationBlockTime, TxGraph};
+            let mut wallet = crate::builder::WalletBuilder::from_seed(
+                bitcoin::Network::Regtest,
+                crate::builder::Seed64::from_array([42; 64]),
+            )
+            .with_scheme(AddressScheme::Dual)
+            .with_payment_address_type(PaymentAddressType::NativeSegwit)
+            .build()
+            .unwrap();
+            let script = wallet.peek_payment_address(0).unwrap().script_pubkey();
+            let branch = wallet.payment_wallet.as_mut().unwrap();
+            let coins: Vec<Transaction> = values
+                .iter()
+                .enumerate()
+                .map(|(k, value)| Transaction {
+                    version: bitcoin::transaction::Version::TWO,
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: vec![bitcoin::TxIn {
+                        previous_output: OutPoint::new(
+                            bitcoin::Txid::from_byte_array([90 + k as u8; 32]),
+                            0,
+                        ),
+                        ..Default::default()
+                    }],
+                    output: vec![TxOut {
+                        value: Amount::from_sat(*value),
+                        script_pubkey: script.clone(),
+                    }],
+                })
+                .collect();
+            let mut graph = TxGraph::<ConfirmationBlockTime>::default();
+            for tx in &coins {
+                let _ = graph.insert_tx(tx.clone());
+                let _ = graph.insert_anchor(
+                    tx.compute_txid(),
+                    ConfirmationBlockTime {
+                        block_id: BlockId {
+                            height: 100,
+                            hash: bitcoin::BlockHash::all_zeros(),
+                        },
+                        confirmation_time: 1000,
+                    },
+                );
+            }
+            branch
+                .apply_update(bdk_wallet::Update {
+                    tx_update: graph.into(),
+                    chain: Default::default(),
+                    last_active_indices: [(bdk_wallet::KeychainKind::External, 0)]
+                        .into_iter()
+                        .collect(),
+                })
+                .unwrap();
+            ready_utxos(&mut wallet);
+            (wallet, coins)
+        }
+
+        fn spend(tx: &Transaction) -> (bitcoin::TxIn, bitcoin::psbt::Input) {
+            (
+                bitcoin::TxIn {
+                    previous_output: OutPoint::new(tx.compute_txid(), 0),
+                    ..Default::default()
+                },
+                bitcoin::psbt::Input {
+                    witness_utxo: Some(tx.output[0].clone()),
+                    non_witness_utxo: Some(tx.clone()),
+                    ..Default::default()
+                },
+            )
+        }
+
+        /// Assembles a PSBT; `sellers` are (input index, key) pairs to pre-sign.
+        fn assemble(
+            parts: Vec<(bitcoin::TxIn, bitcoin::psbt::Input)>,
+            outputs: Vec<TxOut>,
+            sellers: &[(usize, &bitcoin::secp256k1::Keypair)],
+        ) -> Psbt {
+            let (inputs, records): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+            let mut psbt = Psbt::from_unsigned_tx(Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: inputs,
+                output: outputs,
+            })
+            .unwrap();
+            psbt.inputs = records;
+            for (index, key) in sellers {
+                psbt.inputs[*index].non_witness_utxo = None;
+                sign_seller(&mut psbt, *index, key);
+            }
+            psbt
+        }
+
+        const PADDING: u64 = 600;
+
+        /// The common padded marketplace layout: n+1 small wallet coins merge
+        /// into output 0 so each seller's inscription lands at offset 0 of
+        /// buyer output k; seller k's input pairs with its payment output
+        /// (SINGLE|ANYONECANPAY), and the buyer recreates two padding coins.
+        fn multi_seller_buy(
+            postages: &[u64],
+            price: u64,
+        ) -> (
+            ZincWallet,
+            PsbtSigningEntryV1,
+            Vec<Transaction>,
+            Vec<String>,
+        ) {
+            let n = postages.len();
+            let pay = 100_000;
+            let mut values = vec![PADDING; n + 1];
+            values.push(pay);
+            let (wallet, coins) = funded_wallet(&values);
+            let receive = wallet.peek_taproot_address(0).script_pubkey();
+            let payment = coins[0].output[0].script_pubkey.clone();
+            let sellers: Vec<_> = postages
+                .iter()
+                .enumerate()
+                .map(|(k, value)| seller_parent(60 + k as u8, *value, 1 + k as u8))
+                .collect();
+            let mut parts: Vec<_> = coins[..=n].iter().map(spend).collect();
+            parts.extend(sellers.iter().map(|(tx, _)| spend(tx)));
+            parts.push(spend(&coins[n + 1]));
+            let mut outputs = vec![TxOut {
+                value: Amount::from_sat(PADDING * (n as u64 + 1)),
+                script_pubkey: payment.clone(),
+            }];
+            outputs.extend(postages.iter().map(|value| TxOut {
+                value: Amount::from_sat(*value),
+                script_pubkey: receive.clone(),
+            }));
+            // Each seller receives the price plus the postage it gave up.
+            outputs.extend(sellers.iter().map(|(tx, _)| TxOut {
+                value: tx.output[0].value + Amount::from_sat(price),
+                script_pubkey: tx.output[0].script_pubkey.clone(),
+            }));
+            outputs.extend([PADDING, PADDING].map(|value| TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: payment.clone(),
+            }));
+            let fee = 1_000;
+            let spent: u64 = outputs
+                .iter()
+                .map(|output| output.value.to_sat())
+                .sum::<u64>()
+                + fee;
+            let funded: u64 = values.iter().sum::<u64>() + postages.iter().sum::<u64>();
+            outputs.push(TxOut {
+                value: Amount::from_sat(funded - spent),
+                script_pubkey: payment,
+            });
+            let keys: Vec<_> = sellers
+                .iter()
+                .enumerate()
+                .map(|(k, (_, key))| (n + 1 + k, key))
+                .collect();
+            let psbt = assemble(parts, outputs, &keys);
+            let ids: Vec<String> = (0..n)
+                .map(|k| format!("{}i{}", "ab".repeat(32), 3 + k))
+                .collect();
+            let mut entry = batch_entry("purchase", &psbt, 0, false);
+            entry.options.sign_inputs = Some((0..=n).chain([2 * n + 1]).collect());
+            entry.purchase = Some(PurchaseDeclarationV1 {
+                inscription_ids: ids.clone(),
+                review_id: None,
+            });
+            (
+                wallet,
+                entry,
+                sellers.into_iter().map(|(tx, _)| tx).collect(),
+                ids,
+            )
+        }
+
+        /// Rune listings filled by the buyer: seller k's input pairs with its
+        /// payment output; one runestone sends every listed rune to the
+        /// buyer's Taproot output.
+        fn rune_buy(
+            listings: &[Vec<(&str, &str, u128)>],
+            price: u64,
+        ) -> (ZincWallet, PsbtSigningEntryV1, Vec<Transaction>) {
+            let n = listings.len();
+            let (wallet, coins) = funded_wallet(&[100_000]);
+            let receive = wallet.peek_taproot_address(0).script_pubkey();
+            let payment = coins[0].output[0].script_pubkey.clone();
+            let sellers: Vec<_> = (0..n)
+                .map(|k| seller_parent(70 + k as u8, 546, 3 + k as u8))
+                .collect();
+            let receive_index = n as u32 + 1;
+            let edicts = listings
+                .iter()
+                .flatten()
+                .map(|(rune_id, _, _)| {
+                    let (block, tx) = rune_id.split_once(':').unwrap();
+                    ordinals::Edict {
+                        id: ordinals::RuneId {
+                            block: block.parse().unwrap(),
+                            tx: tx.parse().unwrap(),
+                        },
+                        amount: 0,
+                        output: receive_index,
+                    }
+                })
+                .collect();
+            let mut outputs: Vec<TxOut> = sellers
+                .iter()
+                .map(|(tx, _)| TxOut {
+                    value: tx.output[0].value + Amount::from_sat(price),
+                    script_pubkey: tx.output[0].script_pubkey.clone(),
+                })
+                .collect();
+            outputs.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ordinals::Runestone {
+                    edicts,
+                    ..Default::default()
+                }
+                .encipher(),
+            });
+            outputs.push(TxOut {
+                value: Amount::from_sat(546),
+                script_pubkey: receive,
+            });
+            let fee = 1_000;
+            let spent = price * n as u64 + 546 + fee;
+            outputs.push(TxOut {
+                value: Amount::from_sat(100_000 - spent),
+                script_pubkey: payment,
+            });
+            let mut parts: Vec<_> = sellers.iter().map(|(tx, _)| spend(tx)).collect();
+            parts.push(spend(&coins[0]));
+            let keys: Vec<_> = sellers
+                .iter()
+                .enumerate()
+                .map(|(k, (_, key))| (k, key))
+                .collect();
+            let psbt = assemble(parts, outputs, &keys);
+            let mut entry = batch_entry("rune-buy", &psbt, 0, false);
+            entry.options.sign_inputs = Some(vec![n]);
+            (
+                wallet,
+                entry,
+                sellers.into_iter().map(|(tx, _)| tx).collect(),
+            )
+        }
+
+        fn foreign_assets(foreign: &Transaction, ids: &[(String, u64)]) -> ResolvedAssets {
+            let mut assets = ResolvedAssets::default();
+            let outpoint = OutPoint::new(foreign.compute_txid(), 0);
+            for (id, offset) in ids {
+                assets.inscriptions.push(Inscription {
+                    id: id.clone(),
+                    number: inscription_number(id),
+                    satpoint: Satpoint {
+                        outpoint,
+                        offset: *offset,
+                    },
+                    content_type: Some(inscription_content_type(id).into()),
+                    value: Some(20_000),
+                    content_length: None,
+                    timestamp: None,
+                });
+            }
+            if !ids.is_empty() {
+                assets.protected_outpoints.insert(outpoint);
+            }
+            assets
+        }
+
+        fn resolved_with(
+            capture: PurchaseReviewCapture,
+            foreign: Transaction,
+            assets: ResolvedAssets,
+        ) -> ResolvedPurchaseReview {
+            ResolvedPurchaseReview {
+                capture,
+                foreign_transactions: [(foreign.compute_txid(), foreign)].into_iter().collect(),
+                foreign_assets: assets,
+                observed_at: wasm_now_secs(),
+                sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
+            }
+        }
+
+        fn wallet_json(wallet: &ZincWallet) -> serde_json::Value {
+            serde_json::json!({
+                "taproot": wallet.peek_taproot_address(0).to_string(),
+                "payment": wallet.peek_payment_address(0).map(|address| address.to_string()),
+            })
+        }
+
+        /// Exactly the host's assembly: Core analyses plus the preflight plan.
+        fn prepared(
+            wallet: &mut ZincWallet,
+            entries: Vec<PsbtSigningEntryV1>,
+            analyses: Vec<serde_json::Value>,
+        ) -> Result<serde_json::Value, String> {
+            let mut request = PsbtBatchRequestV1 {
+                version: 1,
+                review: None,
+                entries,
+            };
+            let plan = wallet.preflight_psbt_batch_plan(&request)?;
+            request.review = Some(plan.review_binding());
+            Ok(serde_json::json!({"request": request, "analyses": analyses, "plan": plan}))
+        }
+
+        fn purchase_row(
+            wallet: &mut ZincWallet,
+            mut entry: PsbtSigningEntryV1,
+            foreign: Transaction,
+            ids: &[(String, u64)],
+        ) -> Result<serde_json::Value, String> {
+            let capture = wallet.capture_purchase_review(&entry)?;
+            let review = wallet.apply_purchase_review(resolved_with(
+                capture,
+                foreign,
+                foreign_assets_for(ids),
+            ))?;
+            entry.purchase.as_mut().unwrap().review_id = Some(review.action.review_id.clone());
+            let mut analysis = serde_json::to_value(review.analysis).unwrap();
+            analysis["action_semantics"] = serde_json::to_value(review.action).unwrap();
+            prepared(wallet, vec![entry], vec![analysis])
+        }
+        // The purchase resolver binds assets to the foreign parent captured above.
+        thread_local! {
+            static FOREIGN: std::cell::RefCell<Option<Transaction>> = const { std::cell::RefCell::new(None) };
+        }
+        fn foreign_assets_for(ids: &[(String, u64)]) -> ResolvedAssets {
+            FOREIGN.with(|foreign| foreign_assets(foreign.borrow().as_ref().unwrap(), ids))
+        }
+
+        fn generic_row(
+            wallet: &mut ZincWallet,
+            mut entry: PsbtSigningEntryV1,
+            foreign: Transaction,
+            ids: &[(String, u64)],
+        ) -> Result<serde_json::Value, String> {
+            entry.purchase = None;
+            let capture = wallet.capture_generic_psbt_review(&entry)?;
+            let assets = foreign_assets(&foreign, ids);
+            let review =
+                wallet.apply_generic_psbt_review(resolved_with(capture, foreign, assets))?;
+            let mut analysis = serde_json::to_value(&review.analysis).unwrap();
+            let mut facts = serde_json::to_value(review).unwrap();
+            facts.as_object_mut().unwrap().remove("analysis");
+            analysis["foreign_facts"] = facts;
+            prepared(wallet, vec![entry], vec![analysis])
+        }
+
+        struct OwnWallet {
+            wallet: ZincWallet,
+            first: (OutPoint, TxOut),
+            second: (OutPoint, TxOut),
+        }
+
+        /// A Taproot-only wallet with two 20,000 sat coins and verified assets.
+        fn own_wallet(
+            first_inscription: bool,
+            second_rare: Option<(u64, &str)>,
+            second_runes: bool,
+        ) -> OwnWallet {
+            let runes: &[(bool, &str, &str, u128)] = if second_runes {
+                &[(false, "840000:3", "ZINC•TEST•RUNE", 125_000)]
+            } else {
+                &[]
+            };
+            own_wallet_with(first_inscription, second_rare, runes)
+        }
+
+        /// `runes` are (on the first coin, id, name, amount) holdings.
+        fn own_wallet_with(
+            first_inscription: bool,
+            second_rare: Option<(u64, &str)>,
+            runes: &[(bool, &str, &str, u128)],
+        ) -> OwnWallet {
+            let (mut wallet, psbt, _) = setup_versioned(
+                AddressScheme::Unified,
+                PaymentAddressType::NativeSegwit,
+                bitcoin::transaction::Version::TWO,
+                1_000,
+            );
+            ready_utxos(&mut wallet);
+            let coin = |index: usize| {
+                (
+                    psbt.unsigned_tx.input[index].previous_output,
+                    psbt.inputs[index].witness_utxo.clone().unwrap(),
+                )
+            };
+            let (first, second) = (coin(1), coin(2));
+            let mut inscriptions = Vec::new();
+            let mut protected = std::collections::HashSet::new();
+            if first_inscription {
+                inscriptions.push(Inscription {
+                    id: OWN_INSCRIPTION.into(),
+                    number: inscription_number(OWN_INSCRIPTION),
+                    satpoint: Satpoint {
+                        outpoint: first.0,
+                        offset: 0,
+                    },
+                    content_type: Some("image/png".into()),
+                    value: Some(20_000),
+                    content_length: None,
+                    timestamp: None,
+                });
+                protected.insert(first.0);
+            }
+            let mut rare = std::collections::HashMap::new();
+            if let Some((offset, rarity)) = second_rare {
+                rare.insert(
+                    second.0,
+                    crate::ordinals::client::RareSatSummary {
+                        count: 1,
+                        highest_rarity: rarity.into(),
+                        sats: vec![crate::ordinals::client::RareSatLocation {
+                            number: 1_250_000_000_000_000,
+                            offset,
+                            rarity: rarity.into(),
+                        }],
+                    },
+                );
+                protected.insert(second.0);
+            }
+            let mut outpoint_runes = std::collections::HashMap::new();
+            let mut rune_infos = std::collections::HashMap::new();
+            let mut balances = Vec::new();
+            for (on_first, id, name, amount) in runes {
+                let coin = if *on_first { first.0 } else { second.0 };
+                outpoint_runes
+                    .entry(coin)
+                    .or_insert_with(Vec::new)
+                    .push((id.to_string(), *amount));
+                let symbol = name.chars().next().unwrap().to_string();
+                rune_infos.insert(id.to_string(), serde_json::from_value::<crate::ordinals::types::RuneInfo>(
+                    serde_json::json!({"id":id,"spacedRune":name,"divisibility":2,"symbol":symbol})).unwrap());
+                balances.push(crate::ordinals::types::RuneBalance {
+                    rune: name.to_string(),
+                    amount: amount.to_string(),
+                    divisibility: Some(2),
+                    symbol: Some(symbol),
+                    id: Some(id.to_string()),
+                });
+                protected.insert(coin);
+            }
+            let generation = wallet.chain_state_generation();
+            wallet
+                .apply_complete_verified_ordinals_update_with_rare_sats(
+                    inscriptions,
+                    protected,
+                    balances,
+                    rare,
+                    outpoint_runes,
+                    rune_infos,
+                    [first.0, second.0].into_iter().collect(),
+                    generation,
+                )
+                .unwrap();
+            OwnWallet {
+                wallet,
+                first,
+                second,
+            }
+        }
+
+        fn external_taproot() -> ScriptBuf {
+            let secp = bitcoin::secp256k1::Secp256k1::new();
+            let key = bitcoin::secp256k1::Keypair::from_secret_key(
+                &secp,
+                &bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(),
+            );
+            ScriptBuf::new_p2tr(&secp, key.x_only_public_key().0, None)
+        }
+        fn external_segwit() -> ScriptBuf {
+            let secp = bitcoin::secp256k1::Secp256k1::new();
+            let key = bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).unwrap();
+            ScriptBuf::new_p2wpkh(
+                &bitcoin::CompressedPublicKey(key.public_key(&secp)).wpubkey_hash(),
+            )
+        }
+        fn op_return() -> ScriptBuf {
+            bitcoin::script::Builder::new()
+                .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+                .into_script()
+        }
+
+        fn own_entry(
+            id: &str,
+            own: &OwnWallet,
+            coins: &[&(OutPoint, TxOut)],
+            outputs: Vec<TxOut>,
+            mode: Option<u32>,
+        ) -> PsbtSigningEntryV1 {
+            let mut psbt = Psbt::from_unsigned_tx(Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: coins
+                    .iter()
+                    .map(|(outpoint, _)| bitcoin::TxIn {
+                        previous_output: *outpoint,
+                        ..Default::default()
+                    })
+                    .collect(),
+                output: outputs,
+            })
+            .unwrap();
+            for (input, (_, txout)) in psbt.inputs.iter_mut().zip(coins) {
+                input.witness_utxo = Some(txout.clone());
+                input.sighash_type = mode.map(bitcoin::psbt::PsbtSighashType::from_u32);
+            }
+            let _ = own;
+            let mut entry = batch_entry(id, &psbt, 0, false);
+            entry.options = SignOptions {
+                signing_addresses: None,
+                sign_inputs: Some((0..coins.len()).collect()),
+                sighash: None,
+                finalize: false,
+            };
+            entry
+        }
+
+        fn own_row(
+            own: &mut OwnWallet,
+            entries: Vec<PsbtSigningEntryV1>,
+        ) -> Result<serde_json::Value, String> {
+            let analyses = entries
+                .iter()
+                .map(|entry| {
+                    own.wallet
+                        .analyze_psbt(&entry.psbt)
+                        .map(|json| serde_json::from_str::<serde_json::Value>(&json).unwrap())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            prepared(&mut own.wallet, entries, analyses)
+        }
+
+        fn out(value: u64, script: ScriptBuf) -> TxOut {
+            TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: script,
+            }
+        }
+
+        async fn blocked_marker(case: &str) -> (serde_json::Value, serde_json::Value, String) {
+            let (mut wallet, mut entry, foreign) = generic_fixture(AddressScheme::Dual);
+            entry.purchase = None;
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+            let outpoint = OutPoint::new(foreign.compute_txid(), 0);
+            let id = format!("{}i0", "ab".repeat(32));
+            server
+                .mock("GET", "/blocks/tip/height")
+                .with_body("100")
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/blockheight")
+                .with_body(if case == "indexer-lag" { "99" } else { "100" })
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/block-height/0")
+                .with_body(
+                    bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                        .block_hash()
+                        .to_string(),
+                )
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/block-height/100")
+                .with_body("00".repeat(32))
+                .create_async()
+                .await;
+            server
+                .mock(
+                    "GET",
+                    format!("/tx/{}/raw", foreign.compute_txid()).as_str(),
+                )
+                .with_status(if case == "parent-missing" { 404 } else { 200 })
+                .with_body(bitcoin::consensus::serialize(&foreign))
+                .create_async()
+                .await;
+            server.mock("GET", format!("/tx/{}/status", foreign.compute_txid()).as_str())
+                .with_body(serde_json::json!({"confirmed": case != "unconfirmed", "block_height": 100, "block_hash": "00".repeat(32), "block_time": 1}).to_string())
+                .create_async().await;
+            server
+                .mock(
+                    "GET",
+                    format!("/tx/{}/outspend/0", foreign.compute_txid()).as_str(),
+                )
+                .with_body(serde_json::json!({"spent": case == "spent"}).to_string())
+                .create_async()
+                .await;
+            server.mock("POST", "/outputs").with_body(serde_json::json!([{"indexed":true,"outpoint":outpoint.to_string(),"transaction":outpoint.txid.to_string(),"value":20_000,"sat_ranges":[[10,20010]],"address":bitcoin::Address::from_script(&foreign.output[0].script_pubkey,bitcoin::Network::Regtest).unwrap().to_string(),"inscriptions":[id],"runes":{}}]).to_string()).create_async().await;
+            server.mock("GET", format!("/inscription/{id}").as_str()).with_body(serde_json::json!({"id":id,"number":1,"satpoint":format!("{}:0:0",outpoint.txid),"content_type":"image/png","value":20_000}).to_string()).create_async().await;
+            let error = capture
+                .resolve(
+                    &crate::ordinals::OrdClient::new(server.url()),
+                    &server.url(),
+                )
+                .await
+                .err()
+                .expect("blocked scenario");
+            let request = PsbtBatchRequestV1 {
+                version: 1,
+                review: None,
+                entries: vec![entry],
+            };
+            (
+                serde_json::to_value(&request).unwrap(),
+                wallet_json(&wallet),
+                error,
+            )
+        }
+
+        #[tokio::test]
+        #[ignore = "Explicit review gallery export; fresh output path required"]
+        async fn export_review_gallery_scenarios() {
+            let output =
+                std::env::var("ZINC_REVIEW_GALLERY_OUTPUT").expect("fresh output path required");
+            let mut rows: Vec<serde_json::Value> = Vec::new();
+            let mut push = |id: &str,
+                            group: &str,
+                            title: &str,
+                            wallet: serde_json::Value,
+                            result: Result<serde_json::Value, String>,
+                            request: Option<serde_json::Value>| {
+                let row = match result {
+                    Ok(prepared) => {
+                        serde_json::json!({"id": id, "group": group, "title": title, "wallet": wallet, "outcome": "ready", "prepared": prepared})
+                    }
+                    Err(error) => {
+                        serde_json::json!({"id": id, "group": group, "title": title, "wallet": wallet, "outcome": if error.starts_with("REVIEW_BLOCKED_V1:") {"blocked"} else {"refused"}, "error": error, "request": request})
+                    }
+                };
+                eprintln!("{id}: {}", row["outcome"]);
+                rows.push(row);
+            };
+            let ab = |i: u32| format!("{}i{i}", "ab".repeat(32));
+
+            // Purchases with the declared-purchase resolver.
+            for (id, title, scheme, payment) in [
+                (
+                    "buy-taproot",
+                    "Buy one inscription · Taproot-only wallet",
+                    AddressScheme::Unified,
+                    PaymentAddressType::NativeSegwit,
+                ),
+                (
+                    "buy-native",
+                    "Buy one inscription · Native SegWit payments",
+                    AddressScheme::Dual,
+                    PaymentAddressType::NativeSegwit,
+                ),
+                (
+                    "buy-nested",
+                    "Buy one inscription · Nested SegWit payments",
+                    AddressScheme::Dual,
+                    PaymentAddressType::NestedSegwit,
+                ),
+            ] {
+                // The buyer pays 10,000 sats more to the seller from their change.
+                let (mut wallet, entry, foreign) = buy_fixture(scheme, payment, 1, |psbt, _| {
+                    psbt.unsigned_tx.output[1].value = Amount::from_sat(29_000);
+                    psbt.unsigned_tx.output[2].value = Amount::from_sat(10_000);
+                });
+                FOREIGN.with(|slot| *slot.borrow_mut() = Some(foreign.clone()));
+                let wallet_info = wallet_json(&wallet);
+                let request = serde_json::to_value(PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![entry.clone()],
+                })
+                .ok();
+                let result = purchase_row(&mut wallet, entry, foreign, &[(ab(0), 0)]);
+                push(id, "Buy", title, wallet_info, result, request);
+            }
+            {
+                let (mut wallet, entry, foreign) = buy_fixture(
+                    AddressScheme::Dual,
+                    PaymentAddressType::NativeSegwit,
+                    3,
+                    |psbt, _| {
+                        psbt.unsigned_tx.output[1].value = Amount::from_sat(29_000);
+                        psbt.unsigned_tx.output[2].value = Amount::from_sat(10_000);
+                    },
+                );
+                FOREIGN.with(|slot| *slot.borrow_mut() = Some(foreign.clone()));
+                let wallet_info = wallet_json(&wallet);
+                let request = serde_json::to_value(PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![entry.clone()],
+                })
+                .ok();
+                let result = purchase_row(
+                    &mut wallet,
+                    entry,
+                    foreign,
+                    &[(ab(0), 0), (ab(1), 600), (ab(2), 1_200)],
+                );
+                push(
+                    "buy-three",
+                    "Buy",
+                    "Buy three inscriptions on one UTXO",
+                    wallet_info,
+                    result,
+                    request,
+                );
+            }
+            {
+                // Buyer adds 10,000 sats of their own postage to the bought output.
+                let (mut wallet, entry, foreign) = buy_fixture(
+                    AddressScheme::Dual,
+                    PaymentAddressType::NativeSegwit,
+                    1,
+                    |psbt, _| {
+                        psbt.unsigned_tx.output[0].value = Amount::from_sat(30_000);
+                        psbt.unsigned_tx.output[2].value = Amount::from_sat(10_000);
+                    },
+                );
+                FOREIGN.with(|slot| *slot.borrow_mut() = Some(foreign.clone()));
+                let wallet_info = wallet_json(&wallet);
+                let request = serde_json::to_value(PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![entry.clone()],
+                })
+                .ok();
+                let result = purchase_row(&mut wallet, entry, foreign, &[(ab(0), 0)]);
+                push(
+                    "buy-padded",
+                    "Buy",
+                    "Buy with extra postage from you",
+                    wallet_info,
+                    result,
+                    request,
+                );
+            }
+            {
+                // Five inscriptions on one seller UTXO, each delivered to its own output.
+                let (mut wallet, entry, foreign) = buy_fixture(
+                    AddressScheme::Dual,
+                    PaymentAddressType::NativeSegwit,
+                    5,
+                    |psbt, wallet| {
+                        let receive = wallet.peek_taproot_address(0).script_pubkey();
+                        let seller = psbt.unsigned_tx.output[1].clone();
+                        let change = psbt.unsigned_tx.output[2].clone();
+                        let mut outputs: Vec<TxOut> = (0..5)
+                            .map(|_| TxOut {
+                                value: Amount::from_sat(4_000),
+                                script_pubkey: receive.clone(),
+                            })
+                            .collect();
+                        outputs.push(seller);
+                        outputs.push(change);
+                        psbt.unsigned_tx.output = outputs;
+                    },
+                );
+                FOREIGN.with(|slot| *slot.borrow_mut() = Some(foreign.clone()));
+                let wallet_info = wallet_json(&wallet);
+                let request = serde_json::to_value(PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![entry.clone()],
+                })
+                .ok();
+                let ids: Vec<(String, u64)> =
+                    (0..5).map(|i| (ab(i), u64::from(i) * 4_000)).collect();
+                let result = purchase_row(&mut wallet, entry, foreign, &ids);
+                push(
+                    "buy-five-outputs",
+                    "Buy",
+                    "Buy five inscriptions, one output each",
+                    wallet_info,
+                    result,
+                    request,
+                );
+            }
+            {
+                // The seller's UTXO carries a second inscription the site did not declare.
+                let (mut wallet, entry, foreign) = buy_fixture(
+                    AddressScheme::Dual,
+                    PaymentAddressType::NativeSegwit,
+                    1,
+                    |_, _| {},
+                );
+                FOREIGN.with(|slot| *slot.borrow_mut() = Some(foreign.clone()));
+                let wallet_info = wallet_json(&wallet);
+                let request = serde_json::to_value(PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![entry.clone()],
+                })
+                .ok();
+                let result =
+                    purchase_row(&mut wallet, entry, foreign, &[(ab(0), 0), (ab(9), 5_000)]);
+                push(
+                    "buy-undeclared",
+                    "Buy",
+                    "Buy where the UTXO holds an undeclared extra",
+                    wallet_info,
+                    result,
+                    request,
+                );
+            }
+
+            // Realistic marketplace buys: clean postage, several sellers, runes.
+            for (id, title, postages) in [
+                (
+                    "buy-clean",
+                    "Buy one inscription · 10,000 sats postage",
+                    vec![10_000u64],
+                ),
+                (
+                    "buy-two-sellers",
+                    "Buy two inscriptions from two sellers",
+                    vec![10_000, 10_000],
+                ),
+            ] {
+                let (mut wallet, entry, parents, ids) = multi_seller_buy(&postages, 15_000);
+                let wallet_info = wallet_json(&wallet);
+                let request = serde_json::to_value(PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![entry.clone()],
+                })
+                .ok();
+                let result = (|| {
+                    let mut entry = entry;
+                    let capture = wallet.capture_purchase_review(&entry)?;
+                    let mut assets = ResolvedAssets::default();
+                    for (parent, inscription) in parents.iter().zip(&ids) {
+                        let outpoint = OutPoint::new(parent.compute_txid(), 0);
+                        assets.inscriptions.push(Inscription {
+                            id: inscription.clone(),
+                            number: inscription_number(inscription),
+                            satpoint: Satpoint {
+                                outpoint,
+                                offset: 0,
+                            },
+                            content_type: Some(inscription_content_type(inscription).into()),
+                            value: Some(parent.output[0].value.to_sat()),
+                            content_length: None,
+                            timestamp: None,
+                        });
+                        assets.protected_outpoints.insert(outpoint);
+                    }
+                    let review = wallet.apply_purchase_review(ResolvedPurchaseReview {
+                        capture,
+                        foreign_transactions: parents
+                            .iter()
+                            .map(|tx| (tx.compute_txid(), tx.clone()))
+                            .collect(),
+                        foreign_assets: assets,
+                        observed_at: wasm_now_secs(),
+                        sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
+                    })?;
+                    entry.purchase.as_mut().unwrap().review_id =
+                        Some(review.action.review_id.clone());
+                    let mut analysis = serde_json::to_value(review.analysis).unwrap();
+                    analysis["action_semantics"] = serde_json::to_value(review.action).unwrap();
+                    prepared(&mut wallet, vec![entry], vec![analysis])
+                })();
+                push(id, "Buy", title, wallet_info, result, request);
+            }
+            let first_rune = ("840000:3", "ZINC•TEST•RUNE", 125_000u128);
+            let second_rune = ("840001:7", "SECOND•TEST•RUNE", 9_000u128);
+            for (id, title, listings) in [
+                ("buy-rune", "Buy a rune listing", vec![vec![first_rune]]),
+                (
+                    "buy-two-runes",
+                    "Buy two rune listings",
+                    vec![vec![first_rune], vec![second_rune]],
+                ),
+            ] {
+                let (mut wallet, entry, parents) = rune_buy(&listings, 15_000);
+                let wallet_info = wallet_json(&wallet);
+                let request = serde_json::to_value(PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![entry.clone()],
+                })
+                .ok();
+                let result = (|| {
+                    let capture = wallet.capture_generic_psbt_review(&entry)?;
+                    let mut assets = ResolvedAssets::default();
+                    for (parent, runes) in parents.iter().zip(&listings) {
+                        let outpoint = OutPoint::new(parent.compute_txid(), 0);
+                        assets.protected_outpoints.insert(outpoint);
+                        assets.outpoint_runes.insert(
+                            outpoint,
+                            runes
+                                .iter()
+                                .map(|(rune_id, _, amount)| (rune_id.to_string(), *amount))
+                                .collect(),
+                        );
+                        for (rune_id, name, _) in runes {
+                            assets.rune_infos.insert(rune_id.to_string(), serde_json::from_value::<crate::ordinals::types::RuneInfo>(
+                                serde_json::json!({"id": rune_id, "spacedRune": name, "divisibility": 2, "symbol": "R"})).unwrap());
+                        }
+                    }
+                    let review = wallet.apply_generic_psbt_review(ResolvedPurchaseReview {
+                        capture,
+                        foreign_transactions: parents
+                            .iter()
+                            .map(|tx| (tx.compute_txid(), tx.clone()))
+                            .collect(),
+                        foreign_assets: assets,
+                        observed_at: wasm_now_secs(),
+                        sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
+                    })?;
+                    let mut analysis = serde_json::to_value(&review.analysis).unwrap();
+                    let mut facts = serde_json::to_value(review).unwrap();
+                    facts.as_object_mut().unwrap().remove("analysis");
+                    analysis["foreign_facts"] = facts;
+                    prepared(&mut wallet, vec![entry], vec![analysis])
+                })();
+                push(id, "Buy", title, wallet_info, result, request);
+            }
+
+            // Undeclared site PSBTs with foreign inputs (generic resolver).
+            for (id, title, mode, inscription) in [
+                (
+                    "incoming-acp",
+                    "Receive an inscription · seller signed SINGLE|ACP",
+                    131u32,
+                    true,
+                ),
+                (
+                    "incoming-all",
+                    "Receive an inscription · seller signed ALL",
+                    1,
+                    true,
+                ),
+                (
+                    "cardinal-swap",
+                    "Combine with another party's plain bitcoin",
+                    131,
+                    false,
+                ),
+                (
+                    "incoming-none",
+                    "Receive an inscription · seller signed NONE|ACP",
+                    130,
+                    true,
+                ),
+            ] {
+                let (mut wallet, mut entry, foreign) = buy_fixture(
+                    AddressScheme::Dual,
+                    PaymentAddressType::NativeSegwit,
+                    1,
+                    |_, _| {},
+                );
+                let mut psbt = decode(&entry.psbt);
+                psbt.inputs[0].sighash_type = Some(bitcoin::psbt::PsbtSighashType::from_u32(mode));
+                resign_foreign(&mut psbt, &foreign);
+                entry.psbt = encode(&psbt);
+                let wallet_info = wallet_json(&wallet);
+                let request = serde_json::to_value(PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: vec![entry.clone()],
+                })
+                .ok();
+                let result = generic_row(
+                    &mut wallet,
+                    entry,
+                    foreign,
+                    &if inscription {
+                        vec![(ab(0), 0)]
+                    } else {
+                        vec![]
+                    },
+                );
+                push(id, "Site request", title, wallet_info, result, request);
+            }
+
+            // The actual resolver against configured backends returning stale or missing evidence.
+            for (case, id, title) in [
+                (
+                    "unconfirmed",
+                    "blocked-unconfirmed",
+                    "Seller's parent transaction is unconfirmed",
+                ),
+                ("spent", "blocked-spent", "Seller's coin was already spent"),
+                (
+                    "indexer-lag",
+                    "blocked-indexer",
+                    "Asset index is behind the chain",
+                ),
+                (
+                    "parent-missing",
+                    "blocked-missing",
+                    "Parent transaction unavailable",
+                ),
+            ] {
+                let (request, wallet_info, error) = blocked_marker(case).await;
+                push(id, "Blocked", title, wallet_info, Err(error), Some(request));
+            }
+
+            // Wallet-only transactions through analyzePsbt (no foreign inputs).
+            // Zinc accounts receive and take change at their one Taproot address.
+            let taproot_change =
+                |own: &OwnWallet| own.wallet.peek_taproot_address(0).script_pubkey();
+            type OwnCaseFactory = Box<dyn Fn() -> (OwnWallet, Vec<PsbtSigningEntryV1>)>;
+            let own_cases: Vec<(&str, &str, OwnCaseFactory)> = vec![
+                (
+                    "send-inscription",
+                    "Send your inscription",
+                    Box::new(move || {
+                        let own = own_wallet(true, None, false);
+                        let entry = own_entry(
+                            "send",
+                            &own,
+                            &[&own.first, &own.second],
+                            vec![
+                                out(20_000, external_taproot()),
+                                out(19_000, taproot_change(&own)),
+                            ],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "burn-inscription",
+                    "Inscription routed to OP_RETURN",
+                    Box::new(move || {
+                        let own = own_wallet(true, None, false);
+                        let entry = own_entry(
+                            "burn",
+                            &own,
+                            &[&own.first],
+                            vec![out(546, op_return()), out(18_454, taproot_change(&own))],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "non-taproot",
+                    "Send your inscription to a SegWit address",
+                    Box::new(move || {
+                        let own = own_wallet(true, None, false);
+                        let entry = own_entry(
+                            "segwit",
+                            &own,
+                            &[&own.first, &own.second],
+                            vec![
+                                out(20_000, external_segwit()),
+                                out(19_000, taproot_change(&own)),
+                            ],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "merge-postage",
+                    "Merge your inscription into a large output",
+                    Box::new(move || {
+                        let own = own_wallet(true, None, false);
+                        let entry = own_entry(
+                            "merge",
+                            &own,
+                            &[&own.first, &own.second],
+                            vec![out(39_000, external_taproot())],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "dust-output",
+                    "Payment with a dust output",
+                    Box::new(move || {
+                        let own = own_wallet(false, None, false);
+                        let entry = own_entry(
+                            "dust",
+                            &own,
+                            &[&own.second],
+                            vec![
+                                out(100, external_taproot()),
+                                out(18_900, taproot_change(&own)),
+                            ],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "high-fee",
+                    "Payment with a very high fee",
+                    Box::new(move || {
+                        let own = own_wallet(false, None, false);
+                        let entry = own_entry(
+                            "fee",
+                            &own,
+                            &[&own.second],
+                            vec![out(5_000, external_taproot())],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "rare-sat-out",
+                    "Your uncommon sat goes to another wallet",
+                    Box::new(move || {
+                        let own = own_wallet(false, Some((0, "uncommon")), false);
+                        let entry = own_entry(
+                            "rare",
+                            &own,
+                            &[&own.second],
+                            vec![
+                                out(1_000, external_taproot()),
+                                out(18_000, taproot_change(&own)),
+                            ],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "rare-sat-fee",
+                    "Your uncommon sat paid as fee",
+                    Box::new(move || {
+                        let own = own_wallet(false, Some((19_900, "uncommon")), false);
+                        let entry = own_entry(
+                            "rarefee",
+                            &own,
+                            &[&own.second],
+                            vec![out(19_000, external_taproot())],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "rune-default-own",
+                    "Runes without a runestone · default to you",
+                    Box::new(move || {
+                        let own = own_wallet(false, None, true);
+                        let entry = own_entry(
+                            "runeown",
+                            &own,
+                            &[&own.second, &own.first],
+                            vec![
+                                out(20_000, taproot_change(&own)),
+                                out(19_000, external_taproot()),
+                            ],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "rune-default-external",
+                    "Runes without a runestone · default to another wallet",
+                    Box::new(move || {
+                        let own = own_wallet(false, None, true);
+                        let entry = own_entry(
+                            "runeext",
+                            &own,
+                            &[&own.second, &own.first],
+                            vec![
+                                out(20_000, external_taproot()),
+                                out(19_000, taproot_change(&own)),
+                            ],
+                            None,
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                // A rune listing: the seller signs SINGLE|ANYONECANPAY over the
+                // rune coin, paired with its payout; the buyer completes it later.
+                (
+                    "list-rune",
+                    "List a rune",
+                    Box::new(move || {
+                        let own = own_wallet_with(
+                            false,
+                            None,
+                            &[(false, "840000:3", "ZINC•TEST•RUNE", 125_000)],
+                        );
+                        let entry = own_entry(
+                            "listrune",
+                            &own,
+                            &[&own.second],
+                            vec![out(35_000, taproot_change(&own))],
+                            Some(131),
+                        );
+                        (own, vec![entry])
+                    }),
+                ),
+                (
+                    "list-two-runes",
+                    "List two runes · one PSBT each",
+                    Box::new(move || {
+                        let own = own_wallet_with(
+                            false,
+                            None,
+                            &[
+                                (false, "840000:3", "ZINC•TEST•RUNE", 125_000),
+                                (true, "840001:7", "SECOND•TEST•RUNE", 9_000),
+                            ],
+                        );
+                        let first = own_entry(
+                            "listrune1",
+                            &own,
+                            &[&own.second],
+                            vec![out(35_000, taproot_change(&own))],
+                            Some(131),
+                        );
+                        let second = own_entry(
+                            "listrune2",
+                            &own,
+                            &[&own.first],
+                            vec![out(30_000, taproot_change(&own))],
+                            Some(131),
+                        );
+                        (own, vec![first, second])
+                    }),
+                ),
+                (
+                    "batch-mixed",
+                    "Batch: send inscription + very high fee payment",
+                    Box::new(move || {
+                        let own = own_wallet(true, None, false);
+                        let send = own_entry(
+                            "send",
+                            &own,
+                            &[&own.first],
+                            vec![out(19_500, external_taproot())],
+                            None,
+                        );
+                        let fee = own_entry(
+                            "fee",
+                            &own,
+                            &[&own.second],
+                            vec![out(5_000, external_taproot())],
+                            None,
+                        );
+                        (own, vec![send, fee])
+                    }),
+                ),
+            ];
+            for (id, title, build) in own_cases {
+                let (mut own, entries) = build();
+                let wallet_info = wallet_json(&own.wallet);
+                let request = serde_json::to_value(PsbtBatchRequestV1 {
+                    version: 1,
+                    review: None,
+                    entries: entries.clone(),
+                })
+                .ok();
+                let result = own_row(&mut own, entries);
+                push(id, "Your wallet", title, wallet_info, result, request);
+            }
+
+            // Record what the stand-in indexer reports for each inscription, so
+            // hosts resolve numbers through their normal indexer lookup.
+            for row in &mut rows {
+                let mut numbers = serde_json::Map::new();
+                for analysis in row["prepared"]["analyses"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    for side in ["inputs", "outputs"] {
+                        for item in analysis[side].as_array().cloned().unwrap_or_default() {
+                            for id in item["inscriptions"].as_array().cloned().unwrap_or_default() {
+                                let id = id.as_str().unwrap().to_string();
+                                numbers.insert(id.clone(), inscription_number(&id).into());
+                            }
+                        }
+                    }
+                }
+                row["inscriptionInfo"] = numbers
+                    .iter()
+                    .map(|(id, number)| (id.clone(), serde_json::json!({"number": number, "contentType": inscription_content_type(id)})))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+            }
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)
+                .unwrap();
+            file.write_all(serde_json::to_string_pretty(&rows).unwrap().as_bytes())
+                .unwrap();
+        }
+    }
 }
