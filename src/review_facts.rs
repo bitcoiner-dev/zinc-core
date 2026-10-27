@@ -365,12 +365,14 @@ pub(crate) fn derive_review_facts(
     }
     let selected: HashSet<_> = operations.iter().map(|o| o.input_index).collect();
     // A wallet Taproot ALL/DEFAULT signature commits to every input, every
-    // prevout amount and script, and every output (BIP341). When the wallet's
-    // signatures as a whole cannot be reused elsewhere (all ALL/DEFAULT, or a
-    // constrained sale whose scripts also demand that ALL signature), nothing
-    // another signer does later can change what the wallet approved: it can
-    // only decline to sign.
-    let wallet_commits_all = (selected_all || constrained_sale)
+    // prevout amount and script, and every output (BIP341). In a constrained
+    // sale (exact transaction, or scripts that also demand that ALL signature)
+    // the wallet's signatures cannot be reused elsewhere, so nothing another
+    // signer does later can change what the wallet approved: it can only
+    // decline to sign. Deliberately limited to constrained sales, whose payout
+    // and contribution are separately verified; generic PSBTs keep the binding
+    // requirement until that wider rule is reviewed.
+    let wallet_commits_all = constrained_sale
         && operations.iter().any(|o| {
             [0, 1].contains(&o.sighash)
                 && psbt
@@ -970,6 +972,71 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == FindingCode::ZeroFee));
+    }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn large_postage_flags_merges_not_a_whole_coin_moving() {
+        use bitcoin::hashes::Hash;
+        use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+        let taproot = ScriptBuf::from_bytes([vec![0x51, 0x20], vec![7; 32]].concat());
+        let coin = |tag: u8, sats: u64| {
+            (
+                TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([tag; 32]), 0),
+                    ..Default::default()
+                },
+                TxOut {
+                    value: Amount::from_sat(sats),
+                    script_pubkey: taproot.clone(),
+                },
+            )
+        };
+        let id = format!("{}i0", "ab".repeat(32));
+        // (inscription coin sats, offset in coin, other coin sats, outputs)
+        let cases: [(u64, u64, u64, Vec<u64>, bool); 6] = [
+            (20_000, 0, 20_000, vec![20_000, 19_000], false), // whole coin moves
+            (20_000, 7, 20_000, vec![20_000, 19_000], false), // same coin, inner offset
+            (20_000, 0, 20_000, vec![30_000, 9_000], true),   // merged with other sats
+            (10_000, 0, 20_000, vec![10_000, 19_000], false), // small postage
+            (10_000, 0, 20_000, vec![12_000, 17_000], true),  // grew past 10k
+            (20_000, 0, 20_000, vec![5_000, 15_000, 19_000], false), // split smaller
+        ];
+        for (sats, offset, other, outputs, large) in cases {
+            let parts = [coin(1, sats), coin(2, other)];
+            let mut psbt = Psbt::from_unsigned_tx(Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: parts.iter().map(|(i, _)| i.clone()).collect(),
+                output: outputs
+                    .iter()
+                    .map(|v| TxOut {
+                        value: Amount::from_sat(*v),
+                        script_pubkey: taproot.clone(),
+                    })
+                    .collect(),
+            })
+            .unwrap();
+            for (input, (_, prevout)) in psbt.inputs.iter_mut().zip(&parts) {
+                input.witness_utxo = Some(prevout.clone());
+            }
+            let known = [(
+                (parts[0].0.previous_output.txid, 0),
+                vec![(id.clone(), offset)],
+            )]
+            .into_iter()
+            .collect();
+            let analysis =
+                crate::ordinals::shield::analyze_psbt(&psbt, &known, bitcoin::Network::Bitcoin)
+                    .unwrap();
+            assert_eq!(
+                analysis
+                    .findings
+                    .iter()
+                    .any(|f| f.code == FindingCode::LargePostage),
+                large,
+                "{sats} @ {offset} -> {outputs:?}"
+            );
+        }
     }
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]

@@ -2450,6 +2450,13 @@ fn listing_committed_by_wallet_all_signature_needs_no_buyer_binding() {
             !constrained
         );
     }
+    // Outside a constrained sale the same whole-transaction signature does not
+    // yet stand in for the buyer's binding.
+    let facts = derive(&entry.operations, false);
+    assert_eq!(facts.level, WarningLevel::Warn);
+    assert!(facts
+        .reasons
+        .contains(&ReviewReasonV1::new(R::UnboundInput, Some(1))));
     // A non-Taproot ALL signature does not commit to other prevout amounts.
     let mut ecdsa = psbt.clone();
     ecdsa.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey =

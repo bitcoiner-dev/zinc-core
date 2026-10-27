@@ -88,10 +88,10 @@ unverified assets, unknown values, a missing input and a cenotaph.
 **Change.** `unselected_bound` now also accepts an input when the wallet's own
 signatures commit to the whole transaction (`wallet_commits_all`):
 
-- at least one selected operation is ALL/DEFAULT on a **Taproot** prevout; and
-- either every selected operation is ALL/DEFAULT, or this is a constrained sale
-  (`exact-transaction` or `mandatory-same-input-all-signature`, whose scripts
-  demand that ALL signature on the same input).
+- this is a constrained sale (`exact-transaction`, or
+  `mandatory-same-input-all-signature`, whose scripts demand that ALL
+  signature on the same input); and
+- at least one selected operation is ALL/DEFAULT on a **Taproot** prevout.
 
 `list-one` and `list-two` become `Safe` (not informational): the review is
 clean, but it is not a routine incoming flow.
@@ -107,19 +107,20 @@ to the signed input's own amount. A false amount on an earlier foreign input
 would shift absolute sat offsets, and so where the wallet's inscription lands,
 without invalidating the signature.
 
-This also applies outside sales: a generic PSBT with an unsigned foreign input
-and wallet Taproot ALL signatures can now rate Safe when it has no findings.
-That matches the existing policy for the same transaction with that input
-removed: the wallet's commitment, and therefore its exposure, is the same.
-**Reviewer decision:** if this should stay sale-only, gate `wallet_commits_all`
-on `constrained_sale`. That is a one-line change, and the sale gallery result
-is the same either way.
+**Decision (2026-10-27): sale-only.** The same argument holds for generic
+PSBTs (the wallet's exposure equals that of the transaction without the
+unsigned input), and widening would give an attacker nothing new. It stays
+limited to constrained sales anyway, whose payout and cardinal contribution
+are verified separately, until the wider rule gets its own review. Note for
+that review: the bound path does not check whether the wallet's own
+inscriptions leave, so an outgoing send with no findings already rates Safe.
 
 **Tests.** `listing_committed_by_wallet_all_signature_needs_no_buyer_binding`
 runs the real sale review and plan and asserts Safe. It then checks that
 SINGLE|ACP-only wallet signatures name `unbound_input` for input 1 (with and
-without sale constraints), and that a non-Taproot prevout keeps the input
-unbound.
+without sale constraints), that the same whole-transaction signature outside a
+constrained sale still names it, and that a non-Taproot prevout keeps the
+input unbound.
 
 ## 3. Typed reasons for every Warn: **accept** (prototyped)
 
@@ -239,10 +240,34 @@ the item 1 end-to-end test, which asserts names on the inputs and outputs.
 
 ---
 
+## 7. Large postage on a coin moving whole: **accept** (prototyped)
+
+**Change.** `large_postage` (outputs over 10,000 sats) now fires only when the
+output is not exactly the inscription's source coin. An output with the
+source coin's value and the inscription at the same offset spans precisely
+the source coin's sats. Before, sending an inscription that sits on a
+20,000-sat coin, unchanged, raised a caution and hold-to-sign.
+
+**Safety reasoning.** The check exists to catch burial: an inscription merged
+into a large output alongside other sats. An output that is exactly the
+source coin merged nothing. Growth from other inputs, an inscription that
+shifts within its output, and outputs that grow past 10,000 sats are all
+still flagged, and `postage_changed` is unchanged.
+
+**Effect.** Incoming buys of 20,000-sat coins lose their informational
+`large_postage` finding. `send-inscription` now carries only
+`wallet_assets_move`. The shared `typed-review-v1.json` vectors store
+analyses that include `large_postage` and still recompute identically, but
+they no longer match fresh Core output for those rows.
+
+**Tests.** `large_postage_flags_merges_not_a_whole_coin_moving` covers a whole
+coin, an inner offset, a merge, small postage, growth past 10,000 and a split.
+
 ## Reviewer checklist
 
 - [ ] Item 1: the rune routine conditions are sufficient (indexer trust equal to inscription buys).
-- [ ] Item 2: the Taproot-only commit-all argument; keep it general or gate it to sales.
+- [ ] Item 2: the Taproot-only commit-all argument (now limited to constrained sales).
+- [ ] Item 7: the same-coin exemption for `large_postage`.
 - [ ] Item 3: the reason code set and names; the host parser and copy.
 - [ ] Items 4 and 5: agree to defer, with item 4's declaration-gated design as the base.
 - [ ] After merge: rebuild the app's WASM package through the app repo's `BUILDING.md` (no hand edits) and refresh its gallery fixtures.
