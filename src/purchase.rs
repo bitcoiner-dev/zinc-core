@@ -4573,7 +4573,7 @@ mod tests {
                         a.rune_actions
                             .as_mut()
                             .unwrap()
-                            .default_transfer_without_runestone = true
+                            .default_transfer_without_runestone = true;
                     },
                     Some(R::IncomingAssetsUnverified),
                 ),
@@ -4583,7 +4583,7 @@ mod tests {
                         a.rune_actions.as_mut().unwrap().mint = Some(RuneMintSummary {
                             rune_id: "840000:3".into(),
                             amount: Some("1".into()),
-                        })
+                        });
                     },
                     Some(R::AssetCreation),
                 ),
@@ -4591,7 +4591,7 @@ mod tests {
                     "etching",
                     |a| {
                         a.rune_actions.as_mut().unwrap().etching =
-                            Some(RuneEtchingSummary::default())
+                            Some(RuneEtchingSummary::default());
                     },
                     Some(R::AssetCreation),
                 ),
