@@ -4345,6 +4345,7 @@ mod tests {
             }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         async fn blocked_marker(case: &str) -> (serde_json::Value, serde_json::Value, String) {
             let (mut wallet, mut entry, foreign) = generic_fixture(AddressScheme::Dual);
             entry.purchase = None;
@@ -4450,7 +4451,8 @@ mod tests {
             ))
         }
 
-        #[test]
+        #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+        #[cfg_attr(not(target_arch = "wasm32"), test)]
         fn routine_rune_buy_is_informational_and_names_its_runes() {
             for listings in [
                 vec![vec![FIRST_RUNE]],
@@ -4492,7 +4494,8 @@ mod tests {
             }
         }
 
-        #[test]
+        #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+        #[cfg_attr(not(target_arch = "wasm32"), test)]
         fn rune_buy_routing_runes_elsewhere_is_never_routine() {
             use crate::review_facts::ReviewReasonCodeV1 as R;
             // To the seller's payment output: delivered, but not to this wallet.
@@ -4510,7 +4513,8 @@ mod tests {
             assert!(rune_buy_plan(&[vec![FIRST_RUNE]], Some(1)).is_err());
         }
 
-        #[test]
+        #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+        #[cfg_attr(not(target_arch = "wasm32"), test)]
         fn routine_rune_rule_rejects_each_unverified_rune_fact() {
             use crate::ordinals::runes::{RuneAmount, RuneEtchingSummary, RuneMintSummary};
             use crate::ordinals::shield::WarningLevel;
@@ -4656,6 +4660,7 @@ mod tests {
                 .any(|r| r.code == R::PartialCommitment));
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         #[tokio::test]
         #[ignore = "Explicit review gallery export; fresh output path required"]
         async fn export_review_gallery_scenarios() {
