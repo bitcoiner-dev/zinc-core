@@ -342,6 +342,9 @@ impl ZincWallet {
         )
         .map_err(|_| "purchase.analysis_failed")?;
         self.apply_wallet_context_to_analysis(&mut analysis);
+        // The resolver already fetched names for the counterparty's runes;
+        // carry them so hosts need no second lookup.
+        crate::ordinals::runes::annotate_analysis_runes(&mut analysis, &foreign_assets.rune_infos);
         crate::review_facts::apply_encoding_findings(&mut analysis, &capture.entry.psbt)?;
         Ok((prepared, analysis))
     }
@@ -3385,6 +3388,12 @@ mod tests {
         /// payment output; one runestone sends every listed rune to the
         /// buyer's Taproot output.
         fn rune_buy(listings: &[Vec<(&str, &str, u128)>], price: u64) -> (ZincWallet, PsbtSigningEntryV1, Vec<Transaction>) {
+            rune_buy_to(listings, price, None)
+        }
+
+        /// `rune_buy` with every edict sent to `edict_output` instead of the
+        /// buyer's Taproot output.
+        fn rune_buy_to(listings: &[Vec<(&str, &str, u128)>], price: u64, edict_output: Option<u32>) -> (ZincWallet, PsbtSigningEntryV1, Vec<Transaction>) {
             let n = listings.len();
             let (wallet, coins) = funded_wallet(&[100_000]);
             let receive = wallet.peek_taproot_address(0).script_pubkey();
@@ -3393,7 +3402,7 @@ mod tests {
             let receive_index = n as u32 + 1;
             let edicts = listings.iter().flatten().map(|(rune_id, _, _)| {
                 let (block, tx) = rune_id.split_once(':').unwrap();
-                ordinals::Edict { id: ordinals::RuneId { block: block.parse().unwrap(), tx: tx.parse().unwrap() }, amount: 0, output: receive_index }
+                ordinals::Edict { id: ordinals::RuneId { block: block.parse().unwrap(), tx: tx.parse().unwrap() }, amount: 0, output: edict_output.unwrap_or(receive_index) }
             }).collect();
             let mut outputs: Vec<TxOut> = sellers.iter().map(|(tx, _)| TxOut { value: tx.output[0].value + Amount::from_sat(price), script_pubkey: tx.output[0].script_pubkey.clone() }).collect();
             outputs.push(TxOut { value: Amount::ZERO, script_pubkey: ordinals::Runestone { edicts, ..Default::default() }.encipher() });
@@ -3408,6 +3417,34 @@ mod tests {
             let mut entry = batch_entry("rune-buy", &psbt, 0, false);
             entry.options.sign_inputs = Some(vec![n]);
             (wallet, entry, sellers.into_iter().map(|(tx, _)| tx).collect())
+        }
+
+        /// Resolves a `rune_buy` through the generic foreign-input review, with
+        /// the indexer reporting each listed rune's holdings and display info.
+        fn review_rune_buy(
+            wallet: &mut ZincWallet,
+            entry: &PsbtSigningEntryV1,
+            parents: &[Transaction],
+            listings: &[Vec<(&str, &str, u128)>],
+        ) -> Result<GenericPsbtReviewV1, String> {
+            let capture = wallet.capture_generic_psbt_review(entry)?;
+            let mut assets = ResolvedAssets::default();
+            for (parent, runes) in parents.iter().zip(listings) {
+                let outpoint = OutPoint::new(parent.compute_txid(), 0);
+                assets.protected_outpoints.insert(outpoint);
+                assets.outpoint_runes.insert(outpoint, runes.iter().map(|(rune_id, _, amount)| (rune_id.to_string(), *amount)).collect());
+                for (rune_id, name, _) in runes {
+                    assets.rune_infos.insert(rune_id.to_string(), serde_json::from_value::<crate::ordinals::types::RuneInfo>(
+                        serde_json::json!({"id": rune_id, "spacedRune": name, "divisibility": 2, "symbol": "R"})).unwrap());
+                }
+            }
+            wallet.apply_generic_psbt_review(ResolvedPurchaseReview {
+                capture,
+                foreign_transactions: parents.iter().map(|tx| (tx.compute_txid(), tx.clone())).collect(),
+                foreign_assets: assets,
+                observed_at: wasm_now_secs(),
+                sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
+            })
         }
 
         fn foreign_assets(foreign: &Transaction, ids: &[(String, u64)]) -> ResolvedAssets {
@@ -3652,6 +3689,105 @@ mod tests {
             (serde_json::to_value(&request).unwrap(), wallet_json(&wallet), error)
         }
 
+        const FIRST_RUNE: (&str, &str, u128) = ("840000:3", "ZINC•TEST•RUNE", 125_000);
+        const SECOND_RUNE: (&str, &str, u128) = ("840001:7", "SECOND•TEST•RUNE", 9_000);
+
+        /// A reviewed rune buy with its PSBT, analysis and prepared plan entry.
+        fn rune_buy_plan(
+            listings: &[Vec<(&str, &str, u128)>],
+            edict_output: Option<u32>,
+        ) -> Result<(ZincWallet, Psbt, AnalysisResult, crate::psbt_batch::PsbtEntrySigningPlanV1), String> {
+            let (mut wallet, entry, parents) = rune_buy_to(listings, 15_000, edict_output);
+            let review = review_rune_buy(&mut wallet, &entry, &parents, listings)?;
+            let request = PsbtBatchRequestV1 { version: 1, review: None, entries: vec![entry.clone()] };
+            let plan = wallet.preflight_psbt_batch_plan(&request)?;
+            Ok((wallet, decode(&entry.psbt), review.analysis, plan.entries.into_iter().next().unwrap()))
+        }
+
+        #[test]
+        fn routine_rune_buy_is_informational_and_names_its_runes() {
+            for listings in [vec![vec![FIRST_RUNE]], vec![vec![FIRST_RUNE], vec![SECOND_RUNE]]] {
+                let (_, _, analysis, entry) = rune_buy_plan(&listings, None).unwrap();
+                let receive = listings.len() as u32 + 1;
+                let facts = &entry.review_facts;
+                assert_eq!(facts.level, crate::ordinals::shield::WarningLevel::Safe);
+                assert!(facts.informational_only && facts.reasons.is_empty());
+                // The rune output's postage comes wholly from the wallet.
+                let allocations = facts.incoming_postage_allocations.as_ref().unwrap();
+                assert_eq!(allocations.keys().copied().collect::<Vec<_>>(), vec![receive]);
+                assert_eq!((allocations[&receive].output_value_sats, allocations[&receive].from_wallet_sats), (546, 546));
+                // Display fields come from the resolver's rune info.
+                let received = &analysis.outputs[receive as usize].runes;
+                assert_eq!(received.len(), listings.len());
+                for (amount, (id, name, units)) in received.iter().zip(listings.iter().flatten()) {
+                    assert_eq!((amount.rune_id.as_str(), amount.amount.as_str()), (*id, units.to_string().as_str()));
+                    assert_eq!(amount.name.as_deref(), Some(*name));
+                    assert_eq!((amount.divisibility, amount.symbol.as_deref()), (Some(2), Some("R")));
+                }
+                assert!(analysis.inputs[0].runes[0].name.is_some());
+            }
+        }
+
+        #[test]
+        fn rune_buy_routing_runes_elsewhere_is_never_routine() {
+            use crate::review_facts::ReviewReasonCodeV1 as R;
+            // To the seller's payment output: delivered, but not to this wallet.
+            let (_, _, _, entry) = rune_buy_plan(&[vec![FIRST_RUNE]], Some(0)).unwrap();
+            assert_eq!(entry.review_facts.level, crate::ordinals::shield::WarningLevel::Warn);
+            assert!(entry.review_facts.reasons.iter().any(|r| r.code == R::IncomingAssetsUnverified));
+            // To the runestone itself: burned, refused before any plan exists.
+            assert!(rune_buy_plan(&[vec![FIRST_RUNE]], Some(1)).is_err());
+        }
+
+        #[test]
+        fn routine_rune_rule_rejects_each_unverified_rune_fact() {
+            use crate::ordinals::runes::{RuneAmount, RuneEtchingSummary, RuneMintSummary};
+            use crate::ordinals::shield::WarningLevel;
+            use crate::review_facts::{derive_review_facts, ReviewReasonCodeV1 as R};
+            let (wallet, psbt, analysis, entry) = rune_buy_plan(&[vec![FIRST_RUNE]], None).unwrap();
+            let derive = |analysis: &AnalysisResult, operations: &[crate::psbt_batch::ResolvedPsbtOperationV1]| {
+                let facts = derive_review_facts(&psbt, analysis, operations, |s| wallet.owns_output_script(s), false);
+                facts.validate(psbt.inputs.len()).unwrap();
+                facts
+            };
+            assert!(derive(&analysis, &entry.operations).informational_only);
+            type Edit = fn(&mut AnalysisResult);
+            let cases: Vec<(&str, Edit, Option<R>)> = vec![
+                ("short delivery", |a| a.outputs[2].runes[0].amount = "124999".into(), Some(R::IncomingAssetsUnverified)),
+                ("unknown rune out", |a| a.outputs[2].runes.push(RuneAmount::new("1:1".into(), 5)), Some(R::IncomingAssetsUnverified)),
+                ("seller output", |a| a.outputs[0].runes = std::mem::take(&mut a.outputs[2].runes), Some(R::IncomingAssetsUnverified)),
+                ("op_return output", |a| a.outputs[1].runes = std::mem::take(&mut a.outputs[2].runes), Some(R::IncomingAssetsUnverified)),
+                ("zero units", |a| { a.inputs[0].runes[0].amount = "0".into(); a.outputs[2].runes[0].amount = "0".into(); }, Some(R::IncomingAssetsUnverified)),
+                ("no runestone", |a| a.rune_actions.as_mut().unwrap().has_runestone = false, Some(R::IncomingAssetsUnverified)),
+                ("protocol default", |a| a.rune_actions.as_mut().unwrap().default_transfer_without_runestone = true, Some(R::IncomingAssetsUnverified)),
+                ("mint", |a| a.rune_actions.as_mut().unwrap().mint = Some(RuneMintSummary { rune_id: "840000:3".into(), amount: Some("1".into()) }), Some(R::AssetCreation)),
+                ("etching", |a| a.rune_actions.as_mut().unwrap().etching = Some(RuneEtchingSummary::default()), Some(R::AssetCreation)),
+                ("wallet runes", |a| { a.inputs[1].runes = vec![RuneAmount::new("840000:3".into(), 1)]; a.outputs[2].runes[0].amount = "125001".into(); }, Some(R::WalletAssetsMove)),
+                ("unverified assets", |a| a.assets_verified = false, Some(R::AssetsUnverified)),
+                ("unknown values", |a| a.sat_flow_reliable = false, Some(R::SatFlowUnreliable)),
+                ("missing input", |a| { a.inputs.pop(); }, Some(R::StructureInconsistent)),
+                ("cenotaph", |a| a.rune_actions.as_mut().unwrap().is_cenotaph = true, None),
+            ];
+            for (case, edit, reason) in cases {
+                let mut changed = analysis.clone();
+                edit(&mut changed);
+                let facts = derive(&changed, &entry.operations);
+                match reason {
+                    Some(code) => {
+                        assert_eq!(facts.level, WarningLevel::Warn, "{case}");
+                        assert!(!facts.informational_only, "{case}");
+                        assert!(facts.reasons.iter().any(|r| r.code == code), "{case}: {:?}", facts.reasons);
+                    }
+                    None => assert_eq!(facts.level, WarningLevel::Danger, "{case}"),
+                }
+            }
+            let facts = derive(&analysis, &[]);
+            assert!(facts.reasons.iter().any(|r| r.code == R::NoWalletSignatures));
+            let mut partial = entry.operations.clone();
+            partial[0].sighash = 0x83;
+            assert!(derive(&analysis, &partial).reasons.iter().any(|r| r.code == R::PartialCommitment));
+        }
+
         #[tokio::test]
         #[ignore = "Explicit review gallery export; fresh output path required"]
         async fn export_review_gallery_scenarios() {
@@ -3774,34 +3910,15 @@ mod tests {
                 })();
                 push(id, "Buy", title, wallet_info, result, request);
             }
-            let first_rune = ("840000:3", "ZINC•TEST•RUNE", 125_000u128);
-            let second_rune = ("840001:7", "SECOND•TEST•RUNE", 9_000u128);
             for (id, title, listings) in [
-                ("buy-rune", "Buy a rune listing", vec![vec![first_rune]]),
-                ("buy-two-runes", "Buy two rune listings", vec![vec![first_rune], vec![second_rune]]),
+                ("buy-rune", "Buy a rune listing", vec![vec![FIRST_RUNE]]),
+                ("buy-two-runes", "Buy two rune listings", vec![vec![FIRST_RUNE], vec![SECOND_RUNE]]),
             ] {
                 let (mut wallet, entry, parents) = rune_buy(&listings, 15_000);
                 let wallet_info = wallet_json(&wallet);
                 let request = serde_json::to_value(PsbtBatchRequestV1 { version: 1, review: None, entries: vec![entry.clone()] }).ok();
                 let result = (|| {
-                    let capture = wallet.capture_generic_psbt_review(&entry)?;
-                    let mut assets = ResolvedAssets::default();
-                    for (parent, runes) in parents.iter().zip(&listings) {
-                        let outpoint = OutPoint::new(parent.compute_txid(), 0);
-                        assets.protected_outpoints.insert(outpoint);
-                        assets.outpoint_runes.insert(outpoint, runes.iter().map(|(rune_id, _, amount)| (rune_id.to_string(), *amount)).collect());
-                        for (rune_id, name, _) in runes {
-                            assets.rune_infos.insert(rune_id.to_string(), serde_json::from_value::<crate::ordinals::types::RuneInfo>(
-                                serde_json::json!({"id": rune_id, "spacedRune": name, "divisibility": 2, "symbol": "R"})).unwrap());
-                        }
-                    }
-                    let review = wallet.apply_generic_psbt_review(ResolvedPurchaseReview {
-                        capture,
-                        foreign_transactions: parents.iter().map(|tx| (tx.compute_txid(), tx.clone())).collect(),
-                        foreign_assets: assets,
-                        observed_at: wasm_now_secs(),
-                        sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
-                    })?;
+                    let review = review_rune_buy(&mut wallet, &entry, &parents, &listings)?;
                     let mut analysis = serde_json::to_value(&review.analysis).unwrap();
                     let mut facts = serde_json::to_value(review).unwrap();
                     facts.as_object_mut().unwrap().remove("analysis");
@@ -3906,6 +4023,13 @@ mod tests {
                     let first = own_entry("listrune1", &own, &[&own.second], vec![out(35_000, taproot_change(&own))], Some(131));
                     let second = own_entry("listrune2", &own, &[&own.first], vec![out(30_000, taproot_change(&own))], Some(131));
                     (own, vec![first, second])
+                })),
+                // The same SINGLE|ANYONECANPAY shape for an inscription, with no
+                // sale declaration: the generic path refuses it identically.
+                ("list-inscription-acp", "List an inscription · SINGLE|ACP, no sale declaration", Box::new(move || {
+                    let own = own_wallet(true, None, false);
+                    let entry = own_entry("listacp", &own, &[&own.first], vec![out(35_000, taproot_change(&own))], Some(131));
+                    (own, vec![entry])
                 })),
                 ("batch-mixed", "Batch: send inscription + very high fee payment", Box::new(move || {
                     let own = own_wallet(true, None, false);

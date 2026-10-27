@@ -2288,6 +2288,48 @@ fn typed_sale_original_suffix_caution_survives_cached_review_and_final_plan() {
     wallet.sign_psbt_batch(&request).unwrap();
 }
 
+fn listed(id: u8, outpoint: OutPoint, offset: u64) -> Inscription {
+    Inscription {
+        number: 66_000 + i64::from(id),
+        content_type: Some("image/png".into()),
+        ..asset(id, outpoint, offset)
+    }
+}
+
+/// One seller listing: the inscription coin, the buyer's placeholder input
+/// and the payout to the wallet's own Taproot address.
+fn listing_fixture(offsets: &[u64]) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>, OutPoint) {
+    let (mut wallet, mut request, _) = standard();
+    let mut psbt = decode(&request.entries[0].psbt);
+    psbt.unsigned_tx.output[1].script_pubkey = wallet.peek_taproot_address(0).script_pubkey();
+    // The listed coin carries the common 10,000-sat postage.
+    let coin = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn { previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([77; 32]), 0), ..Default::default() }],
+        output: vec![TxOut { value: Amount::from_sat(10_000), script_pubkey: psbt.inputs[0].witness_utxo.as_ref().unwrap().script_pubkey.clone() }],
+    };
+    let mut graph = bdk_wallet::chain::TxGraph::<bdk_wallet::chain::ConfirmationBlockTime>::default();
+    let _ = graph.insert_tx(coin.clone());
+    let _ = graph.insert_anchor(coin.compute_txid(), bdk_wallet::chain::ConfirmationBlockTime {
+        block_id: bdk_wallet::chain::BlockId { height: 100, hash: bitcoin::BlockHash::all_zeros() },
+        confirmation_time: 1000,
+    });
+    wallet.vault_wallet.apply_update(bdk_wallet::Update { tx_update: graph.into(), ..Default::default() }).unwrap();
+    ready_utxos(&mut wallet);
+    psbt.unsigned_tx.input[0].previous_output = OutPoint::new(coin.compute_txid(), 0);
+    psbt.inputs[0].witness_utxo = Some(coin.output[0].clone());
+    psbt.inputs[0].non_witness_utxo = Some(coin.clone());
+    psbt.unsigned_tx.output[0].value = Amount::from_sat(10_000);
+    let outpoint = psbt.unsigned_tx.input[0].previous_output;
+    wallet.inscribed_utxos.insert(outpoint);
+    let assets: Vec<_> = offsets.iter().enumerate().map(|(k, offset)| listed(11 + k as u8, outpoint, *offset)).collect();
+    wallet.inscriptions = assets.clone();
+    request.entries[0].psbt = encode(&psbt);
+    request.entries[0].sale = Some(declaration(assets.iter().map(|a| a.id.clone()).collect()));
+    (wallet, request, assets, outpoint)
+}
+
 /// Listing scenarios for the transaction-review gallery, produced by the real
 /// sale review exactly as the host assembles them. Run with
 /// `ZINC_REVIEW_GALLERY_LISTINGS=<fresh path> cargo test -p zinc-core --lib export_review_gallery_listings -- --ignored`.
@@ -2296,45 +2338,6 @@ fn typed_sale_original_suffix_caution_survives_cached_review_and_final_plan() {
 #[ignore]
 fn export_review_gallery_listings() {
     let output = std::env::var("ZINC_REVIEW_GALLERY_LISTINGS").expect("fresh output path required");
-    let listed = |id: u8, outpoint: OutPoint, offset: u64| Inscription {
-        number: 66_000 + i64::from(id),
-        content_type: Some("image/png".into()),
-        ..asset(id, outpoint, offset)
-    };
-    // One seller listing: the inscription coin, the buyer's placeholder input
-    // and the payout to the wallet's own Taproot address.
-    let listing = |offsets: &[u64], runes: &[(&str, u128)]| {
-        let (mut wallet, mut request, _) = standard();
-        let mut psbt = decode(&request.entries[0].psbt);
-        psbt.unsigned_tx.output[1].script_pubkey = wallet.peek_taproot_address(0).script_pubkey();
-        // The listed coin carries the common 10,000-sat postage.
-        let coin = Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![TxIn { previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([77; 32]), 0), ..Default::default() }],
-            output: vec![TxOut { value: Amount::from_sat(10_000), script_pubkey: psbt.inputs[0].witness_utxo.as_ref().unwrap().script_pubkey.clone() }],
-        };
-        let mut graph = bdk_wallet::chain::TxGraph::<bdk_wallet::chain::ConfirmationBlockTime>::default();
-        let _ = graph.insert_tx(coin.clone());
-        let _ = graph.insert_anchor(coin.compute_txid(), bdk_wallet::chain::ConfirmationBlockTime {
-            block_id: bdk_wallet::chain::BlockId { height: 100, hash: bitcoin::BlockHash::all_zeros() },
-            confirmation_time: 1000,
-        });
-        wallet.vault_wallet.apply_update(bdk_wallet::Update { tx_update: graph.into(), ..Default::default() }).unwrap();
-        ready_utxos(&mut wallet);
-        psbt.unsigned_tx.input[0].previous_output = OutPoint::new(coin.compute_txid(), 0);
-        psbt.inputs[0].witness_utxo = Some(coin.output[0].clone());
-        psbt.inputs[0].non_witness_utxo = Some(coin.clone());
-        psbt.unsigned_tx.output[0].value = Amount::from_sat(10_000);
-        let outpoint = psbt.unsigned_tx.input[0].previous_output;
-        wallet.inscribed_utxos.insert(outpoint);
-        let assets: Vec<_> = offsets.iter().enumerate().map(|(k, offset)| listed(11 + k as u8, outpoint, *offset)).collect();
-        wallet.inscriptions = assets.clone();
-        request.entries[0].psbt = encode(&psbt);
-        request.entries[0].sale = Some(declaration(assets.iter().map(|a| a.id.clone()).collect()));
-        let runes: Vec<(String, u128)> = runes.iter().map(|(id, amount)| (id.to_string(), *amount)).collect();
-        (wallet, request, assets, outpoint, runes)
-    };
     type Case = (&'static str, &'static str, Vec<u64>, Vec<(&'static str, u128)>);
     let cases: Vec<Case> = vec![
         ("list-one", "List one inscription", vec![0], vec![]),
@@ -2343,7 +2346,8 @@ fn export_review_gallery_listings() {
     ];
     let mut rows = Vec::new();
     for (id, title, offsets, runes) in cases {
-        let (mut wallet, mut request, assets, outpoint, runes) = listing(&offsets, &runes);
+        let (mut wallet, mut request, assets, outpoint) = listing_fixture(&offsets);
+        let runes: Vec<(String, u128)> = runes.iter().map(|(id, amount)| (id.to_string(), *amount)).collect();
         let info = serde_json::json!({
             "taproot": wallet.peek_taproot_address(0).to_string(),
             "payment": wallet.peek_payment_address(0).map(|address| address.to_string()),
@@ -2395,4 +2399,70 @@ fn export_review_gallery_listings() {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output).unwrap();
     file.write_all(serde_json::to_string_pretty(&rows).unwrap().as_bytes()).unwrap();
+}
+
+/// The buyer's placeholder input is unsigned and declares no mode, yet the
+/// wallet's Taproot ALL/DEFAULT signature commits to every input, prevout and
+/// output: nothing the buyer does later can change what the wallet approved.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn listing_committed_by_wallet_all_signature_needs_no_buyer_binding() {
+    use crate::ordinals::shield::WarningLevel;
+    use crate::review_facts::{derive_review_facts, ReviewReasonCodeV1 as R, ReviewReasonV1};
+    let (mut wallet, mut request, assets, _) = listing_fixture(&[0]);
+    let review = authorize(&mut wallet, &mut request, assets);
+    let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+    let entry = &plan.entries[0];
+    let psbt = decode(&request.entries[0].psbt);
+    assert!(psbt.inputs[1].sighash_type.is_none() && psbt.inputs[1].tap_key_sig.is_none());
+    assert!(entry
+        .operations
+        .iter()
+        .all(|o| o.input_index == 0 && [0, 1].contains(&o.sighash)));
+    assert_eq!(entry.review_facts.level, WarningLevel::Safe, "{:?}", entry.review_facts);
+    assert!(!entry.review_facts.informational_only && entry.review_facts.reasons.is_empty());
+
+    let analysis = &review.entries[0].analysis;
+    let derive = |operations: &[crate::psbt_batch::ResolvedPsbtOperationV1], constrained| {
+        let facts = derive_review_facts(
+            &psbt,
+            analysis,
+            operations,
+            |s| wallet.owns_output_script(s),
+            constrained,
+        );
+        facts.validate(psbt.inputs.len()).unwrap();
+        facts
+    };
+    // Without a whole-transaction wallet signature the open input is named.
+    let mut partial = entry.operations.clone();
+    for operation in &mut partial {
+        operation.sighash = 0x83;
+    }
+    for constrained in [false, true] {
+        let facts = derive(&partial, constrained);
+        assert_eq!(facts.level, WarningLevel::Warn);
+        assert!(facts
+            .reasons
+            .contains(&ReviewReasonV1::new(R::UnboundInput, Some(1))));
+        assert_eq!(
+            facts.reasons.iter().any(|r| r.code == R::PartialCommitment),
+            !constrained
+        );
+    }
+    // A non-Taproot ALL signature does not commit to other prevout amounts.
+    let mut ecdsa = psbt.clone();
+    ecdsa.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey =
+        ScriptBuf::from_bytes([vec![0x00, 0x14], vec![9; 20]].concat());
+    let facts = derive_review_facts(
+        &ecdsa,
+        analysis,
+        &entry.operations,
+        |s| wallet.owns_output_script(s),
+        true,
+    );
+    assert!(facts
+        .reasons
+        .contains(&ReviewReasonV1::new(R::UnboundInput, Some(1))));
+    wallet.sign_psbt_batch(&request).unwrap();
 }

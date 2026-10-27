@@ -47,6 +47,41 @@ impl RuneAmount {
             symbol: None,
         }
     }
+
+    /// Fills missing display metadata from resolved rune info. Values already
+    /// set (from the wallet's own cache) win, and info for a different id is
+    /// ignored. Display only: no review policy reads these fields.
+    pub(crate) fn annotate(&mut self, info: &crate::ordinals::types::RuneInfo) {
+        if info.id != self.rune_id || self.name.is_some() {
+            return;
+        }
+        self.name = Some(info.spaced_rune.clone());
+        self.divisibility = Some(info.divisibility);
+        self.symbol.clone_from(&info.symbol);
+    }
+}
+
+/// Annotates every rune amount in an analysis from resolved rune info.
+pub(crate) fn annotate_analysis_runes(
+    analysis: &mut crate::ordinals::shield::AnalysisResult,
+    infos: &std::collections::HashMap<String, crate::ordinals::types::RuneInfo>,
+) {
+    let amounts = analysis
+        .inputs
+        .iter_mut()
+        .flat_map(|i| i.runes.iter_mut())
+        .chain(analysis.outputs.iter_mut().flat_map(|o| o.runes.iter_mut()))
+        .chain(
+            analysis
+                .rune_actions
+                .iter_mut()
+                .flat_map(|a| a.burned.iter_mut()),
+        );
+    for amount in amounts {
+        if let Some(info) = infos.get(&amount.rune_id) {
+            amount.annotate(info);
+        }
+    }
 }
 
 /// Summary of the etching declared by a runestone.
@@ -751,5 +786,31 @@ mod tests {
             amounts(&result.output_runes[0]),
             vec![("840000:3".to_string(), 100)]
         );
+    }
+
+    #[test]
+    fn rune_display_annotation_fills_only_matching_missing_fields() {
+        let info: crate::ordinals::types::RuneInfo = serde_json::from_value(serde_json::json!({
+            "id": "840000:3", "spacedRune": "ZINC•TEST•RUNE", "divisibility": 2, "symbol": "R"
+        }))
+        .unwrap();
+        let mut amount = RuneAmount::new("840000:3".into(), 5);
+        amount.annotate(&info);
+        assert_eq!(amount.name.as_deref(), Some("ZINC•TEST•RUNE"));
+        assert_eq!(
+            (amount.divisibility, amount.symbol.as_deref()),
+            (Some(2), Some("R"))
+        );
+        // The wallet's own cached name wins; info keyed to another id is ignored.
+        let mut cached = RuneAmount::new("840000:3".into(), 5);
+        cached.name = Some("CACHED".into());
+        cached.annotate(&info);
+        assert_eq!(
+            (cached.name.as_deref(), cached.divisibility),
+            (Some("CACHED"), None)
+        );
+        let mut other = RuneAmount::new("1:1".into(), 5);
+        other.annotate(&info);
+        assert!(other.name.is_none() && other.divisibility.is_none());
     }
 }
