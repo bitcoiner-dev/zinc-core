@@ -34,8 +34,6 @@ struct Context {
     reads: u64,
     height: u32,
     tip: bitcoin::BlockHash,
-    observed_chain: Option<u64>,
-    observed_assets: Option<u64>,
 }
 impl Context {
     fn capture(wallet: &ZincWallet) -> Result<Self, String> {
@@ -85,8 +83,6 @@ impl Context {
             reads: wallet.dapp_read_generation,
             height: wallet.chain_tip_height(),
             tip: wallet.vault_wallet.local_chain().tip().hash(),
-            observed_chain: wallet.chain_observed_at_unix,
-            observed_assets: wallet.ordinals_observed_at_unix,
         })
     }
 }

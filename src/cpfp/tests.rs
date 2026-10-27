@@ -167,7 +167,7 @@ fn cpfp_envelope_detector_handles_nonminimal_pushes_and_ignores_pushdata_content
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn cpfp_capture_and_apply_require_exact_context_and_never_unprotect_on_refusal() {
-    for mutation in 0..6 {
+    for mutation in 0..7 {
         let (mut wallet, _, _, anchor) = fixture();
         let capture = wallet
             .capture_cpfp_anchor(anchor, wallet.chain_state_generation())
@@ -180,6 +180,13 @@ fn cpfp_capture_and_apply_require_exact_context_and_never_unprotect_on_refusal()
             2 => wallet.dapp_read_generation += 1,
             3 => wallet.chain_observed_at_unix = Some(0),
             4 => wallet.account_generation += 1,
+            5 => {
+                // Fresh identical observations may renew without changing authority.
+                wallet.chain_observed_at_unix =
+                    Some(wallet.chain_observed_at_unix.unwrap().saturating_sub(1));
+                wallet.ordinals_observed_at_unix =
+                    Some(wallet.ordinals_observed_at_unix.unwrap().saturating_sub(1));
+            }
             _ => {}
         }
         let before_apply = wallet.asset_data_generation();

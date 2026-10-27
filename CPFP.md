@@ -28,8 +28,8 @@ signing still enforce asset/postage/fee rules. Unknown reveal/carrier outputs do
 not become clean merely because a child intends to preserve their value. If their
 complete classification is unavailable, they stay refused.
 
-Proofs bind descriptor identity, generations, observation timestamps, tip and exact
-anchor/value, expire after 120 seconds and cannot be serialized or constructed by
+Proofs bind descriptor identity, generations, tip and exact anchor/value, require
+current fresh observations, expire after 120 seconds and cannot be serialized or constructed by
 hosts. Reads have streamed body limits; graph depth, count, bytes, vbytes, inputs,
 outputs, root count and total time are bounded. Limits are wallet policy, not
 package/TRUC admission rules. Any failed proof leaves classification unchanged.
