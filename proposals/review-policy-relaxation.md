@@ -126,9 +126,12 @@ input unbound.
 
 **Change.** `ReviewFactsV1.reasons: Vec<ReviewReasonV1>` (`code`, optional
 `inputIndex`). It is serialized only when non-empty, so Safe and Danger facts,
-and the shared `typed-review-v1.json` vectors, are byte-identical. `validate`
-enforces **Warn ⇔ non-empty reasons**, at most 64 reasons, and in-range
-indices. Unknown codes fail parsing. The codes are:
+and the shared `typed-review-v1.json` vectors, are byte-identical. Derivation
+always names at least one reason for a Warn (asserted in the derivation
+tests). `validate` rejects reasons on any other level, more than 64 reasons
+and out-of-range indices, but still accepts a Warn without reasons, so plans
+from a Core that predates them (including stored app vectors) validate.
+Unknown codes fail parsing. The codes are:
 
 | Code | Meaning (host copy is the host's call) |
 |---|---|

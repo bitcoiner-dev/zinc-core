@@ -123,7 +123,10 @@ impl ReviewFactsV1 {
                 .reasons
                 .iter()
                 .any(|r| r.input_index.is_some_and(|i| i >= inputs))
-            || ((self.level == WarningLevel::Warn) == self.reasons.is_empty())
+            // Derivation names a reason for every Warn (tested), but a plan
+            // from a Core that predates reasons still validates; reasons on
+            // any other level never do.
+            || (self.level != WarningLevel::Warn && !self.reasons.is_empty())
         {
             return Err("review.invalid_facts".into());
         }
@@ -793,10 +796,11 @@ mod tests {
         let mut bad = original.clone();
         bad.incoming_postage_allocations = Some(BTreeMap::new());
         assert!(bad.validate(2).is_err());
-        // Every Warn names a reason; no other level carries one.
-        let mut bad = original.clone();
-        bad.reasons.clear();
-        assert!(bad.validate(2).is_err());
+        // No level but Warn carries a reason; a Warn without reasons (older
+        // Core) still validates.
+        let mut older = original.clone();
+        older.reasons.clear();
+        older.validate(2).unwrap();
         let mut bad = original.clone();
         bad.level = WarningLevel::Safe;
         assert!(bad.validate(2).is_err());

@@ -2432,6 +2432,7 @@ fn listing_committed_by_wallet_all_signature_needs_no_buyer_binding() {
             constrained,
         );
         facts.validate(psbt.inputs.len()).unwrap();
+        assert_eq!(facts.level == WarningLevel::Warn, !facts.reasons.is_empty());
         facts
     };
     // Without a whole-transaction wallet signature the open input is named.

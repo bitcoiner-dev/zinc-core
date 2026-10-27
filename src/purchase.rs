@@ -3748,6 +3748,8 @@ mod tests {
             let derive = |analysis: &AnalysisResult, operations: &[crate::psbt_batch::ResolvedPsbtOperationV1]| {
                 let facts = derive_review_facts(&psbt, analysis, operations, |s| wallet.owns_output_script(s), false);
                 facts.validate(psbt.inputs.len()).unwrap();
+                // Derivation always names a cause for a caution.
+                assert_eq!(facts.level == WarningLevel::Warn, !facts.reasons.is_empty());
                 facts
             };
             assert!(derive(&analysis, &entry.operations).informational_only);
