@@ -636,6 +636,124 @@ fn parse_runes_balances_value(value: &serde_json::Value) -> Vec<RuneBalance> {
 }
 
 impl OrdClient {
+    /// CPFP observations have a hard read budget, including chunked responses.
+    pub(crate) async fn get_bounded_cpfp_height(&self) -> Result<u32, OrdError> {
+        let response = send_ord_request(
+            self.http_client
+                .get(format!("{}/blockheight", self.base_url)),
+            BackendOperationV1::BlockHeight,
+        )
+        .await?;
+        ensure_ord_success(&response, BackendOperationV1::BlockHeight)?;
+        let invalid = || OrdError::invalid_response(BackendOperationV1::BlockHeight);
+        if response.content_length().is_some_and(|size| size > 128) {
+            return Err(invalid());
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| invalid())?;
+            if chunk.len() > 128usize.saturating_sub(bytes.len()) {
+                return Err(invalid());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        std::str::from_utf8(&bytes)
+            .map_err(|_| invalid())?
+            .trim()
+            .parse()
+            .map_err(|_| invalid())
+    }
+    /// Operation-local classification for confirmed roots spent only by the
+    /// pending CPFP ancestry. No host can construct the resulting authority.
+    pub(crate) async fn verify_clean_cpfp_roots(
+        &self,
+        roots: &BTreeMap<OutPoint, bitcoin::TxOut>,
+        network: bitcoin::Network,
+    ) -> Result<bool, OrdError> {
+        #[derive(Deserialize)]
+        struct Root {
+            indexed: bool,
+            address: String,
+            outpoint: OutPoint,
+            transaction: bitcoin::Txid,
+            value: u64,
+            sat_ranges: Vec<(u64, u64)>,
+            inscriptions: Vec<String>,
+            runes: serde_json::Value,
+        }
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let invalid = || OrdError::invalid_response(BackendOperationV1::Outputs);
+        if roots.is_empty() || roots.len() > 64 {
+            return Err(invalid());
+        }
+        let response = send_ord_request(
+            self.http_client
+                .post(format!("{}/outputs", self.base_url))
+                .header("Accept", "application/json")
+                .json(&roots.keys().map(ToString::to_string).collect::<Vec<_>>()),
+            BackendOperationV1::Outputs,
+        )
+        .await?;
+        ensure_ord_success(&response, BackendOperationV1::Outputs)?;
+        if response
+            .content_length()
+            .is_some_and(|size| size > LIMIT as u64)
+        {
+            return Err(invalid());
+        }
+        let mut chunks = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|_| invalid())?;
+            if chunk.len() > LIMIT.saturating_sub(bytes.len()) {
+                return Err(invalid());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let replies: Vec<Root> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if replies.len() != roots.len() {
+            return Err(invalid());
+        }
+        let mut seen = HashSet::new();
+        let mut protected = false;
+        for reply in replies {
+            let expected = roots.get(&reply.outpoint).ok_or_else(invalid)?;
+            let no_runes = match &reply.runes {
+                serde_json::Value::Object(entries) => entries.is_empty(),
+                serde_json::Value::Array(entries) => entries.is_empty(),
+                _ => false,
+            };
+            if !seen.insert(reply.outpoint)
+                || !reply.indexed
+                || reply.transaction != reply.outpoint.txid
+                || reply.value != expected.value.to_sat()
+                || reply.sat_ranges.len() > 4096
+            {
+                return Err(invalid());
+            }
+            let address = reply
+                .address
+                .parse::<bitcoin::Address<_>>()
+                .map_err(|_| invalid())?
+                .require_network(network)
+                .map_err(|_| invalid())?;
+            if address.script_pubkey() != expected.script_pubkey {
+                return Err(invalid());
+            }
+            protected |= !reply.inscriptions.is_empty()
+                || !no_runes
+                || validate_sat_ranges(
+                    &reply.outpoint.to_string(),
+                    Some(&reply.sat_ranges),
+                    Some(reply.value),
+                    expected.value.to_sat(),
+                )?
+                .count
+                    != 0;
+        }
+        Ok(!protected)
+    }
     /// Create a new client with the given base URL.
     pub(crate) fn configured_base_url(&self) -> &str {
         &self.base_url

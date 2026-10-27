@@ -43,6 +43,8 @@ pub mod backend_pacing;
 pub mod backend_receipt;
 pub mod builder;
 pub mod cancellation;
+/// Authenticated provenance for clean pending CPFP outputs.
+pub mod cpfp;
 pub mod crypto;
 /// Current UTXO synchronization, separate from paginated Activity history.
 pub mod current_state;
@@ -1452,14 +1454,6 @@ pub struct ZincWasmWallet {
     vitality: u32,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VerifiedCleanCpfpAnchorTransport {
-    outpoint: String,
-    value: u64,
-    sat_ranges: Vec<(u64, u64)>,
-}
-
 #[wasm_bindgen]
 impl ZincWasmWallet {
     /// Snapshot the chain generation before a trusted asynchronous transaction build.
@@ -1474,36 +1468,38 @@ impl ZincWasmWallet {
             })
     }
 
-    /// Apply Singularity's clean-anchor proof before minting a CPFP signing intent.
-    #[wasm_bindgen(js_name = applyVerifiedCleanCpfpAnchor)]
-    pub fn apply_verified_clean_cpfp_anchor_for_host(
+    /// Refresh a pending anchor through Core. Unknown outputs require a clean
+    /// ancestry proof; already-classified protected outputs stay protected.
+    #[wasm_bindgen(js_name = refreshCpfpAnchor)]
+    pub async fn refresh_cpfp_anchor_for_host(
         &self,
-        proof: JsValue,
+        outpoint: String,
         expected_chain_generation: String,
+        ord_url: String,
+        esplora_url: String,
     ) -> Result<(), JsValue> {
         self.check_vitality()?;
-        let proof: VerifiedCleanCpfpAnchorTransport = serde_wasm_bindgen::from_value(proof)
-            .map_err(|_| JsValue::from_str("Invalid CPFP anchor proof"))?;
-        let outpoint = proof
-            .outpoint
+        let outpoint = outpoint
             .parse()
-            .map_err(|_| JsValue::from_str("Invalid CPFP anchor outpoint"))?;
-        let expected_chain_generation = expected_chain_generation
+            .map_err(|_| JsValue::from_str("cpfp.anchor_provenance_unavailable"))?;
+        let generation = expected_chain_generation
             .parse::<u64>()
-            .map_err(|_| JsValue::from_str("Invalid CPFP chain generation"))?;
+            .map_err(|_| JsValue::from_str("cpfp.anchor_stale"))?;
+        let capture = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (CPFP capture)"))?
+            .capture_cpfp_anchor(outpoint, generation)
+            .map_err(|error| JsValue::from_str(&error))?;
+        let proof = capture
+            .resolve(&ord_url, &esplora_url)
+            .await
+            .map_err(|error| JsValue::from_str(&error))?;
+        self.check_vitality()?;
         self.inner
             .try_borrow_mut()
-            .map_err(|error| {
-                JsValue::from_str(&format!(
-                    "Wallet busy (applyVerifiedCleanCpfpAnchor): {error}"
-                ))
-            })?
-            .apply_verified_clean_cpfp_anchor(
-                outpoint,
-                proof.value,
-                &proof.sat_ranges,
-                expected_chain_generation,
-            )
+            .map_err(|_| JsValue::from_str("Wallet busy (CPFP apply)"))?
+            .apply_verified_cpfp_anchor(proof)
             .map_err(|error| JsValue::from_str(&error))
     }
 

@@ -16,6 +16,7 @@ include = [
     "README.md",
     "GENERIC_SIGNING.md",
     "MESSAGE_PROOFS.md",
+    "CPFP.md",
     "LICENSE",
     "CHANGELOG.md",
     "SECURITY.md",

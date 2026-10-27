@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Resolve pending CPFP provenance inside Core with sealed context-bound proofs,
+  bounded reads, authenticated roots and conservative witness/rune restrictions.
+  Remove the host-authored clean-anchor range API; see `CPFP.md`.
+- Make proof-model witness alternatives and mutation controls affect pass/fail.
+
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]

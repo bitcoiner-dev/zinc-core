@@ -303,6 +303,44 @@ impl<S: Sleeper> AsyncClient<S> {
         self.get_opt_response(&format!("/tx/{txid}/raw")).await
     }
 
+    /// Read a small operation-scoped response with a hard streamed byte budget.
+    /// This also bounds error bodies and responses without Content-Length.
+    pub async fn get_bounded_bytes(
+        &self,
+        path: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        use futures_util::StreamExt;
+        let response = self
+            .get_with_retry(&format!("{}{}", self.url, path))
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(Error::HttpResponse {
+                status: response.status().as_u16(),
+                message: "bounded chain observation failed".into(),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > limit as u64)
+        {
+            return Err(Error::InvalidResponse);
+        }
+        let mut chunks = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            if chunk.len() > limit.saturating_sub(bytes.len()) {
+                return Err(Error::InvalidResponse);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Some(bytes))
+    }
+
     /// Get a [`Transaction`] given its [`Txid`].
     pub async fn get_tx_no_opt(&self, txid: &Txid) -> Result<Transaction, Error> {
         match self.get_tx(txid).await {
