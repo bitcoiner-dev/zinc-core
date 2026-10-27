@@ -53,6 +53,49 @@ impl ReviewFindingV1 {
         }
     }
 }
+/// Why Core did not rate a review routine. Present exactly when `level` is
+/// `Warn`, so a host never has to show an unexplained caution. Findings keep
+/// the specifics; `caution_findings` points the host at them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewReasonCodeV1 {
+    /// Inscription and rune data behind the analysis was not verified.
+    AssetsUnverified,
+    /// Some prevout value is unknown, so asset positions cannot be traced.
+    SatFlowUnreliable,
+    /// The PSBT and its analysis disagree (counts, order, values or fee).
+    StructureInconsistent,
+    /// The wallet is not asked to sign anything.
+    NoWalletSignatures,
+    /// One or more findings carry their own caution.
+    CautionFindings,
+    /// A wallet signature does not commit to the whole transaction.
+    PartialCommitment,
+    /// A wallet signature is requested for an input the wallet does not own.
+    SignsUnownedInput,
+    /// Another party's declared signature mode is not one Core recognizes.
+    ForeignSignatureUnverified,
+    /// The wallet's own inscriptions, runes or rare sats move.
+    WalletAssetsMove,
+    /// The transaction creates inscriptions, etches or mints runes.
+    AssetCreation,
+    /// Incoming assets do not land wholly and verifiably in wallet outputs.
+    IncomingAssetsUnverified,
+    /// Another party can still change what this input's spend commits to.
+    UnboundInput,
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewReasonV1 {
+    pub code: ReviewReasonCodeV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_index: Option<usize>,
+}
+impl ReviewReasonV1 {
+    pub(crate) fn new(code: ReviewReasonCodeV1, input_index: Option<usize>) -> Self {
+        Self { code, input_index }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IncomingPostageAllocationV1 {
@@ -66,10 +109,27 @@ pub struct ReviewFactsV1 {
     pub level: WarningLevel,
     pub informational_only: bool,
     pub findings: Vec<ReviewFindingV1>,
+    /// Owned outputs receiving incoming inscriptions or runes, with the sats
+    /// the wallet itself put into each. Rune amounts per output stay in the
+    /// analysis (`outputs[vout].runes`).
     pub incoming_postage_allocations: Option<BTreeMap<u32, IncomingPostageAllocationV1>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<ReviewReasonV1>,
 }
 impl ReviewFactsV1 {
     pub(crate) fn validate(&self, inputs: usize) -> Result<(), String> {
+        if self.reasons.len() > 64
+            || self
+                .reasons
+                .iter()
+                .any(|r| r.input_index.is_some_and(|i| i >= inputs))
+            // Derivation names a reason for every Warn (tested), but a plan
+            // from a Core that predates reasons still validates; reasons on
+            // any other level never do.
+            || (self.level != WarningLevel::Warn && !self.reasons.is_empty())
+        {
+            return Err("review.invalid_facts".into());
+        }
         if self.version != 1
             || self
                 .incoming_postage_allocations
@@ -138,12 +198,14 @@ pub(crate) fn derive_review_facts(
     owns_output: impl Fn(&bitcoin::ScriptBuf) -> bool,
     constrained_sale: bool,
 ) -> ReviewFactsV1 {
+    use ReviewReasonCodeV1 as R;
     let mut facts = ReviewFactsV1 {
         version: 1,
         level: WarningLevel::Warn,
         informational_only: false,
         findings: analysis.findings.clone(),
         incoming_postage_allocations: None,
+        reasons: Vec::new(),
     };
     if analysis.warning_level == WarningLevel::Danger
         || analysis
@@ -160,6 +222,8 @@ pub(crate) fn derive_review_facts(
         facts.level = WarningLevel::Danger;
         return facts;
     }
+    let mut reasons = Vec::new();
+    let reason = |code| ReviewReasonV1::new(code, None);
     let totals = analysis
         .inputs
         .iter()
@@ -170,28 +234,53 @@ pub(crate) fn derive_review_facts(
                 .iter()
                 .try_fold(0u64, |sum, o| sum.checked_add(o.value)),
         );
-    if !analysis.assets_verified
-        || !analysis.sat_flow_reliable
-        || analysis.fee_sats == 0
-        || psbt.inputs.len() != analysis.inputs.len()
+    if !analysis.assets_verified {
+        reasons.push(reason(R::AssetsUnverified));
+    }
+    if !analysis.sat_flow_reliable {
+        reasons.push(reason(R::SatFlowUnreliable));
+    }
+    if operations.is_empty() {
+        reasons.push(reason(R::NoWalletSignatures));
+    }
+    // An unreliable sat flow suppresses the fee, so the totals cannot agree;
+    // that is already named above and is not a separate inconsistency.
+    if psbt.inputs.len() != analysis.inputs.len()
         || psbt.outputs.len() != analysis.outputs.len()
-        || totals.is_none_or(|(i, o)| i.checked_sub(o) != Some(analysis.fee_sats))
-        || operations.is_empty()
+        || (analysis.sat_flow_reliable
+            && totals.is_none_or(|(i, o)| i.checked_sub(o) != Some(analysis.fee_sats)))
         || analysis
             .inputs
             .iter()
             .any(|i| i.value == 0 || i.value > 2_100_000_000_000_000)
-        || analysis.outputs.iter().enumerate().any(|(i, o)| {
-            o.vout as usize != i
-                || o.value > 2_100_000_000_000_000
-                || (o.is_dust && !o.is_op_return)
-        })
+        || analysis
+            .outputs
+            .iter()
+            .enumerate()
+            .any(|(i, o)| o.vout as usize != i || o.value > 2_100_000_000_000_000)
         || analysis
             .findings
             .iter()
             .any(|f| f.input_index.is_some_and(|i| i >= psbt.inputs.len()))
     {
-        return facts;
+        reasons.push(reason(R::StructureInconsistent));
+    }
+    // Zero fee and dust carry their own findings (`zero_fee`, `dust_output`).
+    if !reasons.is_empty()
+        || analysis.fee_sats == 0
+        || analysis
+            .outputs
+            .iter()
+            .any(|o| o.is_dust && !o.is_op_return)
+    {
+        if analysis
+            .findings
+            .iter()
+            .any(|f| f.severity == WarningLevel::Warn)
+        {
+            reasons.push(reason(R::CautionFindings));
+        }
+        return finish(facts, reasons);
     }
     let selected_all = operations.iter().all(|o| [0, 1].contains(&o.sighash));
     let selected_owned = operations.iter().all(|o| {
@@ -205,17 +294,18 @@ pub(crate) fn derive_review_facts(
         .iter()
         .map(|i| i.sighash_type.map(bitcoin::psbt::PsbtSighashType::to_u32))
         .collect();
-    let no_other_assets = analysis.new_inscriptions.is_empty()
-        && analysis.rune_actions.is_none()
-        && analysis.inputs.iter().all(|i| {
-            i.runes.is_empty()
-                && i.rare_sats.is_empty()
-                && (!i.is_mine || i.inscriptions.is_empty())
-        })
-        && analysis
-            .outputs
-            .iter()
-            .all(|o| o.runes.is_empty() && o.rare_sats.is_empty());
+    let wallet_assets_move = analysis.inputs.iter().any(|i| {
+        i.is_mine && (!i.inscriptions.is_empty() || !i.runes.is_empty() || !i.rare_sats.is_empty())
+    });
+    let creates_assets = !analysis.new_inscriptions.is_empty()
+        || analysis
+            .rune_actions
+            .as_ref()
+            .is_some_and(|a| a.etching.is_some() || a.mint.is_some() || a.mint_amount_unknown);
+    let rare_sats_move = analysis.inputs.iter().any(|i| !i.rare_sats.is_empty())
+        || analysis.outputs.iter().any(|o| !o.rare_sats.is_empty());
+    let owns = |i: usize| owns_output(&psbt.unsigned_tx.output[i].script_pubkey);
+    let rune_outputs = incoming_rune_outputs(analysis, owns);
     let permitted_findings = analysis.findings.iter().all(|f| match f.code {
         FindingCode::AnyoneCanPay | FindingCode::SighashSingle => {
             f.input_index.is_some_and(|i| !analysis.inputs[i].is_mine)
@@ -223,52 +313,196 @@ pub(crate) fn derive_review_facts(
         FindingCode::PostageChanged | FindingCode::LargePostage => true,
         _ => false,
     });
+    let foreign_mode_known = |i: usize| {
+        matches!(modes[i], Some(1 | 131))
+            || (modes[i] == Some(0) && psbt.spend_utxo(i).is_ok_and(|p| p.script_pubkey.is_p2tr()))
+    };
     let modes_known = analysis.inputs.iter().enumerate().all(|(i, input)| {
         if input.is_mine {
             matches!(modes[i], None | Some(1))
                 || (modes[i] == Some(0)
                     && psbt.spend_utxo(i).is_ok_and(|p| p.script_pubkey.is_p2tr()))
         } else {
-            matches!(modes[i], Some(1 | 131))
-                || (modes[i] == Some(0)
-                    && psbt
-                        .spend_utxo(i)
-                        .is_ok_and(|prevout| prevout.script_pubkey.is_p2tr()))
+            foreign_mode_known(i)
         }
     });
+    let no_other_assets = !wallet_assets_move && !creates_assets && !rare_sats_move;
+    let allocations = rune_outputs
+        .as_ref()
+        .and_then(|runes| incoming_allocations(analysis, owns, runes));
     if selected_all && selected_owned && no_other_assets && permitted_findings && modes_known {
-        if let Some(allocations) = incoming_allocations(analysis, |i| {
-            owns_output(&psbt.unsigned_tx.output[i].script_pubkey)
-        }) {
+        if let Some(allocations) = allocations.clone() {
             facts.level = WarningLevel::Safe;
             facts.informational_only = true;
             facts.incoming_postage_allocations = Some(allocations);
             return facts;
         }
     }
+    if !constrained_sale && !selected_all {
+        reasons.push(reason(R::PartialCommitment));
+    }
+    if !constrained_sale && !selected_owned {
+        reasons.push(reason(R::SignsUnownedInput));
+    }
+    if wallet_assets_move {
+        reasons.push(reason(R::WalletAssetsMove));
+    }
+    if creates_assets {
+        reasons.push(reason(R::AssetCreation));
+    }
+    let incoming = analysis
+        .inputs
+        .iter()
+        .any(|i| !i.is_mine && (!i.inscriptions.is_empty() || !i.runes.is_empty()))
+        || analysis.rune_actions.is_some()
+        || rare_sats_move;
+    if !wallet_assets_move
+        && !creates_assets
+        && incoming
+        && (rare_sats_move || allocations.is_none())
+    {
+        reasons.push(reason(R::IncomingAssetsUnverified));
+    }
+    if !permitted_findings {
+        reasons.push(reason(R::CautionFindings));
+    }
     let selected: HashSet<_> = operations.iter().map(|o| o.input_index).collect();
-    let unselected_bound = analysis.inputs.iter().enumerate().all(|(i, input)| {
-        selected.contains(&i)
+    // A wallet Taproot ALL/DEFAULT signature commits to every input, every
+    // prevout amount and script, and every output (BIP341). In a constrained
+    // sale (exact transaction, or scripts that also demand that ALL signature)
+    // the wallet's signatures cannot be reused elsewhere, so nothing another
+    // signer does later can change what the wallet approved: it can only
+    // decline to sign. Deliberately limited to constrained sales, whose payout
+    // and contribution are separately verified; generic PSBTs keep the binding
+    // requirement until that wider rule is reviewed.
+    let wallet_commits_all = constrained_sale
+        && operations.iter().any(|o| {
+            [0, 1].contains(&o.sighash)
+                && psbt
+                    .spend_utxo(o.input_index)
+                    .is_ok_and(|p| p.script_pubkey.is_p2tr())
+        });
+    let mut unselected_bound = true;
+    for (i, input) in analysis.inputs.iter().enumerate() {
+        let bound = selected.contains(&i)
             || modes[i] == Some(1)
             || (modes[i] == Some(0)
                 && psbt
                     .spend_utxo(i)
                     .is_ok_and(|prevout| prevout.script_pubkey.is_p2tr()))
             || (input.is_mine && modes[i].is_none())
-    });
+            || wallet_commits_all;
+        // Findings already rule this path out; naming the input then would
+        // point at a signer that is not the cause.
+        if !bound {
+            unselected_bound = false;
+            if analysis.findings.is_empty() {
+                reasons.push(ReviewReasonV1::new(R::UnboundInput, Some(i)));
+            }
+        }
+    }
+    if !modes_known {
+        for (i, input) in analysis.inputs.iter().enumerate() {
+            if !input.is_mine && !foreign_mode_known(i) && modes[i].is_some() {
+                reasons.push(ReviewReasonV1::new(R::ForeignSignatureUnverified, Some(i)));
+            }
+        }
+    }
     if analysis.warning_level == WarningLevel::Safe
         && analysis.findings.is_empty()
         && (constrained_sale || (selected_all && selected_owned))
         && unselected_bound
     {
         facts.level = WarningLevel::Safe;
+        return facts;
     }
+    if !analysis.findings.is_empty() {
+        reasons.push(reason(R::CautionFindings));
+    }
+    finish(facts, reasons)
+}
+
+/// Attach the reasons to a Warn review. Every Warn names at least one reason.
+fn finish(mut facts: ReviewFactsV1, mut reasons: Vec<ReviewReasonV1>) -> ReviewFactsV1 {
+    reasons.sort();
+    reasons.dedup();
+    if reasons.is_empty() {
+        reasons.push(ReviewReasonV1::new(
+            if facts.findings.is_empty() {
+                ReviewReasonCodeV1::StructureInconsistent
+            } else {
+                ReviewReasonCodeV1::CautionFindings
+            },
+            None,
+        ));
+    }
+    reasons.truncate(64);
+    facts.reasons = reasons;
     facts
+}
+
+/// Owned outputs receiving incoming runes, or `None` when rune movement is not
+/// routine. `Some(empty)` means the transaction involves no runes at all.
+///
+/// Routine means: an explicit, valid runestone (no cenotaph, burn, etching,
+/// mint or protocol default transfer); the wallet's own inputs carry no runes;
+/// and the simulated edict/pointer allocation conserves every rune id and
+/// places every unit in a wallet output.
+fn incoming_rune_outputs(
+    analysis: &AnalysisResult,
+    owns: impl Fn(usize) -> bool,
+) -> Option<std::collections::BTreeSet<usize>> {
+    let mut outputs = std::collections::BTreeSet::new();
+    let any_runes = analysis.inputs.iter().any(|i| !i.runes.is_empty())
+        || analysis.outputs.iter().any(|o| !o.runes.is_empty());
+    let Some(actions) = analysis.rune_actions.as_ref() else {
+        return (!any_runes).then_some(outputs);
+    };
+    if !actions.has_runestone
+        || actions.is_cenotaph
+        || !actions.burned.is_empty()
+        || actions.etching.is_some()
+        || actions.mint.is_some()
+        || actions.mint_amount_unknown
+        || actions.default_transfer_without_runestone
+        || !any_runes
+        || analysis
+            .inputs
+            .iter()
+            .any(|i| i.is_mine && !i.runes.is_empty())
+    {
+        return None;
+    }
+    let mut balance = BTreeMap::<&str, (u128, u128)>::new();
+    for amount in analysis.inputs.iter().flat_map(|i| &i.runes) {
+        let entry = balance.entry(&amount.rune_id).or_default();
+        entry.0 = entry.0.checked_add(amount.amount.parse().ok()?)?;
+    }
+    for output in &analysis.outputs {
+        if output.runes.is_empty() {
+            continue;
+        }
+        let vout = output.vout as usize;
+        if output.is_op_return || !owns(vout) {
+            return None;
+        }
+        for amount in &output.runes {
+            let units: u128 = amount.amount.parse().ok()?;
+            let entry = balance.get_mut(amount.rune_id.as_str())?;
+            entry.1 = entry.1.checked_add(units)?;
+        }
+        outputs.insert(vout);
+    }
+    balance
+        .values()
+        .all(|(incoming, received)| *incoming > 0 && incoming == received)
+        .then_some(outputs)
 }
 
 fn incoming_allocations(
     analysis: &AnalysisResult,
     owns: impl Fn(usize) -> bool,
+    rune_outputs: &std::collections::BTreeSet<usize>,
 ) -> Option<BTreeMap<u32, IncomingPostageAllocationV1>> {
     let mut position = 0u64;
     let mut inputs = Vec::new();
@@ -288,7 +522,7 @@ fn incoming_allocations(
         .iter()
         .filter(|(_, _, i)| !i.is_mine && !i.inscriptions.is_empty())
         .collect();
-    if protected.is_empty() {
+    if protected.is_empty() && rune_outputs.is_empty() {
         return None;
     }
     let mut acquired = HashSet::new();
@@ -339,6 +573,28 @@ fn incoming_allocations(
                 return None;
             }
             wallet = wallet.checked_add(overlap)?;
+        }
+        result.insert(
+            output.vout,
+            IncomingPostageAllocationV1 {
+                output_value_sats: output.value,
+                from_wallet_sats: wallet,
+            },
+        );
+    }
+    // Runes are not bound to sats, so a rune-only output's postage may come
+    // from any input without inscriptions; only the wallet's share is stated.
+    // Protected inscription ranges were proven to sit wholly inside acquired
+    // inscription outputs above, so they cannot overlap these outputs.
+    for (start, end, output) in outputs.iter().filter(|(_, _, o)| {
+        rune_outputs.contains(&(o.vout as usize)) && !acquired.contains(&(o.vout as usize))
+    }) {
+        let mut wallet = 0u64;
+        for (s, e, input) in &inputs {
+            let overlap = end.min(e).saturating_sub(*start.max(s));
+            if overlap > 0 && input.is_mine {
+                wallet = wallet.checked_add(overlap)?;
+            }
         }
         result.insert(
             output.vout,
@@ -585,6 +841,10 @@ mod tests {
             informational_only: false,
             findings: vec![],
             incoming_postage_allocations: None,
+            reasons: vec![ReviewReasonV1::new(
+                ReviewReasonCodeV1::CautionFindings,
+                None,
+            )],
         };
         original.validate(2).unwrap();
         let mut bad = original.clone();
@@ -618,6 +878,32 @@ mod tests {
         let mut bad = original.clone();
         bad.incoming_postage_allocations = Some(BTreeMap::new());
         assert!(bad.validate(2).is_err());
+        // No level but Warn carries a reason; a Warn without reasons (older
+        // Core) still validates.
+        let mut older = original.clone();
+        older.reasons.clear();
+        older.validate(2).unwrap();
+        let mut bad = original.clone();
+        bad.level = WarningLevel::Safe;
+        assert!(bad.validate(2).is_err());
+        let mut bad = original.clone();
+        bad.reasons = vec![ReviewReasonV1::new(
+            ReviewReasonCodeV1::UnboundInput,
+            Some(2),
+        )];
+        assert!(bad.validate(2).is_err());
+        let mut bad = original.clone();
+        bad.reasons = vec![ReviewReasonV1::new(ReviewReasonCodeV1::CautionFindings, None); 65];
+        assert!(bad.validate(2).is_err());
+        let mut safe = original.clone();
+        safe.level = WarningLevel::Safe;
+        safe.reasons.clear();
+        safe.validate(2).unwrap();
+        assert!(serde_json::to_value(&safe)
+            .unwrap()
+            .get("reasons")
+            .is_none());
+        assert!(serde_json::from_str::<ReviewReasonV1>(r#"{"code":"future_reason"}"#).is_err());
         let mut value = serde_json::to_value(&original).unwrap();
         value["hostSafeOverride"] = serde_json::json!(true);
         assert!(serde_json::from_value::<ReviewFactsV1>(value).is_err());
@@ -772,6 +1058,71 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == FindingCode::ZeroFee));
+    }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn large_postage_flags_merges_not_a_whole_coin_moving() {
+        use bitcoin::hashes::Hash;
+        use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+        let taproot = ScriptBuf::from_bytes([vec![0x51, 0x20], vec![7; 32]].concat());
+        let coin = |tag: u8, sats: u64| {
+            (
+                TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([tag; 32]), 0),
+                    ..Default::default()
+                },
+                TxOut {
+                    value: Amount::from_sat(sats),
+                    script_pubkey: taproot.clone(),
+                },
+            )
+        };
+        let id = format!("{}i0", "ab".repeat(32));
+        // (inscription coin sats, offset in coin, other coin sats, outputs)
+        let cases: [(u64, u64, u64, Vec<u64>, bool); 6] = [
+            (20_000, 0, 20_000, vec![20_000, 19_000], false), // whole coin moves
+            (20_000, 7, 20_000, vec![20_000, 19_000], false), // same coin, inner offset
+            (20_000, 0, 20_000, vec![30_000, 9_000], true),   // merged with other sats
+            (10_000, 0, 20_000, vec![10_000, 19_000], false), // small postage
+            (10_000, 0, 20_000, vec![12_000, 17_000], true),  // grew past 10k
+            (20_000, 0, 20_000, vec![5_000, 15_000, 19_000], false), // split smaller
+        ];
+        for (sats, offset, other, outputs, large) in cases {
+            let parts = [coin(1, sats), coin(2, other)];
+            let mut psbt = Psbt::from_unsigned_tx(Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: parts.iter().map(|(i, _)| i.clone()).collect(),
+                output: outputs
+                    .iter()
+                    .map(|v| TxOut {
+                        value: Amount::from_sat(*v),
+                        script_pubkey: taproot.clone(),
+                    })
+                    .collect(),
+            })
+            .unwrap();
+            for (input, (_, prevout)) in psbt.inputs.iter_mut().zip(&parts) {
+                input.witness_utxo = Some(prevout.clone());
+            }
+            let known = [(
+                (parts[0].0.previous_output.txid, 0),
+                vec![(id.clone(), offset)],
+            )]
+            .into_iter()
+            .collect();
+            let analysis =
+                crate::ordinals::shield::analyze_psbt(&psbt, &known, bitcoin::Network::Bitcoin)
+                    .unwrap();
+            assert_eq!(
+                analysis
+                    .findings
+                    .iter()
+                    .any(|f| f.code == FindingCode::LargePostage),
+                large,
+                "{sats} @ {offset} -> {outputs:?}"
+            );
+        }
     }
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]

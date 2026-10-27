@@ -762,8 +762,8 @@ pub fn analyze_psbt_with_scope(
     let mut sat_flow_arithmetic_overflow = false;
 
     // Store absolute offsets of all inscriptions being moved
-    // (InscriptionID/Key, AbsoluteOffset, OriginalInputValue)
-    let mut active_inscriptions: Vec<(String, u64, u64)> = Vec::new();
+    // (InscriptionID/Key, AbsoluteOffset, OriginalInputValue, OffsetInInput)
+    let mut active_inscriptions: Vec<(String, u64, u64, u64)> = Vec::new();
 
     zinc_log_debug!(target: LOG_TARGET_SHIELD, "analyze_psbt core: Processing {} inputs", analysis_psbt.inputs.len());
 
@@ -845,7 +845,7 @@ pub fn analyze_psbt_with_scope(
                         sat_flow_arithmetic_overflow = true;
                         u64::MAX
                     });
-                active_inscriptions.push((id.clone(), absolute_offset, value));
+                active_inscriptions.push((id.clone(), absolute_offset, value, *relative_offset));
                 input_inscriptions_ids.push(id.clone());
             }
         } else {
@@ -1075,7 +1075,7 @@ pub fn analyze_psbt_with_scope(
         let is_op_return = output.script_pubkey.is_op_return();
 
         // Check which inscriptions fall into this output's range
-        for (key, abs_offset, original_input_value) in &active_inscriptions {
+        for (key, abs_offset, original_input_value, input_offset) in &active_inscriptions {
             if *abs_offset >= current_output_offset && *abs_offset < output_end {
                 // Found destination!
                 let relative_offset = abs_offset - current_output_offset;
@@ -1111,17 +1111,21 @@ pub fn analyze_psbt_with_scope(
                 );
                 output_inscriptions.push(key.clone());
 
-                // Burial Check: Merging into large UTXO (> 10k sats)
-                // Only warn if not already Danger
-                if output_value > 10_000 {
+                // Burial Check: merging into a large UTXO (> 10k sats). An
+                // output that is exactly the inscription's source coin (same
+                // size, inscription at the same offset) merged nothing: the
+                // coin is simply moving whole, so its postage is not flagged.
+                let same_coin =
+                    output_value == *original_input_value && relative_offset == *input_offset;
+                if output_value > 10_000 && !same_coin {
                     findings.push(crate::review_facts::ReviewFindingV1::new(
                         crate::review_facts::FindingCode::LargePostage,
                         WarningLevel::Warn,
                         None,
                     ));
-                }
-                if output_value > 10_000 && warning_level == WarningLevel::Safe {
-                    warning_level = WarningLevel::Warn;
+                    if warning_level == WarningLevel::Safe {
+                        warning_level = WarningLevel::Warn;
+                    }
                 }
 
                 // Warn if UTXO size changed (Output Value != Input Value)
@@ -1163,7 +1167,7 @@ pub fn analyze_psbt_with_scope(
         fee_sats = total_input_value - total_output_value;
     }
 
-    for (key, _, _) in &active_inscriptions {
+    for (key, _, _, _) in &active_inscriptions {
         if !inscription_destinations.contains_key(key) {
             // It wasn't found in any output range -> BURNED
             inscriptions_burned.push(key.clone());
