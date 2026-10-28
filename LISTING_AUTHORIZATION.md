@@ -1,7 +1,7 @@
 # Passive listing authorization boundary (private work)
 
-The generic signer has not been widened. This note records proof-test results
-and the decision needed before admitting passive seller signatures.
+Ordinary generic signing is unchanged. A separate typed `authorize-sale` action
+admits the narrow named-carrier disposal authority described below.
 
 ## What the signatures establish
 
@@ -24,19 +24,31 @@ completion. A recovery alternative does not constrain the sale alternative.
 Template-validation helpers do not prove every future completion and are not
 an authorization shortcut into wallet-owned keys.
 
-## Decision still required
+## Approved boundary and implemented subset
 
-The current policy preserves the entire protected carrier. Keeping this policy
-means refusing passive formats that cannot cryptographically preserve it.
+Explicit sale approval may release the named inscriptions and their entire carrier
+for a committed owned payment. This intentionally makes no guarantee about the
+sold carrier's future destination or postage. All other wallet assets and funds
+retain their existing protections. This is separate from counterparty disposal.
 
-The alternative is a separate, explicit named-asset disposal authorization:
-release the identified asset and its complete carrier for a cryptographically
-committed owned payment. That would intentionally stop promising preservation
-of that sold carrier after the sale. It must not silently change ordinary sends,
-purchases, recovery, CPFP, generic PSBT signing or any unlisted wallet asset.
-This choice is distinct from disposal of another party's assets.
+The initial software subset requires one authenticated, confirmed, fully classified
+carrier and one owned payout per authorization, one indispensable wallet script
+key signing SINGLE|ANYONECANPAY, and no finalization or additional wallet inputs.
+Every co-located inscription must be named. The complete Taproot tree must be
+disclosed; each leaf requires a wallet key and the internal key is wallet-owned.
+Foreign co-signers are permitted only without an escape path. Independent entries
+can batch distinct carriers; the payout of each entry is checked separately.
+Minimum proceeds equal committed payout minus the entire carrier value.
 
-## Implementation gates if that separate authorization is selected
+Core returns source assets, carrier and minimum proceeds as typed facts. Future
+buyer destination and miner fee remain unset. Signatures remain usable until the
+source coin is spent; a local review timeout does not expire a released signature.
+Exact request, account, chain, source and cached-review bindings remain mandatory.
+Hardware, arbitrary scripts, rune/rare-sat carriers and implicit legacy request
+conversion are outside this subset. Legacy multi-step listing/recovery compatibility
+is not established. Recovery cannot borrow disposal authority or use unbound ACP.
+
+## Remaining integration and qualification gates
 
 1. Core derives the package graph, asset set, owned keys and payout commitments
    from bounded transaction bytes and current configured evidence. No caption,

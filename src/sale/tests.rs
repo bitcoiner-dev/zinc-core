@@ -2583,3 +2583,444 @@ fn partial_listing_modes_without_wallet_binding_refuse_independently_of_caption(
         }
     }
 }
+
+fn passive_sale(
+    tweaked: bool,
+    origins: bool,
+) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    let (wallet, mut request, assets) = script_fixture(tweaked, origins);
+    let entry = &mut request.entries[0];
+    let mut psbt = decode(&entry.psbt);
+    psbt.unsigned_tx.input.truncate(1);
+    psbt.inputs.truncate(1);
+    psbt.unsigned_tx.output = vec![TxOut {
+        value: Amount::from_sat(120_000),
+        script_pubkey: wallet.peek_taproot_address(2).script_pubkey(),
+    }];
+    psbt.outputs = vec![Default::default()];
+    let sale = entry.sale.as_mut().unwrap();
+    sale.action = "authorize-sale".into();
+    sale.miner_fee_sats = 0;
+    sale.payout = Some(SalePayoutV1 {
+        output_index: 0,
+        amount_sats: 120_000,
+    });
+    sale.script_operations.as_mut().unwrap().truncate(1);
+    entry.psbt = encode(&psbt);
+    (wallet, request, assets)
+}
+
+#[test]
+fn conditional_sale_authorizes_only_named_carrier_for_committed_owned_payment() {
+    for tweaked in [false, true] {
+        for origins in [false, true] {
+            let (mut wallet, mut request, assets) = passive_sale(tweaked, origins);
+            let review = authorize(&mut wallet, &mut request, assets);
+            let action = &review.entries[0].action;
+            assert_eq!(
+                action.commitment_scope,
+                "named-carrier-disposal-for-committed-payment"
+            );
+            let facts = action.conditional_sale.as_ref().unwrap();
+            assert_eq!(facts.minimum_payout_sats, 120_000);
+            assert_eq!(facts.carrier_sats, 20_000);
+            assert_eq!(facts.minimum_proceeds_sats, 100_000);
+            assert_eq!(facts.assets.len(), 2);
+            assert!(facts.carrier_disposal_authorized);
+            assert_eq!(facts.future_destination, "not-committed");
+            let analysis = &review.entries[0].analysis;
+            assert!(analysis.assets_verified);
+            assert!(!analysis.sat_flow_reliable);
+            assert!(analysis.inscription_destinations.is_empty());
+            assert!(analysis.inscriptions_burned.is_empty());
+            assert_eq!(
+                analysis.warning_level,
+                crate::ordinals::shield::WarningLevel::Warn
+            );
+            let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+            assert_eq!(
+                plan.entries[0].operations[0].kind,
+                "p2tr-sale-authorization"
+            );
+            let signed = wallet.sign_psbt_batch(&request).unwrap();
+            let psbt = decode(&signed[0].psbt);
+            independent_verify(
+                &psbt,
+                &request.entries[0]
+                    .sale
+                    .as_ref()
+                    .unwrap()
+                    .script_operations
+                    .as_ref()
+                    .unwrap()[0],
+            );
+            assert_eq!(
+                psbt.unsigned_tx,
+                decode(&request.entries[0].psbt).unsigned_tx
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "Explicit synthetic contract export; fresh output required"]
+fn export_conditional_sale_reviews() {
+    let path = std::env::var("ZINC_CONDITIONAL_SALE_OUTPUT").expect("fresh output path required");
+    let mut rows = Vec::new();
+    for tweaked in [false, true] {
+        for origins in [false, true] {
+            let (mut wallet, mut request, assets) = passive_sale(tweaked, origins);
+            let review = authorize(&mut wallet, &mut request, assets);
+            let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+            let analyses: Vec<_> = review
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    let mut value = serde_json::to_value(entry.analysis).unwrap();
+                    value["action_semantics"] = serde_json::to_value(entry.action).unwrap();
+                    value
+                })
+                .collect();
+            let mut request = serde_json::to_value(request).unwrap();
+            for entry in request["entries"].as_array_mut().unwrap() {
+                let options = entry["options"].as_object_mut().unwrap();
+                options.retain(|key, value| key != "signingAddresses" && !value.is_null());
+            }
+            rows.push(serde_json::json!({"request": request, "analyses": analyses, "plan": plan}));
+        }
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.write_all(serde_json::to_string_pretty(&rows).unwrap().as_bytes())
+        .unwrap();
+}
+
+fn conditional_tree(
+    request: &mut PsbtBatchRequestV1,
+    assets: &mut [Inscription],
+    wallet_key: XOnlyPublicKey,
+    internal: XOnlyPublicKey,
+    optional_wallet: bool,
+) {
+    let foreign = XOnlyPublicKey::from_str(
+        "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+    )
+    .unwrap();
+    let script = if optional_wallet {
+        bitcoin::script::Builder::new()
+            .push_x_only_key(&wallet_key)
+            .push_opcode(bitcoin::opcodes::all::OP_CHECKSIG)
+            .push_x_only_key(&foreign)
+            .push_opcode(bitcoin::opcodes::all::OP_CHECKSIGADD)
+            .push_int(1)
+            .push_opcode(bitcoin::opcodes::all::OP_NUMEQUAL)
+            .into_script()
+    } else {
+        crate::listing::passthrough_tapscript(wallet_key, foreign)
+    };
+    let tree = TaprootBuilder::new()
+        .add_leaf(0, script.clone())
+        .unwrap()
+        .finalize(&Secp256k1::new(), internal)
+        .unwrap();
+    let entry = &mut request.entries[0];
+    let mut psbt = decode(&entry.psbt);
+    let mut parent = psbt.inputs[0].non_witness_utxo.clone().unwrap();
+    parent.output[0].script_pubkey = ScriptBuf::new_p2tr_tweaked(tree.output_key());
+    let source = OutPoint::new(parent.compute_txid(), 0);
+    psbt.unsigned_tx.input[0].previous_output = source;
+    psbt.inputs[0].non_witness_utxo = Some(parent.clone());
+    psbt.inputs[0].witness_utxo = Some(parent.output[0].clone());
+    psbt.inputs[0].tap_internal_key = Some(internal);
+    psbt.inputs[0].tap_merkle_root = tree.merkle_root();
+    psbt.inputs[0].tap_scripts.clear();
+    psbt.inputs[0].tap_key_origins.clear();
+    psbt.inputs[0].tap_scripts.insert(
+        tree.control_block(&(script.clone(), LeafVersion::TapScript))
+            .unwrap(),
+        (script.clone(), LeafVersion::TapScript),
+    );
+    entry
+        .sale
+        .as_mut()
+        .unwrap()
+        .script_operations
+        .as_mut()
+        .unwrap()[0]
+        .leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript).to_string();
+    entry.psbt = encode(&psbt);
+    for asset in assets {
+        asset.satpoint.outpoint = source;
+    }
+}
+
+#[test]
+fn conditional_sale_accepts_a_foreign_cosigner_without_trusting_it_with_an_escape_path() {
+    for tweaked in [false, true] {
+        let (mut wallet, mut request, mut assets) = passive_sale(tweaked, false);
+        let key = request.entries[0]
+            .sale
+            .as_ref()
+            .unwrap()
+            .script_operations
+            .as_ref()
+            .unwrap()[0]
+            .public_key
+            .parse()
+            .unwrap();
+        let internal =
+            XOnlyPublicKey::from_str(&wallet.get_taproot_public_key(0).unwrap()).unwrap();
+        conditional_tree(&mut request, &mut assets, key, internal, false);
+        authorize(&mut wallet, &mut request, assets);
+        let signed = wallet.sign_psbt_batch(&request).unwrap();
+        independent_verify(
+            &decode(&signed[0].psbt),
+            &request.entries[0]
+                .sale
+                .as_ref()
+                .unwrap()
+                .script_operations
+                .as_ref()
+                .unwrap()[0],
+        );
+    }
+}
+
+#[test]
+fn conditional_sale_refuses_unsafe_or_ambiguous_authorizations_before_releasing_any_signature() {
+    for mutation in 0..22 {
+        let (mut wallet, mut request, mut assets) = passive_sale(false, false);
+        let entry = &mut request.entries[0];
+        let mut psbt = decode(&entry.psbt);
+        match mutation {
+            0 => {
+                psbt.unsigned_tx.output[0].script_pubkey = psbt.inputs[0]
+                    .witness_utxo
+                    .as_ref()
+                    .unwrap()
+                    .script_pubkey
+                    .clone()
+            }
+            1 => psbt.unsigned_tx.output[0].value = Amount::from_sat(119_999),
+            2 => {
+                entry.sale.as_mut().unwrap().inscription_ids.pop();
+            }
+            3 => {
+                assets.push(asset(19, assets[0].satpoint.outpoint, 8));
+            }
+            4 => {
+                let (_, other, _) = setup(AddressScheme::Unified);
+                psbt.unsigned_tx
+                    .input
+                    .push(other.unsigned_tx.input[0].clone());
+                psbt.inputs.push(other.inputs[0].clone());
+            }
+            5 => entry.options.finalize = true,
+            6 => {
+                entry
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .script_operations
+                    .as_mut()
+                    .unwrap()[0]
+                    .sighash = 129
+            }
+            7 => {
+                entry
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .script_operations
+                    .as_mut()
+                    .unwrap()[0]
+                    .sighash = 0
+            }
+            8 => entry.sale.as_mut().unwrap().script_operations = None,
+            9 => {
+                entry
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .script_operations
+                    .as_mut()
+                    .unwrap()[0]
+                    .public_key =
+                    "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9".into()
+            }
+            10 | 11 => {} // Tree mutations below rebuild the actual commitment.
+            12 => {
+                let sale = entry.sale.as_mut().unwrap();
+                sale.action = "recover-piece".into();
+                sale.payout = None;
+                sale.script_operations.as_mut().unwrap()[0].sighash = 129;
+            }
+            13 => entry.options.sighash = Some(131),
+            14 => entry.sale.as_mut().unwrap().max_cardinal_contribution_sats = 1,
+            15 => entry.sale.as_mut().unwrap().miner_fee_sats = 1,
+            16 => entry.sale.as_mut().unwrap().inscription_ids.clear(),
+            17 => psbt.inputs[0].sighash_type = Some(TapSighashType::All.into()),
+            18 => {
+                psbt.inputs[0].tap_key_sig = Some(bitcoin::taproot::Signature {
+                    signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&[1; 64])
+                        .unwrap(),
+                    sighash_type: TapSighashType::Default,
+                })
+            }
+            19 => assets[0].satpoint.offset = 20_000,
+            20 => {
+                psbt.unsigned_tx.output[0].value = Amount::from_sat(20_000);
+                entry
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .payout
+                    .as_mut()
+                    .unwrap()
+                    .amount_sats = 20_000;
+            }
+            21 => {
+                entry
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .script_operations
+                    .as_mut()
+                    .unwrap()[0]
+                    .leaf_hash = "11".repeat(32)
+            }
+            _ => unreachable!(),
+        }
+        entry.psbt = encode(&psbt);
+        if mutation == 10 || mutation == 11 {
+            let key: XOnlyPublicKey = request.entries[0]
+                .sale
+                .as_ref()
+                .unwrap()
+                .script_operations
+                .as_ref()
+                .unwrap()[0]
+                .public_key
+                .parse()
+                .unwrap();
+            let internal = if mutation == 10 {
+                "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+                    .parse()
+                    .unwrap()
+            } else {
+                key
+            };
+            conditional_tree(&mut request, &mut assets, key, internal, mutation == 11);
+        }
+        if request.validate().is_ok() && wallet.capture_sale_review(&request).is_ok() {
+            let proof = resolved(&mut wallet, &request, assets);
+            assert!(
+                wallet.apply_sale_review(proof).is_err(),
+                "mutation {mutation}"
+            );
+        }
+        assert!(
+            wallet.preflight_psbt_batch_plan(&request).is_err(),
+            "mutation {mutation}"
+        );
+        assert!(
+            wallet.sign_psbt_batch(&request).is_err(),
+            "mutation {mutation}"
+        );
+    }
+}
+
+#[test]
+fn conditional_sale_authority_is_bound_to_terms_context_and_software_capability() {
+    for mutation in 0..5 {
+        let (mut wallet, mut request, assets) = passive_sale(false, false);
+        assert!(wallet.capture_external_sale_review(&request).is_err());
+        authorize(&mut wallet, &mut request, assets);
+        match mutation {
+            0 => request.entries[0].caption = Some("Different untrusted caption".into()),
+            1 => {
+                request.entries[0]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .payout
+                    .as_mut()
+                    .unwrap()
+                    .amount_sats += 1;
+            }
+            2 => wallet.is_syncing = true,
+            3 => request.entries[0].options.finalize = true,
+            4 => request.entries[0].sale.as_mut().unwrap().action = "sale".into(),
+            _ => unreachable!(),
+        }
+        assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+        assert!(wallet.sign_psbt_batch(&request).is_err());
+    }
+}
+
+#[test]
+fn independent_conditional_listings_keep_each_carrier_and_payment_bound_in_one_batch() {
+    let (mut wallet, mut request, mut assets) = passive_sale(false, false);
+    let mut second = request.entries[0].clone();
+    second.id = "second-carrier".into();
+    let mut psbt = decode(&second.psbt);
+    let mut root = psbt.inputs[0].non_witness_utxo.clone().unwrap();
+    root.input[0].previous_output.vout = 73;
+    let source = OutPoint::new(root.compute_txid(), 0);
+    psbt.unsigned_tx.input[0].previous_output = source;
+    psbt.inputs[0].non_witness_utxo = Some(root);
+    let additional = vec![asset(21, source, 0), asset(22, source, 7)];
+    second.sale.as_mut().unwrap().inscription_ids =
+        additional.iter().map(|a| a.id.clone()).collect();
+    second.psbt = encode(&psbt);
+    request.entries.push(second);
+    for entry in &mut request.entries {
+        entry.sale.as_mut().unwrap().package = Some(crate::sale_package::PackageDeclarationV1 {
+            parents: vec![],
+            alternatives: vec![],
+        });
+    }
+    assets.extend(additional);
+    let review = authorize(&mut wallet, &mut request, assets);
+    assert_eq!(review.entries.len(), 2);
+    let signed = wallet.sign_psbt_batch(&request).unwrap();
+    for (entry, signed) in request.entries.iter().zip(&signed) {
+        independent_verify(
+            &decode(&signed.psbt),
+            &entry
+                .sale
+                .as_ref()
+                .unwrap()
+                .script_operations
+                .as_ref()
+                .unwrap()[0],
+        );
+        let facts = review
+            .entries
+            .iter()
+            .find(|r| r.id == entry.id)
+            .unwrap()
+            .action
+            .conditional_sale
+            .as_ref()
+            .unwrap();
+        assert_eq!(facts.minimum_proceeds_sats, 100_000);
+        assert_eq!(
+            facts.source_outpoint,
+            decode(&entry.psbt).unsigned_tx.input[0]
+                .previous_output
+                .to_string()
+        );
+    }
+    // Swapping transaction bytes between already reviewed entries does not
+    // transfer either approval or its payout terms to the other carrier.
+    let first = request.entries[0].psbt.clone();
+    request.entries[0].psbt = request.entries[1].psbt.clone();
+    request.entries[1].psbt = first;
+    assert!(wallet.sign_psbt_batch(&request).is_err());
+}

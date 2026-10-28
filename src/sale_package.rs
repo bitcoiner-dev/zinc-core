@@ -232,7 +232,18 @@ impl PackageGraph {
                 break;
             }
         }
-        if connected.len() != n {
+        // Independent passive listings do not borrow another entry's policy:
+        // each has its own classified carrier and committed payout. All other
+        // package domains retain the connected-graph requirement.
+        let independent_authorizations = explicit
+            && request.entries.iter().all(|e| {
+                e.sale
+                    .as_ref()
+                    .is_some_and(|s| s.action == "authorize-sale")
+            })
+            && parents.iter().all(BTreeSet::is_empty)
+            && alternatives.iter().all(BTreeSet::is_empty);
+        if connected.len() != n && !independent_authorizations {
             return Err("package.disconnected_graph".into());
         }
         Ok(Self {

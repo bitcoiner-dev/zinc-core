@@ -135,6 +135,8 @@ pub enum ReviewReasonCodeV1 {
     CautionFindings,
     /// A wallet signature does not commit to the whole transaction.
     PartialCommitment,
+    /// Explicit named-carrier disposal for a committed wallet payment.
+    ConditionalSale,
     /// A wallet signature is requested for an input the wallet does not own.
     SignsUnownedInput,
     /// Another party's declared signature mode is not one Core recognizes.

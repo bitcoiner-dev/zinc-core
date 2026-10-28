@@ -13,6 +13,7 @@ current configured sources, and revalidate before releasing signatures.
 | Limits | 2,048 script bytes, eight distinct keys, AST depth 12, sixteen condition facts; eight disclosed leaves, control depth eight |
 | Exact operations | ALL/DEFAULT on an owned selected key/leaf |
 | Partial commitments | SINGLE, ALL-ACP, SINGLE-ACP only with an indispensable distinct selected wallet ALL/DEFAULT key in the same executed leaf; release together |
+| Named-carrier listing | Separate typed `authorize-sale`: one classified carrier, one owned paired payout, indispensable selected SINGLE-ACP key, complete wallet-controlled tree, no other wallet input; minimum proceeds subtract carrier value |
 | Input-wide mode | Must agree with every new signature; absent for mixed modes |
 | Finalization | Existing Miniscript satisfier, checked foreign signatures/preimages/lock fields; incomplete thresholds remain partial; one final leaf per input |
 | Graph | Eight entries, ancestor depth four, exact topological parents, declared symmetric alternatives, stable SegWit ancestor txids, 32 confirmed classified roots |
@@ -33,7 +34,8 @@ Every root is independently hash/amount/script/unspent/confirmation checked usin
 configured sources and completely classified by the indexer. All resolved custom
 inputs participate in policy and fees. No caller clean-asset stamp is accepted.
 Whole input postage, co-located inscriptions and exact propagated offsets remain
-protected. Rune/rare-sat roots remain outside this subset.
+protected outside the explicitly approved named-carrier disposal domain described
+in LISTING_AUTHORIZATION.md. Rune/rare-sat roots remain outside this subset.
 
 Newly funded custom scripts require complete disclosure of the committed tree
 and ownership of every leaf key and the internal key. Recovery timing describes

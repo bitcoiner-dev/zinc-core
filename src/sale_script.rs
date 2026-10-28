@@ -82,7 +82,7 @@ impl SaleLeaf {
         });
         Ok(keys)
     }
-    fn mandatory_keys(&self) -> Result<BTreeSet<XOnlyPublicKey>, String> {
+    pub(crate) fn mandatory_keys(&self) -> Result<BTreeSet<XOnlyPublicKey>, String> {
         fn required(ms: &Miniscript<XOnlyPublicKey, Tap>) -> BTreeSet<XOnlyPublicKey> {
             match &ms.node {
                 Terminal::PkK(key) => BTreeSet::from([*key]),
@@ -321,6 +321,23 @@ impl SaleLeaf {
                 .any(|(_, mode)| value.to_u32() != *mode as u32)
         }) {
             return Err("signing.conflicting_sighash".into());
+        }
+        Ok(())
+    }
+
+    /// Explicit named-carrier disposal is a distinct authority, not a relaxation
+    /// of validate_modes. A single indispensable wallet key signs SINGLE|ACP.
+    pub(crate) fn validate_disposal_modes(
+        &self,
+        operations: &[(XOnlyPublicKey, TapSighashType)],
+        input_sighash: Option<bitcoin::psbt::PsbtSighashType>,
+    ) -> Result<(), String> {
+        if operations.len() != 1
+            || operations[0].1 != TapSighashType::SinglePlusAnyoneCanPay
+            || !self.mandatory_keys()?.contains(&operations[0].0)
+            || input_sighash.is_some_and(|s| s.to_u32() != 0x83)
+        {
+            return Err("sale.invalid_conditional_signature".into());
         }
         Ok(())
     }

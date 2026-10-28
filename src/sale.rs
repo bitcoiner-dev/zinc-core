@@ -1,6 +1,8 @@
 //! Exact-consideration sale authority. Only configured chain/indexer observations
 //! can create a review; a site declaration or supplied parent never classifies an
 //! outpoint. A review signs no transaction and cannot be deserialized by callers.
+mod conditional;
+
 use crate::builder::{configured_esplora_client, wasm_now_secs, ZincWallet};
 use crate::ordinals::client::ResolvedAssets;
 use crate::ordinals::shield::{
@@ -80,6 +82,7 @@ impl SaleDeclarationV1 {
         }
         if ![
             "sale",
+            "authorize-sale",
             "move-into-sale-script",
             "recover-piece",
             "fund-offer",
@@ -88,7 +91,7 @@ impl SaleDeclarationV1 {
             "recover-funds",
         ]
         .contains(&self.action.as_str())
-            || (self.action == "sale") != self.payout.is_some()
+            || matches!(self.action.as_str(), "sale" | "authorize-sale") != self.payout.is_some()
             || self.miner_fee_sats > 2_100_000_000_000_000
             || self.max_cardinal_contribution_sats > 2_100_000_000_000_000
             || self.payout.as_ref().is_some_and(|p| {
@@ -103,6 +106,13 @@ impl SaleDeclarationV1 {
             })
         {
             return Err("sale.invalid_declaration".into());
+        }
+        if self.action == "authorize-sale"
+            && (self.miner_fee_sats != 0
+                || self.max_cardinal_contribution_sats != 0
+                || self.offer.is_some())
+        {
+            return Err("sale.invalid_conditional_authorization".into());
         }
         if let Some(ops) = &self.script_operations {
             if ops.is_empty() || ops.len() > 256 {
@@ -160,6 +170,8 @@ pub struct SaleScriptConditionsV1 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaleActionSemanticsV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional_sale: Option<conditional::ConditionalSaleV1>,
     pub version: u8,
     pub action: String,
     pub evidence_status: String,
@@ -337,11 +349,20 @@ impl ZincWallet {
         external: bool,
     ) -> Result<SaleReviewCapture, String> {
         request.validate()?;
-        if request
-            .entries
-            .iter()
-            .any(|e| e.sale.is_some() && e.options.sighash == Some(0x83))
+        if external
+            && request.entries.iter().any(|e| {
+                e.sale
+                    .as_ref()
+                    .is_some_and(|s| s.action == "authorize-sale")
+            })
         {
+            return Err("signing.external_sale_policy_unqualified".into());
+        }
+        if request.entries.iter().any(|e| {
+            e.sale.is_some()
+                && e.sale.as_ref().is_none_or(|s| s.action != "authorize-sale")
+                && e.options.sighash == Some(0x83)
+        }) {
             return Err("signing.commitment_insufficient".into());
         }
         if !fresh(self) {
@@ -664,13 +685,23 @@ impl ZincWallet {
             {
                 return Err("signing.missing_single_output".into());
             }
-            leaf.validate_modes(
-                &operations
-                    .iter()
-                    .map(|(k, m)| (k.public_key, *m))
-                    .collect::<Vec<_>>(),
-                psbt.inputs[index].sighash_type,
-            )?;
+            if sale.action == "authorize-sale" {
+                leaf.validate_disposal_modes(
+                    &operations
+                        .iter()
+                        .map(|(k, m)| (k.public_key, *m))
+                        .collect::<Vec<_>>(),
+                    psbt.inputs[index].sighash_type,
+                )?;
+            } else {
+                leaf.validate_modes(
+                    &operations
+                        .iter()
+                        .map(|(k, m)| (k.public_key, *m))
+                        .collect::<Vec<_>>(),
+                    psbt.inputs[index].sighash_type,
+                )?;
+            }
             if entry
                 .options
                 .sighash
@@ -855,10 +886,20 @@ impl ZincWallet {
             .iter()
             .map(|p| p.psbt.unsigned_tx.compute_txid())
             .collect::<BTreeSet<_>>();
+        let disposal_package = capture.request.entries.iter().any(|e| {
+            e.sale
+                .as_ref()
+                .is_some_and(|s| s.action == "authorize-sale")
+        });
         for child in &prepared {
             for script in &child.scripts {
                 let outpoint = child.psbt.unsigned_tx.input[script.input_index].previous_output;
                 if !parent_ids.contains(&outpoint.txid) {
+                    continue;
+                }
+                if disposal_package {
+                    self.verify_conditional_sale_control(&child.psbt, script.input_index)?;
+                    controlled.insert(outpoint);
                     continue;
                 }
                 let leaves = SaleLeaf::complete_tree(&child.psbt, script.input_index)?;
@@ -899,6 +940,18 @@ impl ZincWallet {
         {
             let psbt = &prepared_entry.psbt;
             let sale = entry.sale.as_ref().ok_or("sale.invalid_declaration")?;
+            if sale.action == "authorize-sale" {
+                let review = self.review_conditional_sale(
+                    entry,
+                    prepared_entry,
+                    &known,
+                    &capture.request,
+                    position,
+                    &graph,
+                )?;
+                reviews.push(review);
+                continue;
+            }
             let mut input_set = BTreeSet::new();
             let mut owned_indices = BTreeSet::new();
             for (index, input) in psbt.unsigned_tx.input.iter().enumerate() {
@@ -1124,6 +1177,7 @@ impl ZincWallet {
                 id: entry.id.clone(),
                 analysis,
                 action: SaleActionSemanticsV1 {
+                    conditional_sale: None,
                     version: 1,
                     action: sale.action.clone(),
                     evidence_status: "verified-current-sources".into(),
@@ -1303,7 +1357,16 @@ impl ZincWallet {
                             .previous_output
                             .to_string(),
                         value_sats: prevout.value.to_sat(),
-                        kind: "p2tr-script-path".into(),
+                        kind: if entry
+                            .sale
+                            .as_ref()
+                            .is_some_and(|s| s.action == "authorize-sale")
+                        {
+                            "p2tr-sale-authorization"
+                        } else {
+                            "p2tr-script-path"
+                        }
+                        .into(),
                         sighash: *mode as u8,
                         leaf_hash: Some(script.leaf.hash.to_string()),
                         key_form: Some(key.key_form.clone()),
@@ -1314,13 +1377,22 @@ impl ZincWallet {
             let constrained = review.action.evidence_status == "verified-current-sources"
                 && ["exact-transaction", "mandatory-same-input-all-signature"]
                     .contains(&review.action.commitment_scope.as_str());
-            let review_facts = crate::review_facts::derive_review_facts(
+            let mut review_facts = crate::review_facts::derive_review_facts(
                 &prepared.psbt,
                 &review.analysis,
                 &operations,
                 |script| self.owns_output_script(script),
                 constrained,
             );
+            if review.action.conditional_sale.is_some() {
+                if review_facts.level == crate::ordinals::shield::WarningLevel::Danger {
+                    return Err("sale.conditional_review_inconsistent".into());
+                }
+                review_facts.reasons = vec![crate::review_facts::ReviewReasonV1::new(
+                    crate::review_facts::ReviewReasonCodeV1::ConditionalSale,
+                    None,
+                )];
+            }
             entries.push(PsbtEntrySigningPlanV1 {
                 review_facts,
                 id: entry.id.clone(),

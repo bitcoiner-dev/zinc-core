@@ -522,8 +522,10 @@ impl PsbtBatchSigningPlanV1 {
                 {
                     return Err("Invalid signing operation".into());
                 }
-                if operation.kind != "p2tr-script-path"
-                    && (operation.leaf_hash.is_some() || operation.key_form.is_some())
+                if !matches!(
+                    operation.kind.as_str(),
+                    "p2tr-script-path" | "p2tr-sale-authorization"
+                ) && (operation.leaf_hash.is_some() || operation.key_form.is_some())
                 {
                     return Err("Unsupported signing operation".into());
                 }
@@ -544,8 +546,10 @@ impl PsbtBatchSigningPlanV1 {
                 }
                 group.push(operation);
                 match operation.kind.as_str() {
-                    "p2tr-script-path"
-                        if [0, 1, 3, 0x81, 0x83].contains(&operation.sighash)
+                    "p2tr-script-path" | "p2tr-sale-authorization"
+                        if (operation.kind != "p2tr-sale-authorization"
+                            || operation.sighash == 0x83)
+                            && [0, 1, 3, 0x81, 0x83].contains(&operation.sighash)
                             && operation
                                 .public_key
                                 .parse::<bitcoin::secp256k1::XOnlyPublicKey>()
@@ -571,6 +575,21 @@ impl PsbtBatchSigningPlanV1 {
             }
             for group in groups.values() {
                 for op in group {
+                    if op.kind == "p2tr-sale-authorization" {
+                        if group.len() != 1
+                            || entry.operations.len() != 1
+                            || entry.input_count != 1
+                            || entry.finalize
+                            || entry.review_facts.level
+                                != crate::ordinals::shield::WarningLevel::Warn
+                            || !entry.review_facts.reasons.iter().any(|r| {
+                                r.code == crate::review_facts::ReviewReasonCodeV1::ConditionalSale
+                            })
+                        {
+                            return Err("Invalid conditional sale operation".into());
+                        }
+                        continue;
+                    }
                     if ![0, 1].contains(&op.sighash)
                         && !group.iter().any(|other| {
                             other.leaf_hash == op.leaf_hash
