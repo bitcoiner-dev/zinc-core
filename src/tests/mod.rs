@@ -28,6 +28,7 @@ pub mod persistence_scope;
 pub mod policy_refusals;
 pub mod prevout_authentication;
 pub mod profiles;
+pub mod purchase_review_path;
 pub mod rune_transfer;
 pub mod secret_lifetimes;
 pub mod sign_intent;
