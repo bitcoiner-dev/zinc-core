@@ -46,6 +46,7 @@ fn fixture(selective: bool) -> (ZincWallet, PsbtBatchRequestV1) {
     };
     crate::review_authority::use_hardware_profile(&mut wallet);
     let entry = |id: &str, selection, finalize| PsbtSigningEntryV1 {
+        parent_evidence: None,
         id: id.into(),
         psbt: prepared.prepared_psbt_base64.clone(),
         encoding: "base64".into(),

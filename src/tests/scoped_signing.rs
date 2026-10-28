@@ -338,6 +338,7 @@ pub(crate) fn batch_entry(
     finalize: bool,
 ) -> crate::psbt_batch::PsbtSigningEntryV1 {
     crate::psbt_batch::PsbtSigningEntryV1 {
+        parent_evidence: None,
         id: id.into(),
         psbt: encode(psbt),
         encoding: "base64".into(),

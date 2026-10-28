@@ -180,6 +180,10 @@ pub struct AnalysisResult {
     /// interpretation of a payload that predates this field.
     #[serde(default)]
     pub assets_verified: bool,
+    /// Txid-bound delivery of named confirmed inscriptions, with unknown
+    /// co-assets on unconfirmed ancestry. Never a complete/clean classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_delivery: Option<crate::review_facts::UnconfirmedDeliveryV1>,
 }
 
 /// Checks if a UTXO is safe to spend (not inscribed).
@@ -1354,6 +1358,7 @@ pub fn analyze_psbt_with_scope(
         // whether the inscription set it was handed is verified. Callers that
         // do know must say so via apply_asset_verification (or ShieldContext).
         assets_verified: false,
+        unconfirmed_delivery: None,
     })
 }
 

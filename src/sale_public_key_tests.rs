@@ -248,6 +248,7 @@ fn public_resolution_does_not_enable_software_signing_or_bypass_review_freshness
         version: 1,
         review: None,
         entries: vec![PsbtSigningEntryV1 {
+            parent_evidence: None,
             id: "public-key-fixture".into(),
             psbt: psbt.into(),
             encoding: "base64".into(),

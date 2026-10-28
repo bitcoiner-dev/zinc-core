@@ -117,10 +117,14 @@ pub struct PurchaseReviewCapture {
     psbt: Psbt,
     foreign: BTreeMap<OutPoint, bitcoin::TxOut>,
     network: bitcoin::Network,
-    generic: bool,
     generic_capture_id: Option<String>,
 }
+struct UnconfirmedEvidence {
+    ancestors: Vec<String>,
+    root_scripts: Vec<bitcoin::ScriptBuf>,
+}
 pub struct ResolvedPurchaseReview {
+    unconfirmed: Option<UnconfirmedEvidence>,
     capture: PurchaseReviewCapture,
     foreign_transactions: BTreeMap<Txid, Transaction>,
     foreign_assets: ResolvedAssets,
@@ -264,7 +268,6 @@ impl ZincWallet {
             psbt,
             foreign,
             network: self.network(),
-            generic: !purchase,
             generic_capture_id: None,
         })
     }
@@ -348,6 +351,128 @@ impl ZincWallet {
         crate::review_facts::apply_encoding_findings(&mut analysis, &capture.entry.psbt)?;
         Ok((prepared, analysis))
     }
+    fn apply_unconfirmed_delivery(
+        &self,
+        capture: &PurchaseReviewCapture,
+        evidence: Option<&UnconfirmedEvidence>,
+        assets: &ResolvedAssets,
+        psbt: &Psbt,
+        analysis: &mut AnalysisResult,
+    ) -> Result<(), String> {
+        let Some(evidence) = evidence else {
+            return Ok(());
+        };
+        // New pending-ancestry device signing needs its own qualification. Keep
+        // the existing confirmed hardware review behavior unchanged.
+        if !matches!(self.kind, crate::builder::WalletKind::Seed { .. }) {
+            return Err(capture.blocked("unsupported_request", None));
+        }
+        // This first foreign-ancestry capability cannot dispose of a wallet root,
+        // nor use unconfirmed wallet funding (including a clean CPFP exception).
+        if evidence
+            .root_scripts
+            .iter()
+            .any(|script| self.owns_output_script(script))
+        {
+            return Err(capture.blocked("unsupported_request", None));
+        }
+        let snapshots = self.collect_utxo_snapshots();
+        for (index, input) in psbt.unsigned_tx.input.iter().enumerate() {
+            let prevout = psbt
+                .spend_utxo(index)
+                .map_err(|_| "purchase.missing_prevout")?;
+            if self.owns_output_script(&prevout.script_pubkey)
+                && !snapshots.iter().any(|(op, height, _)| {
+                    *op == input.previous_output.to_string() && height.is_some()
+                })
+            {
+                return Err(capture.blocked("unsupported_request", Some(&input.previous_output)));
+            }
+        }
+        if assets.inscriptions.is_empty() || assets.inscriptions.len() > 128 {
+            return Err(capture.blocked("asset_identity_unverified", None));
+        }
+        let carriers: BTreeSet<_> = assets
+            .inscriptions
+            .iter()
+            .map(|asset| asset.satpoint.outpoint)
+            .collect();
+        let mut start = 0u64;
+        for (index, input) in psbt.unsigned_tx.input.iter().enumerate() {
+            let value = psbt
+                .spend_utxo(index)
+                .map_err(|_| "purchase.missing_prevout")?
+                .value
+                .to_sat();
+            let end = start.checked_add(value).ok_or("purchase.money_overflow")?;
+            if carriers.contains(&input.previous_output) {
+                let mut cursor = 0u64;
+                let mut preserved = 0u64;
+                for output in &psbt.unsigned_tx.output {
+                    let output_end = cursor
+                        .checked_add(output.value.to_sat())
+                        .ok_or("purchase.money_overflow")?;
+                    let overlap = end.min(output_end).saturating_sub(start.max(cursor));
+                    if overlap > 0 {
+                        if !self.vault_wallet.is_mine(output.script_pubkey.clone()) {
+                            return Err(capture
+                                .blocked("unsupported_request", Some(&input.previous_output)));
+                        }
+                        preserved = preserved
+                            .checked_add(overlap)
+                            .ok_or("purchase.money_overflow")?;
+                    }
+                    cursor = output_end;
+                }
+                if preserved != value {
+                    return Err(
+                        capture.blocked("unsupported_request", Some(&input.previous_output))
+                    );
+                }
+            }
+            start = end;
+        }
+        // Every known inscription in this initial class is an incoming named
+        // asset. Other counterparty inputs remain their disposal responsibility;
+        // none of this clears protection on any wallet output or descendant.
+        let mut ids = Vec::new();
+        for asset in &assets.inscriptions {
+            let destination = analysis
+                .inscription_destinations
+                .get(&asset.id)
+                .ok_or("purchase.asset_identity_unverified")?;
+            let output = destination
+                .vout
+                .and_then(|vout| psbt.unsigned_tx.output.get(vout as usize))
+                .ok_or("purchase.asset_preservation_failed")?;
+            if !self.vault_wallet.is_mine(output.script_pubkey.clone()) {
+                return Err(capture.blocked("unsupported_request", Some(&asset.satpoint.outpoint)));
+            }
+            ids.push(asset.id.clone());
+        }
+        ids.sort();
+        ids.dedup();
+        let delivery = crate::review_facts::UnconfirmedDeliveryV1 {
+            version: 1,
+            ancestor_txids: evidence.ancestors.clone(),
+            inscription_ids: ids,
+            incomplete_output_classification: true,
+        };
+        delivery.validate()?;
+        analysis.unconfirmed_delivery = Some(delivery);
+        analysis.assets_verified = false;
+        if analysis.warning_level == crate::ordinals::shield::WarningLevel::Safe {
+            analysis.warning_level = crate::ordinals::shield::WarningLevel::Warn;
+        }
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::UnconfirmedAncestry,
+                crate::ordinals::shield::WarningLevel::Warn,
+                None,
+            ));
+        Ok(())
+    }
     pub fn apply_purchase_review(
         &mut self,
         resolved: ResolvedPurchaseReview,
@@ -359,11 +484,20 @@ impl ZincWallet {
         {
             return Err(crate::review_facts::blocked("review_stale", None, false));
         }
-        let entry_psbt = Self::encode_psbt_base64(&capture.psbt);
-        let (prepared, analysis) = self.analyze_authenticated_foreign_review(
+        // Bind amount enrichment to the original caller bytes, as generic review
+        // does. capture.psbt may already contain wallet-owned parent enrichment.
+        let entry_psbt = capture.entry.psbt.clone();
+        let (prepared, mut analysis) = self.analyze_authenticated_foreign_review(
             &capture,
             &resolved.foreign_transactions,
             &resolved.foreign_assets,
+        )?;
+        self.apply_unconfirmed_delivery(
+            &capture,
+            resolved.unconfirmed.as_ref(),
+            &resolved.foreign_assets,
+            &prepared,
+            &mut analysis,
         )?;
         if !analysis.sat_flow_reliable
             || !analysis.inscriptions_burned.is_empty()
@@ -707,14 +841,33 @@ impl PurchaseReviewCapture {
         ord: &crate::ordinals::OrdClient,
         esplora_url: &str,
     ) -> Result<ResolvedPurchaseReview, String> {
+        use esplora_client::Sleeper;
+        match futures_util::future::select(
+            Box::pin(self.resolve_inner(ord, esplora_url)),
+            Box::pin(crate::builder::SyncSleeper::sleep(
+                std::time::Duration::from_secs(120),
+            )),
+        )
+        .await
+        {
+            futures_util::future::Either::Left((result, _)) => result,
+            futures_util::future::Either::Right(_) => {
+                Err(crate::review_facts::blocked("review_stale", None, false))
+            }
+        }
+    }
+    async fn resolve_inner(
+        self,
+        ord: &crate::ordinals::OrdClient,
+        esplora_url: &str,
+    ) -> Result<ResolvedPurchaseReview, String> {
         let chain = configured_esplora_client(esplora_url)
             .map_err(|_| self.blocked("backend_unavailable", None))?;
-        let chain_height = chain
-            .get_height()
+        let chain_height = crate::ancestry::height(&chain)
             .await
-            .map_err(|_| self.blocked("backend_unavailable", None))?;
+            .map_err(|error| self.blocked(error.0, None))?;
         let ord_height = ord
-            .get_indexing_height()
+            .get_bounded_cpfp_height()
             .await
             .map_err(|_| self.blocked("indexer_unavailable", None))?;
         if chain_height < self.context.height
@@ -725,131 +878,155 @@ impl PurchaseReviewCapture {
         if ord_height < chain_height {
             return Err(self.blocked("indexer_stale", None));
         }
-        // Generic site requests have no declared package semantics. Anchor all
-        // foreign observations to the captured wallet chain and a stable tip.
-        let stable_tip = if self.generic {
-            let genesis = chain
-                .get_block_hash(0)
+        // Both explicit and generic reviews use the same network/tip anchors.
+        let read_hash = |height| crate::ancestry::block_hash(&chain, height);
+        if read_hash(0)
+            .await
+            .map_err(|error| self.blocked(error.0, None))?
+            != bitcoin::blockdata::constants::genesis_block(self.network).block_hash()
+            || read_hash(self.context.height)
                 .await
-                .map_err(|_| self.blocked("backend_unavailable", None))?;
-            if genesis != bitcoin::blockdata::constants::genesis_block(self.network).block_hash()
-                || chain
-                    .get_block_hash(self.context.height)
-                    .await
-                    .map_err(|_| self.blocked("backend_unavailable", None))?
-                    != self.context.tip_hash
-            {
-                return Err(self.blocked("chain_mismatch", None));
-            }
-            Some(
-                chain
-                    .get_block_hash(chain_height)
-                    .await
-                    .map_err(|_| self.blocked("backend_unavailable", None))?,
-            )
-        } else {
-            None
-        };
-        let mut transactions = BTreeMap::new();
-        let mut parent_bytes = 0usize;
-        for (outpoint, expected) in &self.foreign {
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                transactions.entry(outpoint.txid)
-            {
-                let tx = chain
-                    .get_tx(&outpoint.txid)
-                    .await
-                    .map_err(|_| self.blocked("backend_unavailable", Some(outpoint)))?
-                    .ok_or_else(|| self.blocked("parent_unavailable", Some(outpoint)))?;
-                let status = chain
-                    .get_tx_status(&outpoint.txid)
-                    .await
-                    .map_err(|_| self.blocked("backend_unavailable", None))?;
-                if tx.compute_txid() != outpoint.txid {
-                    return Err(self.blocked("parent_identity_mismatch", Some(outpoint)));
-                }
-                if !status.confirmed {
-                    return Err(self.blocked("parent_unconfirmed", Some(outpoint)));
-                }
-                let confirmed_height = status
-                    .block_height
-                    .ok_or_else(|| self.blocked("status_unavailable", Some(outpoint)))?;
-                if confirmed_height > chain_height {
-                    return Err(self.blocked("evidence_inconsistent", Some(outpoint)));
-                }
-                if confirmed_height > ord_height {
-                    return Err(self.blocked("indexer_stale", Some(outpoint)));
-                }
-                if self.generic {
-                    let height = status
-                        .block_height
-                        .ok_or_else(|| self.blocked("indexer_stale", Some(outpoint)))?;
-                    let reported_hash = status
-                        .block_hash
-                        .ok_or_else(|| self.blocked("status_unavailable", Some(outpoint)))?;
-                    if reported_hash
-                        != chain
-                            .get_block_hash(height)
-                            .await
-                            .map_err(|_| self.blocked("backend_unavailable", None))?
-                    {
-                        return Err(self.blocked("chain_mismatch", Some(outpoint)));
-                    }
-                }
-                if self.generic {
-                    parent_bytes = parent_bytes
-                        .checked_add(tx.total_size())
-                        .filter(|bytes| *bytes <= MAX_GENERIC_PARENT_BYTES)
-                        .ok_or_else(|| self.blocked("parent_resource_limit", Some(outpoint)))?;
-                }
-                slot.insert(tx);
-            }
-            if transactions[&outpoint.txid]
-                .output
-                .get(outpoint.vout as usize)
-                != Some(expected)
-            {
-                return Err(self.blocked("prevout_mismatch", Some(outpoint)));
-            }
-            let output_status = chain
-                .get_output_status(&outpoint.txid, u64::from(outpoint.vout))
+                .map_err(|error| self.blocked(error.0, None))?
+                != self.context.tip_hash
+        {
+            return Err(self.blocked("chain_mismatch", None));
+        }
+        let stable_tip = Some(
+            read_hash(chain_height)
                 .await
-                .map_err(|_| self.blocked("backend_unavailable", Some(outpoint)))?
-                .ok_or_else(|| self.blocked("status_unavailable", Some(outpoint)))?;
-            if output_status.spent {
-                return Err(self.blocked("outpoint_spent", Some(outpoint)));
+                .map_err(|error| self.blocked(error.0, None))?,
+        );
+        let supplied = crate::ancestry::SuppliedParents::collect(
+            &self.psbt,
+            self.entry.parent_evidence.as_ref(),
+        )
+        .map_err(|error| self.blocked(error.0, None))?;
+        let evidence = crate::ancestry::AncestryEvidence::resolve(
+            &chain,
+            &self.foreign,
+            chain_height,
+            ord_height,
+            &supplied,
+        )
+        .await
+        .map_err(|error| self.blocked(error.code, error.origin.as_ref()))?;
+        // An explicit name is only a constraint, never permission to interpret
+        // an unconfirmed reveal witness as stable inscription identity.
+        if !evidence.unconfirmed.is_empty() {
+            for id in self
+                .entry
+                .purchase
+                .iter()
+                .flat_map(|declaration| &declaration.inscription_ids)
+            {
+                let reveal = id
+                    .split_once('i')
+                    .and_then(|(id, _)| id.parse::<Txid>().ok())
+                    .ok_or_else(|| self.blocked("asset_identity_unverified", None))?;
+                evidence
+                    .verify_named_reveal(&chain, reveal, chain_height, ord_height)
+                    .await
+                    .map_err(|error| self.blocked(error.0, None))?;
             }
         }
-        let utxos = self
-            .foreign
+        let utxos = evidence
+            .roots
             .iter()
-            .map(|(outpoint, txout)| (outpoint.to_string(), txout.value.to_sat()))
+            .map(|(op, out)| (op.to_string(), out.value.to_sat()))
             .collect::<Vec<_>>();
-        let scripts = self
-            .foreign
+        let scripts = evidence
+            .roots
             .iter()
-            .map(|(outpoint, txout)| (outpoint.to_string(), txout.script_pubkey.clone()))
+            .map(|(op, out)| (op.to_string(), out.script_pubkey.clone()))
             .collect();
-        let assets = ord
+        let mut assets = ord
+            .clone()
+            .with_bounded_ancestry_assets()
             .resolve_assets_for_owned_utxos(&utxos, &scripts, self.network)
             .await
             .map_err(|_| self.blocked("asset_identity_unverified", None))?;
+        let unconfirmed = if evidence.unconfirmed.is_empty() {
+            None
+        } else {
+            // The first capability proves already-indexed inscriptions only.
+            // Rune transformations and rare-sat ancestry need separate claims.
+            if !assets.outpoint_runes.is_empty() || !assets.rare_sat_outpoints.is_empty() {
+                return Err(self.blocked("unsupported_request", None));
+            }
+            if assets.inscriptions.len() > 128 {
+                return Err(self.blocked("parent_resource_limit", None));
+            }
+            let mut carried = Vec::new();
+            let mut reveals = BTreeSet::new();
+            for mut inscription in std::mem::take(&mut assets.inscriptions) {
+                if let Some((outpoint, offset)) = evidence
+                    .trace(
+                        inscription.satpoint.outpoint,
+                        inscription.satpoint.offset,
+                        &self.foreign,
+                    )
+                    .map_err(|error| self.blocked(error.0, None))?
+                {
+                    let reveal = inscription
+                        .id
+                        .split_once('i')
+                        .and_then(|(id, _)| id.parse::<Txid>().ok())
+                        .ok_or_else(|| self.blocked("asset_identity_unverified", None))?;
+                    if reveals.insert(reveal) {
+                        evidence
+                            .verify_named_reveal(&chain, reveal, chain_height, ord_height)
+                            .await
+                            .map_err(|error| self.blocked(error.0, None))?;
+                    }
+                    inscription.satpoint.outpoint = outpoint;
+                    inscription.satpoint.offset = offset;
+                    inscription.value = Some(self.foreign[&outpoint].value.to_sat());
+                    carried.push(inscription);
+                } else {
+                    // Counterparty disposal permission covers unknown assets,
+                    // not silently dropping an indexed asset from this narrow
+                    // proof. Broader known-asset outcomes need separate policy.
+                    return Err(self.blocked("unsupported_request", None));
+                }
+            }
+            if carried.is_empty() {
+                return Err(self.blocked("asset_identity_unverified", None));
+            }
+            assets.inscriptions = carried;
+            assets.protected_outpoints = assets
+                .inscriptions
+                .iter()
+                .map(|i| i.satpoint.outpoint)
+                .collect();
+            Some(UnconfirmedEvidence {
+                ancestors: evidence
+                    .unconfirmed
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                root_scripts: evidence
+                    .roots
+                    .values()
+                    .map(|out| out.script_pubkey.clone())
+                    .collect(),
+            })
+        };
+        let transactions = evidence.transactions;
         if let Some(tip) = stable_tip {
-            if chain
-                .get_height()
+            if crate::ancestry::height(&chain)
                 .await
-                .map_err(|_| self.blocked("backend_unavailable", None))?
+                .map_err(|error| self.blocked(error.0, None))?
                 != chain_height
-                || chain
-                    .get_block_hash(chain_height)
+                || crate::ancestry::block_hash(&chain, chain_height)
                     .await
-                    .map_err(|_| self.blocked("backend_unavailable", None))?
+                    .map_err(|error| self.blocked(error.0, None))?
                     != tip
             {
                 return Err(self.blocked("review_stale", None));
             }
         }
         Ok(ResolvedPurchaseReview {
+            unconfirmed,
             capture: self,
             foreign_transactions: transactions,
             foreign_assets: assets,
@@ -898,6 +1075,9 @@ impl ZincWallet {
             if !self.owns_output_script(&prevout.script_pubkey) {
                 return Ok(true);
             }
+        }
+        if entry.parent_evidence.is_some() {
+            return Err("parent.unused_evidence".into());
         }
         Ok(false)
     }
@@ -1030,13 +1210,20 @@ impl ZincWallet {
         {
             return Err(crate::review_facts::review_account_mismatch(account, input));
         }
-        let (prepared, analysis) = self
+        let (prepared, mut analysis) = self
             .analyze_authenticated_foreign_review(
                 capture,
                 &resolved.foreign_transactions,
                 &resolved.foreign_assets,
             )
             .map_err(generic_error)?;
+        self.apply_unconfirmed_delivery(
+            capture,
+            resolved.unconfirmed.as_ref(),
+            &resolved.foreign_assets,
+            &prepared,
+            &mut analysis,
+        )?;
         if !analysis.sat_flow_reliable
             || !analysis.inscriptions_burned.is_empty()
             || !analysis.rare_sats_burned.is_empty()
@@ -1332,6 +1519,7 @@ pub(crate) fn prepare_generic_fixture_reviews(
             .map(|parent| (parent.compute_txid(), parent))
             .collect();
         wallet.apply_generic_psbt_review(ResolvedPurchaseReview {
+            unconfirmed: None,
             capture,
             foreign_transactions,
             foreign_assets: ResolvedAssets::default(),
@@ -1434,6 +1622,7 @@ mod tests {
         }
         assets.protected_outpoints.insert(outpoint);
         ResolvedPurchaseReview {
+            unconfirmed: None,
             capture,
             foreign_transactions: [(foreign.compute_txid(), foreign)].into_iter().collect(),
             foreign_assets: assets,
@@ -1470,6 +1659,7 @@ mod tests {
             assets.protected_outpoints.insert(outpoint);
         }
         ResolvedPurchaseReview {
+            unconfirmed: None,
             capture,
             foreign_transactions: [(foreign.compute_txid(), foreign)].into_iter().collect(),
             foreign_assets: assets,
@@ -1566,6 +1756,7 @@ mod tests {
             .map(|parent| (parent.compute_txid(), parent))
             .collect();
         ResolvedPurchaseReview {
+            unconfirmed: None,
             capture,
             foreign_transactions,
             foreign_assets: ResolvedAssets::default(),
@@ -3443,6 +3634,26 @@ mod tests {
                 .await;
             server.mock("POST","/outputs").with_body(serde_json::json!([{"indexed":true,"outpoint":outpoint.to_string(),"transaction":outpoint.txid.to_string(),"value":if case=="wrong-ord-value" {1}else {20_000},"sat_ranges":[[10,20010]],"address":bitcoin::Address::from_script(&foreign.output[0].script_pubkey,bitcoin::Network::Regtest).unwrap().to_string(),"inscriptions":[id],"runes":{}}]).to_string()).create_async().await;
             server.mock("GET",format!("/inscription/{id}").as_str()).with_body(serde_json::json!({"id":id,"number":1,"satpoint":format!("{}:{}:0",outpoint.txid,i32::from(case=="wrong-asset-location")),"content_type":"image/png","value":20_000}).to_string()).create_async().await;
+            if case == "unconfirmed" {
+                for input in &foreign.input {
+                    server
+                        .mock(
+                            "GET",
+                            format!("/tx/{}/status", input.previous_output.txid).as_str(),
+                        )
+                        .with_status(404)
+                        .create_async()
+                        .await;
+                    server
+                        .mock(
+                            "GET",
+                            format!("/tx/{}/raw", input.previous_output.txid).as_str(),
+                        )
+                        .with_status(404)
+                        .create_async()
+                        .await;
+                }
+            }
             let result = capture
                 .resolve(
                     &crate::ordinals::OrdClient::new(server.url()),
@@ -3497,10 +3708,10 @@ mod tests {
                     "missing-height" | "missing-block-hash" | "missing-outspend" => {
                         "REVIEW_STATUS_UNAVAILABLE"
                     }
-                    "future-height" => "REVIEW_EVIDENCE_INCONSISTENT",
+                    "future-height" | "parent-missing" => "REVIEW_EVIDENCE_INCONSISTENT",
                     "wallet-behind" | "wallet-ahead" | "tip-changed" => "REVIEW_STALE",
-                    "unconfirmed" => "REVIEW_PARENT_UNCONFIRMED",
-                    "parent-missing" => "REVIEW_PARENT_UNAVAILABLE",
+                    // The unresolved ancestor behind this synthetic unconfirmed transaction is absent.
+                    "unconfirmed" => "REVIEW_PARENT_UNAVAILABLE",
                     "prevout-mismatch" => "REVIEW_PREVOUT_MISMATCH",
                     "spent" => "REVIEW_OUTPOINT_SPENT",
                     "indexer-lag" => "REVIEW_INDEXER_STALE",
@@ -3546,6 +3757,20 @@ mod tests {
             server
                 .mock("GET", "/blockheight")
                 .with_body(if case == "indexer-lag" { "99" } else { "100" })
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/block-height/0")
+                .with_body(
+                    bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                        .block_hash()
+                        .to_string(),
+                )
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/block-height/100")
+                .with_body("00".repeat(32))
                 .create_async()
                 .await;
             let mut raw = foreign.clone();
@@ -4039,6 +4264,7 @@ mod tests {
                 }
             }
             wallet.apply_generic_psbt_review(ResolvedPurchaseReview {
+                unconfirmed: None,
                 capture,
                 foreign_transactions: parents
                     .iter()
@@ -4079,6 +4305,7 @@ mod tests {
             assets: ResolvedAssets,
         ) -> ResolvedPurchaseReview {
             ResolvedPurchaseReview {
+                unconfirmed: None,
                 capture,
                 foreign_transactions: [(foreign.compute_txid(), foreign)].into_iter().collect(),
                 foreign_assets: assets,
@@ -4896,6 +5123,7 @@ mod tests {
                         assets.protected_outpoints.insert(outpoint);
                     }
                     let review = wallet.apply_purchase_review(ResolvedPurchaseReview {
+                        unconfirmed: None,
                         capture,
                         foreign_transactions: parents
                             .iter()

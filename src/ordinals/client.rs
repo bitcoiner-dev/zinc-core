@@ -68,6 +68,7 @@ pub struct OrdClient {
     base_url: String,
     http_client: Client,
     bulk_inscriptions: bool,
+    bounded_ancestry_assets: bool,
 }
 
 #[derive(Deserialize)]
@@ -765,7 +766,14 @@ impl OrdClient {
             // reqwest::Client::new() works on both native and WASM
             http_client: Client::new(),
             bulk_inscriptions: false,
+            bounded_ancestry_assets: false,
         }
+    }
+
+    /// Operation-local limits; do not cap ordinary wallet holdings at 128.
+    pub(crate) fn with_bounded_ancestry_assets(mut self) -> Self {
+        self.bounded_ancestry_assets = true;
+        self
     }
 
     /// Fetch inscription ids and output references for an address.
@@ -1027,8 +1035,11 @@ impl OrdClient {
         )
         .await?;
         ensure_ord_success(&response, BackendOperationV1::RuneInfo)?;
-        let parsed: RuneInfoResponse =
-            parse_ord_json(response, BackendOperationV1::RuneInfo).await?;
+        let parsed: RuneInfoResponse = if self.bounded_ancestry_assets {
+            Self::parse_inscriptions_response(response).await?
+        } else {
+            parse_ord_json(response, BackendOperationV1::RuneInfo).await?
+        };
 
         let id = parsed
             .id
@@ -1075,7 +1086,11 @@ impl OrdClient {
         )
         .await?;
         ensure_ord_success(&response, BackendOperationV1::Outputs)?;
-        let raw: serde_json::Value = parse_ord_json(response, BackendOperationV1::Outputs).await?;
+        let raw: serde_json::Value = if self.bounded_ancestry_assets {
+            Self::parse_inscriptions_response(response).await?
+        } else {
+            parse_ord_json(response, BackendOperationV1::Outputs).await?
+        };
         if require_complete_assets {
             let entries = raw
                 .as_array()
@@ -1304,6 +1319,14 @@ impl OrdClient {
                     rare_sat_outpoints.insert(op, summary);
                 }
             }
+            if self.bounded_ancestry_assets
+                && inscription_ids
+                    .len()
+                    .checked_add(e.inscriptions.len())
+                    .is_none_or(|n| n > 128)
+            {
+                return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
+            }
             inscription_ids.extend(e.inscriptions.iter().cloned());
             let entry_balances = parse_runes_balances_value(&e.runes);
             if let Some(op) = outpoint {
@@ -1332,6 +1355,9 @@ impl OrdClient {
                     distinct_names.push(name.clone());
                 }
             }
+        }
+        if self.bounded_ancestry_assets && distinct_names.len() > 128 {
+            return Err(OrdError::invalid_response(BackendOperationV1::RuneInfo));
         }
         // Both metadata families depend on outputs, not on each other. Keep each
         // bounded and share the existing origin admission/cooldown budget.

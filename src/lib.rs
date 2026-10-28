@@ -38,6 +38,7 @@ mod logging;
 // Core modules
 /// Backend-paginated Activity reads, separate from current-state sync.
 pub mod activity;
+mod ancestry;
 pub mod backend_error;
 pub mod backend_pacing;
 pub mod backend_receipt;

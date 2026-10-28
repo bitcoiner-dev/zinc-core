@@ -36,6 +36,7 @@ fn declaration(ids: Vec<String>) -> SaleDeclarationV1 {
 }
 fn entry(id: &str, psbt: &Psbt, sale: SaleDeclarationV1) -> PsbtSigningEntryV1 {
     PsbtSigningEntryV1 {
+        parent_evidence: None,
         id: id.into(),
         psbt: encode(psbt),
         encoding: "base64".into(),

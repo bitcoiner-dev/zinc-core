@@ -41,3 +41,6 @@ pub mod index_account_scope;
 
 pub mod scoped_signing;
 pub mod v3_funding;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod supplied_parent_review;

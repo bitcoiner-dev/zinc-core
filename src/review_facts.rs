@@ -7,6 +7,50 @@ use bitcoin::Psbt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
+/// Named, already-indexed inscription delivery is proven; alternative ancestor
+/// witnesses may still add co-assets. This is display evidence, not a host
+/// constructor for signing or clean-output authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnconfirmedDeliveryV1 {
+    pub version: u8,
+    pub ancestor_txids: Vec<String>,
+    pub inscription_ids: Vec<String>,
+    pub incomplete_output_classification: bool,
+}
+impl UnconfirmedDeliveryV1 {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let hash = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        };
+        if self.version != 1
+            || !self.incomplete_output_classification
+            || self.ancestor_txids.is_empty()
+            || self.ancestor_txids.len() > 25
+            || self.inscription_ids.is_empty()
+            || self.inscription_ids.len() > 128
+            || self.ancestor_txids.iter().any(|id| !hash(id))
+            || self.ancestor_txids.iter().collect::<HashSet<_>>().len() != self.ancestor_txids.len()
+            || self.inscription_ids.iter().collect::<HashSet<_>>().len()
+                != self.inscription_ids.len()
+            || self.inscription_ids.iter().any(|id| {
+                id.split_once('i').is_none_or(|(txid, index)| {
+                    !hash(txid)
+                        || index
+                            .parse::<u32>()
+                            .ok()
+                            .is_none_or(|n| n.to_string() != index)
+                })
+            })
+        {
+            return Err("review.invalid_unconfirmed_delivery".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingCode {
@@ -31,6 +75,7 @@ pub enum FindingCode {
     ExcessiveFee,
     DustOutput,
     TrailingPsbtData,
+    UnconfirmedAncestry,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -83,6 +128,8 @@ pub enum ReviewReasonCodeV1 {
     IncomingAssetsUnverified,
     /// Another party can still change what this input's spend commits to.
     UnboundInput,
+    /// Named delivery is proven but ancestor witnesses may add other assets.
+    UnconfirmedAncestry,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -115,9 +162,38 @@ pub struct ReviewFactsV1 {
     pub incoming_postage_allocations: Option<BTreeMap<u32, IncomingPostageAllocationV1>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<ReviewReasonV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_delivery: Option<UnconfirmedDeliveryV1>,
 }
 impl ReviewFactsV1 {
     pub(crate) fn validate(&self, inputs: usize) -> Result<(), String> {
+        if let Some(delivery) = &self.unconfirmed_delivery {
+            delivery.validate()?;
+            if self.level == WarningLevel::Safe
+                || self.informational_only
+                || (self.level == WarningLevel::Warn
+                    && !self
+                        .reasons
+                        .iter()
+                        .any(|r| r.code == ReviewReasonCodeV1::UnconfirmedAncestry))
+                || !self
+                    .findings
+                    .iter()
+                    .any(|f| f.code == FindingCode::UnconfirmedAncestry)
+            {
+                return Err("review.invalid_facts".into());
+            }
+        } else if self
+            .findings
+            .iter()
+            .any(|f| f.code == FindingCode::UnconfirmedAncestry)
+            || self
+                .reasons
+                .iter()
+                .any(|r| r.code == ReviewReasonCodeV1::UnconfirmedAncestry)
+        {
+            return Err("review.invalid_facts".into());
+        }
         if self.reasons.len() > 64
             || self
                 .reasons
@@ -206,6 +282,7 @@ pub(crate) fn derive_review_facts(
         findings: analysis.findings.clone(),
         incoming_postage_allocations: None,
         reasons: Vec::new(),
+        unconfirmed_delivery: analysis.unconfirmed_delivery.clone(),
     };
     if analysis.warning_level == WarningLevel::Danger
         || analysis
@@ -235,7 +312,11 @@ pub(crate) fn derive_review_facts(
                 .try_fold(0u64, |sum, o| sum.checked_add(o.value)),
         );
     if !analysis.assets_verified {
-        reasons.push(reason(R::AssetsUnverified));
+        reasons.push(reason(if analysis.unconfirmed_delivery.is_some() {
+            R::UnconfirmedAncestry
+        } else {
+            R::AssetsUnverified
+        }));
     }
     if !analysis.sat_flow_reliable {
         reasons.push(reason(R::SatFlowUnreliable));
@@ -614,6 +695,7 @@ pub enum ReviewBlockedCodeV1 {
     ParentUnavailable,
     ParentIdentityMismatch,
     ParentUnconfirmed,
+    NamedInscriptionUnconfirmed,
     IndexerStale,
     OutpointSpent,
     PrevoutMismatch,
@@ -635,6 +717,7 @@ impl ReviewBlockedCodeV1 {
             Self::ParentUnavailable => "REVIEW_PARENT_UNAVAILABLE",
             Self::ParentIdentityMismatch => "REVIEW_PARENT_IDENTITY_MISMATCH",
             Self::ParentUnconfirmed => "REVIEW_PARENT_UNCONFIRMED",
+            Self::NamedInscriptionUnconfirmed => "REVIEW_NAMED_INSCRIPTION_UNCONFIRMED",
             Self::IndexerStale => "REVIEW_INDEXER_STALE",
             Self::OutpointSpent => "REVIEW_OUTPOINT_SPENT",
             Self::PrevoutMismatch => "REVIEW_PREVOUT_MISMATCH",
@@ -841,6 +924,7 @@ mod tests {
             informational_only: false,
             findings: vec![],
             incoming_postage_allocations: None,
+            unconfirmed_delivery: None,
             reasons: vec![ReviewReasonV1::new(
                 ReviewReasonCodeV1::CautionFindings,
                 None,

@@ -322,6 +322,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, _)| PsbtSigningEntryV1 {
+                    parent_evidence: None,
                     id: format!("n{i}"),
                     psbt: String::new(),
                     encoding: "base64".into(),

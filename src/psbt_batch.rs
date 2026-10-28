@@ -8,6 +8,55 @@ use std::collections::HashSet;
 pub const MAX_BATCH_ENTRIES: usize = 16;
 pub const MAX_BATCH_REQUEST_BYTES: usize = 512 * 1024;
 pub const MAX_BATCH_PSBT_BYTES: usize = 256 * 1024;
+pub const MAX_SUPPLIED_PARENT_BYTES: usize = 128 * 1024;
+pub const MAX_SUPPLIED_PARENTS: usize = 25;
+
+/// Untrusted transaction bytes, not host-authored asset or signing authority.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ParentTransactionV1 {
+    pub txid: String,
+    pub raw_tx_hex: String,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ParentEvidenceV1 {
+    pub version: u8,
+    pub transactions: Vec<ParentTransactionV1>,
+}
+impl ParentEvidenceV1 {
+    pub(crate) fn validate(&self) -> Result<usize, String> {
+        if self.version != 1
+            || self.transactions.is_empty()
+            || self.transactions.len() > MAX_SUPPLIED_PARENTS
+        {
+            return Err("parent.invalid_evidence".into());
+        }
+        let mut ids = HashSet::new();
+        let mut bytes = 0usize;
+        let canonical = |text: &str| {
+            text.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        };
+        for parent in &self.transactions {
+            if parent.txid.len() != 64
+                || !canonical(&parent.txid)
+                || !ids.insert(&parent.txid)
+                || parent.raw_tx_hex.len() < 20
+                || parent.raw_tx_hex.len() % 2 != 0
+                || parent.raw_tx_hex.len() > 2 * MAX_SUPPLIED_PARENT_BYTES
+                || !canonical(&parent.raw_tx_hex)
+            {
+                return Err("parent.invalid_evidence".into());
+            }
+            bytes = bytes
+                .checked_add(parent.raw_tx_hex.len() / 2)
+                .filter(|n| *n <= MAX_SUPPLIED_PARENT_BYTES)
+                .ok_or("parent.evidence_resource_limit")?;
+        }
+        Ok(bytes)
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +88,8 @@ pub struct PsbtSigningEntryV1 {
     pub purchase: Option<crate::purchase::PurchaseDeclarationV1>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sale: Option<crate::sale::SaleDeclarationV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_evidence: Option<ParentEvidenceV1>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -75,7 +126,14 @@ impl PsbtBatchRequestV1 {
         let raw: serde_json::Value =
             serde_json::from_str(json).map_err(|_| "Invalid batch request")?;
         for entry in raw["entries"].as_array().ok_or("Invalid batch request")? {
-            for key in ["options", "operations", "caption", "purchase", "sale"] {
+            for key in [
+                "options",
+                "operations",
+                "caption",
+                "purchase",
+                "sale",
+                "parentEvidence",
+            ] {
                 if entry.get(key).is_some_and(serde_json::Value::is_null) {
                     return Err("Null batch control".into());
                 }
@@ -129,7 +187,22 @@ impl PsbtBatchRequestV1 {
         }
         let mut ids = HashSet::new();
         let mut total = 0usize;
+        let mut parent_bytes = 0usize;
+        let mut parent_count = 0usize;
         for entry in &self.entries {
+            if let Some(evidence) = &entry.parent_evidence {
+                if entry.sale.is_some() {
+                    return Err("parent.sale_evidence_unsupported".into());
+                }
+                parent_bytes = parent_bytes
+                    .checked_add(evidence.validate()?)
+                    .filter(|n| *n <= MAX_SUPPLIED_PARENT_BYTES)
+                    .ok_or("parent.evidence_resource_limit")?;
+                parent_count = parent_count
+                    .checked_add(evidence.transactions.len())
+                    .filter(|n| *n <= MAX_SUPPLIED_PARENTS)
+                    .ok_or("parent.evidence_resource_limit")?;
+            }
             if let Some(sale) = &entry.sale {
                 sale.validate()?;
             }
@@ -166,6 +239,8 @@ impl PsbtBatchRequestV1 {
             {
                 return Err("Batch exceeds size bound or noncanonical encoding".into());
             }
+            crate::ancestry::precheck_psbt(&bytes)
+                .map_err(|_| "Invalid or oversized PSBT parent")?;
             let psbt = Psbt::deserialize(&bytes).map_err(|_| "Invalid PSBT")?;
             if psbt.version != 0
                 || ![1, 2, 3].contains(&psbt.unsigned_tx.version.0)

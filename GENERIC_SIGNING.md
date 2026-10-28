@@ -56,6 +56,32 @@ software exception is described below.
 Existing first-party/reveal/BIP322 paths are unchanged. Native/WASM and actual
 browser/mobile qualification are separate evidence, not implied by this document.
 
+## Supplied parent evidence (private pending qualification)
+
+Software reviews may prove delivery of an already-confirmed, indexed inscription
+through a bounded set of pending ancestors. Direct parents may be included in
+standard PSBT `non_witness_utxo` fields. An ordinary generic or explicit purchase
+entry may also supply `parentEvidence: { version: 1, transactions: [{ txid,
+rawTxHex }] }` for deeper ancestry. Hex must be lowercase and canonical. No URLs,
+asset assertions or signing instructions are accepted in this object. At most
+25 sidecar transactions and 128 KiB combined raw sidecar bytes are admitted per
+batch; existing PSBT/batch byte limits still apply. Sale declarations cannot use it.
+
+Supplied bytes are untrusted. Core recomputes every txid, authenticates prevouts
+and complete ancestry, checks current confirmed/indexed roots and refuses
+conflicts, unused evidence and resource overruns. A supplied unpublished child
+may spend a currently unspent confirmed root; it cannot override a different
+observed spender. This proves conditional sat movement, not signatures, consensus
+validity, mempool admission or confirmation. No marketplace identity is involved.
+
+The resulting `unconfirmedDelivery` report is bound to the exact Core review and
+plan. It names proven inscription delivery while `assets_verified` remains false:
+alternative ancestor witnesses may add other assets. Preserve the entire purchase
+input carrier in wallet Ordinals outputs; wallet funding must be confirmed.
+Pending outputs remain protected. New reveals, wallet-owned ancestry roots and
+pending hardware signing are outside this initial capability. Existing confirmed
+hardware review and independent clean-CPFP proof rules remain unchanged.
+
 ## Standard external-signing operation contract
 
 `prepare_external_signing_request` and its WASM binding add an
