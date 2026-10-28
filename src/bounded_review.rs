@@ -183,7 +183,8 @@ mod tests {
         );
         (wallet, psbt)
     }
-    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn all_output_commitments_bound_clean_taproot_native_and_nested_funding() {
         for (scheme, payment) in [
             (AddressScheme::Unified, PaymentAddressType::NativeSegwit),
@@ -211,7 +212,8 @@ mod tests {
             }
         }
     }
-    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn refuses_weak_scope_protected_stale_unconfirmed_and_unproven_wallet_values() {
         let (mut wallet, psbt) = fixture(AddressScheme::Dual, PaymentAddressType::NativeSegwit);
         let indices = vec![1, 2];
@@ -233,7 +235,8 @@ mod tests {
         wallet.chain_observed_at_unix = Some(0);
         assert!(wallet.derive_wallet_bound(&psbt, &indices).is_err());
     }
-    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn sighash_proof_separates_unknown_foreign_amounts_from_fixed_wallet_debit() {
         use bitcoin::hashes::Hash;
         use bitcoin::sighash::{Prevouts, SighashCache};
@@ -298,7 +301,8 @@ mod tests {
                 .to_byte_array()
         );
     }
-    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn wallet_bound_shape_and_debit_ceiling_fail_closed() {
         let good = WalletBoundV1 {
             version: 1,

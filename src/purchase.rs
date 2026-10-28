@@ -1733,6 +1733,20 @@ mod tests {
         ready_utxos(&mut wallet);
         psbt = decode(&wallet.enrich_psbt_key_origins(&encode(&psbt)).unwrap());
         psbt.inputs[0].non_witness_utxo = None;
+        psbt.inputs[0].tap_key_sig = None;
+        let own_script = psbt.unsigned_tx.output[0].script_pubkey.clone();
+        let foreign_script = psbt.spend_utxo(0).unwrap().script_pubkey.clone();
+        psbt.unsigned_tx.output = vec![
+            TxOut {
+                value: Amount::from_sat(10000),
+                script_pubkey: own_script,
+            },
+            TxOut {
+                value: Amount::from_sat(49000),
+                script_pubkey: foreign_script,
+            },
+        ];
+        psbt.outputs = vec![Default::default(); 2];
         let mut entry = batch_entry("limited", &psbt, 1, false);
         entry.options.sign_inputs = Some(vec![1, 2]);
         (wallet, entry)
@@ -1749,7 +1763,8 @@ mod tests {
             sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
         }
     }
-    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn withheld_parents_produce_bound_review_and_exact_selected_plan_without_asset_claims() {
         for (scheme, payment) in [
             (
@@ -1819,7 +1834,8 @@ mod tests {
                 .unwrap());
         }
     }
-    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn wallet_bound_final_software_boundary_keeps_foreign_records_and_rechecks_protection() {
         for (scheme, payment) in [
             (
@@ -1923,7 +1939,8 @@ mod tests {
         file.write_all(serde_json::to_string_pretty(&rows).unwrap().as_bytes())
             .unwrap();
     }
-    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn withheld_parent_authority_refuses_mutated_amounts_scope_stale_state_and_declared_purchases()
     {
         let (mut wallet, entry) = limited_fixture(

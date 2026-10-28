@@ -522,6 +522,9 @@ async fn export_supplied_parent_review_vector() {
     let purchase = review_case("sidecar", true, PaymentAddressType::NativeSegwit, 1)
         .await
         .unwrap();
+    let published = review_case("published", false, PaymentAddressType::NativeSegwit, 2)
+        .await
+        .unwrap();
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -529,7 +532,7 @@ async fn export_supplied_parent_review_vector() {
         .unwrap();
     serde_json::to_writer_pretty(
         file,
-        &serde_json::json!({"version":1,"synthetic":true,"generic":generic,"purchase":purchase}),
+        &serde_json::json!({"version":1,"synthetic":true,"generic":generic,"purchase":purchase,"published":published}),
     )
     .unwrap();
 }
