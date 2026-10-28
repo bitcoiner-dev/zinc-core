@@ -2546,3 +2546,40 @@ fn listing_committed_by_wallet_all_signature_needs_no_buyer_binding() {
         .contains(&ReviewReasonV1::new(R::UnboundInput, Some(1))));
     wallet.sign_psbt_batch(&request).unwrap();
 }
+
+/// Payment and recovery declarations cannot promote a partial signature into
+/// a whole-transaction authorization. Captions have no effect on this boundary.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn partial_listing_modes_without_wallet_binding_refuse_independently_of_caption() {
+    for tweaked in [false, true] {
+        for origins in [false, true] {
+            for mode in [3, 0x81, 0x83] {
+                for caption in [
+                    "",
+                    "Sell the exact named assets",
+                    "https://unrelated.example",
+                ] {
+                    let (mut wallet, mut req, assets) = script_fixture(tweaked, origins);
+                    req.entries[0].caption = Some(caption.into());
+                    let ops = req.entries[0]
+                        .sale
+                        .as_mut()
+                        .unwrap()
+                        .script_operations
+                        .as_mut()
+                        .unwrap();
+                    ops.truncate(1);
+                    ops[0].sighash = mode;
+                    let proof = resolved(&mut wallet, &req, assets);
+                    assert_eq!(
+                        wallet.apply_sale_review(proof).unwrap_err(),
+                        "signing.commitment_insufficient"
+                    );
+                    assert!(wallet.preflight_psbt_batch_plan(&req).is_err());
+                    assert!(wallet.sign_psbt_batch(&req).is_err());
+                }
+            }
+        }
+    }
+}
