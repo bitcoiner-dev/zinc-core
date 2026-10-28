@@ -7,6 +7,23 @@ use bitcoin::Psbt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
+/// Direct parent observation, not an asset or signing guarantee. A supplied
+/// unpublished body and a failed lookup are Unknown, never Unconfirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputConfirmationStatus {
+    Confirmed,
+    Unconfirmed,
+    Unknown,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputConfirmationV1 {
+    pub input_index: usize,
+    pub txid: String,
+    pub status: InputConfirmationStatus,
+}
+
 /// Named, already-indexed inscription delivery is proven; alternative ancestor
 /// witnesses may still add co-assets. This is display evidence, not a host
 /// constructor for signing or clean-output authority.
@@ -76,6 +93,7 @@ pub enum FindingCode {
     DustOutput,
     TrailingPsbtData,
     UnconfirmedAncestry,
+    ForeignInputsUnverified,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -130,6 +148,7 @@ pub enum ReviewReasonCodeV1 {
     UnboundInput,
     /// Named delivery is proven but ancestor witnesses may add other assets.
     UnconfirmedAncestry,
+    ForeignInputsUnverified,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -164,9 +183,46 @@ pub struct ReviewFactsV1 {
     pub reasons: Vec<ReviewReasonV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfirmed_delivery: Option<UnconfirmedDeliveryV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_confirmations: Vec<InputConfirmationV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_bound: Option<crate::bounded_review::WalletBoundV1>,
 }
 impl ReviewFactsV1 {
     pub(crate) fn validate(&self, inputs: usize) -> Result<(), String> {
+        if let Some(bound) = &self.wallet_bound {
+            bound.validate(inputs)?;
+            if self.level == WarningLevel::Safe
+                || self.informational_only
+                || self.unconfirmed_delivery.is_some()
+                || !self.findings.iter().any(|f| {
+                    f.code == FindingCode::ForeignInputsUnverified
+                        && f.severity != WarningLevel::Safe
+                })
+            {
+                return Err("review.invalid_facts".into());
+            }
+        } else if self
+            .findings
+            .iter()
+            .any(|f| f.code == FindingCode::ForeignInputsUnverified)
+        {
+            return Err("review.invalid_facts".into());
+        }
+        let mut seen = HashSet::new();
+        if self.input_confirmations.len() > inputs
+            || self.input_confirmations.iter().any(|row| {
+                row.input_index >= inputs
+                    || !seen.insert(row.input_index)
+                    || row.txid.len() != 64
+                    || !row
+                        .txid
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            })
+        {
+            return Err("review.invalid_facts".into());
+        }
         if let Some(delivery) = &self.unconfirmed_delivery {
             delivery.validate()?;
             if self.level == WarningLevel::Safe
@@ -283,6 +339,19 @@ pub(crate) fn derive_review_facts(
         incoming_postage_allocations: None,
         reasons: Vec::new(),
         unconfirmed_delivery: analysis.unconfirmed_delivery.clone(),
+        wallet_bound: analysis.wallet_bound.clone(),
+        input_confirmations: analysis
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(input_index, input)| {
+                input.confirmation.map(|status| InputConfirmationV1 {
+                    input_index,
+                    txid: input.txid.clone(),
+                    status,
+                })
+            })
+            .collect(),
     };
     if analysis.warning_level == WarningLevel::Danger
         || analysis
@@ -297,6 +366,10 @@ pub(crate) fn derive_review_facts(
             .is_some_and(|a| a.is_cenotaph || !a.burned.is_empty())
     {
         facts.level = WarningLevel::Danger;
+        return facts;
+    }
+    if analysis.wallet_bound.is_some() {
+        facts.reasons = vec![ReviewReasonV1::new(R::ForeignInputsUnverified, None)];
         return facts;
     }
     let mut reasons = Vec::new();
@@ -925,6 +998,8 @@ mod tests {
             findings: vec![],
             incoming_postage_allocations: None,
             unconfirmed_delivery: None,
+            wallet_bound: None,
+            input_confirmations: Vec::new(),
             reasons: vec![ReviewReasonV1::new(
                 ReviewReasonCodeV1::CautionFindings,
                 None,

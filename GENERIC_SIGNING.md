@@ -157,7 +157,7 @@ refused by software batch signing.
 
 ## Generic foreign-input reviews
 
-Ordinary site batches with foreign inputs require an authenticated generic
+Ordinary site batches with foreign inputs require a sealed generic
 review before preflight. They do not need a purchase or sale declaration. Call
 `capture_generic_psbt_review` (or `capture_external_generic_psbt_review` for a
 public hardware profile), resolve its opaque capture outside the wallet guard,
@@ -174,8 +174,9 @@ A sealed review binds original PSBT bytes, per-entry controls, profile, network,
 source URLs, wallet/read/chain/asset generations and a 120 second expiry. Generic
 proof IDs also enter the batch state binding: refreshing identical entry bytes
 retires an earlier approved plan. Final signing and external-return verification
-revalidate the proof and original approved plan. Missing or stale evidence fails
-closed, including for a foreign input the wallet does not sign.
+revalidate the proof and original approved plan. Stale or contradictory evidence
+fails closed. A missing foreign parent may use only the narrower software review
+below; it cannot establish asset identity or an exact fee.
 
 The returned analysis includes independently resolved foreign assets and exact
 sat flow; `ownedOutputIndices` identifies descriptor-confirmed output ownership,
@@ -184,6 +185,31 @@ selected-input, sighash, burn and wallet asset-preservation rules still apply;
 foreign inscription postage must remain together in its actual destination.
 Authenticated missing parent fields are internal or bounded device copies. Site
 PSBT records and unsigned transaction bytes are preserved in returned results.
+
+### Withheld foreign parents (private pending qualification)
+
+Only an ordinary generic entry without a sidecar can request a limited review
+when its parent body is unavailable. Core authenticates every own input from the
+fresh wallet UTXO set: confirmed, classified clean BTC, all selected, with
+ALL/DEFAULT. Initial scope is software Taproot key-path, native SegWit and nested
+SegWit. Protected inputs, legacy/arbitrary scripts, hardware, incomplete own
+selection, and declared purchases/sales cannot borrow this authority.
+
+`walletBound` binds own input/output totals and maximum wallet debit to the exact
+review/plan. The entire possible debit is conservatively capped at 1,000,000 sats,
+the existing absolute fee threshold. This may refuse larger legitimate payments.
+It does not claim a verified total fee, fee rate, foreign value, sat path,
+inscription identity, delivery or transaction validity. `evidenceStatus` is
+`wallet-bounded`, assets/flow stay unverified and Core retains a Warn floor.
+`fee_sats: 0` is suppressed data, not a zero-fee claim; consumers must display
+unverified. Unknown received/change outputs remain protected until confirmed and
+indexed. Final software signing rechecks the sealed context, exact foreign
+records, selected scope and independently authenticated clean wallet funding.
+
+Input `confirmation` and plan `inputConfirmations` separately distinguish
+confirmed, recently observed unconfirmed, and unknown direct parents. Supplied
+unpublished bodies and failed/missing reads are unknown. This metadata does not
+change risk or confer signing/asset authority.
 
 Ordinary generic software entries accept transaction versions 1, 2 and 3 in
 PSBT v0. Version 3 uses the existing standard descriptor-key ALL/DEFAULT subset;
@@ -256,9 +282,9 @@ Every `PsbtEntrySigningPlanV1` contains `reviewFacts` schema 1: Core's presentat
 level, typed findings, an informational-incoming flag and optional exact incoming
 postage allocations. `AnalysisResult.findings` is the same machine-readable
 finding set; legacy `warnings` remain human-readable detail only. Warning wording,
-site origin and captions do not participate in classification. Existing signing
-and asset rules, current confirmed-parent requirements and authority bindings are
-unchanged. Core regenerates these facts when preflighting the final signing or
+site origin and captions do not participate in classification. The admitted
+parent-evidence subsets and preserved asset/authority boundaries are described
+above. Core regenerates these facts when preflighting the final signing or
 external-return request; hosts cannot supply review facts as authority.
 
 Informational incoming presentation requires verified complete assets and flow,

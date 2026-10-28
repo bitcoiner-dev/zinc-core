@@ -124,6 +124,8 @@ struct UnconfirmedEvidence {
     root_scripts: Vec<bitcoin::ScriptBuf>,
 }
 pub struct ResolvedPurchaseReview {
+    limited: bool,
+    confirmations: BTreeMap<Txid, crate::review_facts::InputConfirmationStatus>,
     unconfirmed: Option<UnconfirmedEvidence>,
     capture: PurchaseReviewCapture,
     foreign_transactions: BTreeMap<Txid, Transaction>,
@@ -276,6 +278,7 @@ impl ZincWallet {
         capture: &PurchaseReviewCapture,
         foreign_transactions: &BTreeMap<Txid, Transaction>,
         foreign_assets: &ResolvedAssets,
+        confirmations: &BTreeMap<Txid, crate::review_facts::InputConfirmationStatus>,
     ) -> Result<(Psbt, AnalysisResult), String> {
         let mut psbt = capture.psbt.clone();
         for (index, input) in psbt.inputs.iter_mut().enumerate() {
@@ -345,6 +348,18 @@ impl ZincWallet {
         )
         .map_err(|_| "purchase.analysis_failed")?;
         self.apply_wallet_context_to_analysis(&mut analysis);
+        for input in &mut analysis.inputs {
+            if !input.is_mine {
+                input.confirmation = Some(
+                    input
+                        .txid
+                        .parse::<Txid>()
+                        .ok()
+                        .and_then(|txid| confirmations.get(&txid).copied())
+                        .unwrap_or(crate::review_facts::InputConfirmationStatus::Unknown),
+                );
+            }
+        }
         // The resolver already fetched names for the counterparty's runes;
         // carry them so hosts need no second lookup.
         crate::ordinals::runes::annotate_analysis_runes(&mut analysis, &foreign_assets.rune_infos);
@@ -491,6 +506,7 @@ impl ZincWallet {
             &capture,
             &resolved.foreign_transactions,
             &resolved.foreign_assets,
+            &resolved.confirmations,
         )?;
         self.apply_unconfirmed_delivery(
             &capture,
@@ -908,8 +924,28 @@ impl PurchaseReviewCapture {
             ord_height,
             &supplied,
         )
-        .await
-        .map_err(|error| self.blocked(error.code, error.origin.as_ref()))?;
+        .await;
+        let evidence = match evidence {
+            Ok(evidence) => evidence,
+            Err(error)
+                if error.code == "parent_unavailable"
+                    && self.entry.purchase.is_none()
+                    && self.entry.sale.is_none()
+                    && self.entry.parent_evidence.is_none() =>
+            {
+                return Ok(ResolvedPurchaseReview {
+                    limited: true,
+                    confirmations: BTreeMap::new(),
+                    unconfirmed: None,
+                    capture: self,
+                    foreign_transactions: BTreeMap::new(),
+                    foreign_assets: ResolvedAssets::default(),
+                    observed_at: wasm_now_secs(),
+                    sources_sha256: sources_hash(ord.configured_base_url(), esplora_url),
+                });
+            }
+            Err(error) => return Err(self.blocked(error.code, error.origin.as_ref())),
+        };
         // An explicit name is only a constraint, never permission to interpret
         // an unconfirmed reveal witness as stable inscription identity.
         if !evidence.unconfirmed.is_empty() {
@@ -1011,6 +1047,11 @@ impl PurchaseReviewCapture {
                     .collect(),
             })
         };
+        let confirmations = self
+            .foreign
+            .keys()
+            .map(|op| (op.txid, evidence.confirmation(&op.txid)))
+            .collect();
         let transactions = evidence.transactions;
         if let Some(tip) = stable_tip {
             if crate::ancestry::height(&chain)
@@ -1026,6 +1067,8 @@ impl PurchaseReviewCapture {
             }
         }
         Ok(ResolvedPurchaseReview {
+            limited: false,
+            confirmations,
             unconfirmed,
             capture: self,
             foreign_transactions: transactions,
@@ -1178,6 +1221,9 @@ impl ZincWallet {
         // Consume the lookup ticket before fallible analysis. An older async
         // result cannot replace a newer review of the same original request.
         self.generic_review_captures.remove(&capture_hash);
+        if resolved.limited {
+            return self.apply_wallet_bounded_review(resolved, known_account_indices);
+        }
         resolved
             .foreign_transactions
             .values()
@@ -1215,6 +1261,7 @@ impl ZincWallet {
                 capture,
                 &resolved.foreign_transactions,
                 &resolved.foreign_assets,
+                &resolved.confirmations,
             )
             .map_err(generic_error)?;
         self.apply_unconfirmed_delivery(
@@ -1275,13 +1322,27 @@ impl ZincWallet {
             }
             start = end;
         }
+        self.store_generic_review(resolved, analysis)
+    }
+    fn store_generic_review(
+        &mut self,
+        resolved: ResolvedPurchaseReview,
+        analysis: AnalysisResult,
+    ) -> Result<GenericPsbtReviewV1, String> {
+        let capture = &resolved.capture;
+        let prepared = &capture.psbt;
         let hash = entry_hash(&capture.entry)?;
         let mut nonce = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let review_id = hex::encode(nonce);
         let review = GenericPsbtReviewV1 {
             version: 1,
-            evidence_status: "verified".into(),
+            evidence_status: if resolved.limited {
+                "wallet-bounded"
+            } else {
+                "verified"
+            }
+            .into(),
             review_id: review_id.clone(),
             request_sha256: hash.clone(),
             unsigned_txid: prepared.unsigned_tx.compute_txid().to_string(),
@@ -1316,6 +1377,127 @@ impl ZincWallet {
             },
         );
         Ok(review)
+    }
+
+    fn apply_wallet_bounded_review(
+        &mut self,
+        resolved: ResolvedPurchaseReview,
+        accounts: &[u32],
+    ) -> Result<GenericPsbtReviewV1, String> {
+        let capture = &resolved.capture;
+        if capture.entry.purchase.is_some()
+            || capture.entry.sale.is_some()
+            || capture.entry.parent_evidence.is_some()
+            || resolved.unconfirmed.is_some()
+            || !resolved.foreign_transactions.is_empty()
+        {
+            return Err(capture.blocked("unsupported_request", None));
+        }
+        if let Some((account, input)) = self.generic_review_account_mismatch(capture, accounts)? {
+            return Err(crate::review_facts::review_account_mismatch(account, input));
+        }
+        let options = capture.entry.effective_options()?;
+        let mut psbt = capture.psbt.clone();
+        // Respect the same explicit mode override as the selected signer.
+        let indices = self.selected_signing_inputs(&psbt, Some(&options))?;
+        for &index in &indices {
+            if let Some(mode) = options.sighash {
+                let requested = bitcoin::psbt::PsbtSighashType::from_u32(mode.into());
+                if psbt.inputs[index]
+                    .sighash_type
+                    .is_some_and(|old| old != requested)
+                {
+                    return Err(capture.blocked("unsupported_request", None));
+                }
+                psbt.inputs[index].sighash_type = Some(requested);
+            }
+        }
+        let bound = self.derive_wallet_bound(&psbt, &indices)?;
+        let mut analysis = self.analyze_psbt_with_wallet_context(&psbt)?;
+        if analysis.warning_level == crate::ordinals::shield::WarningLevel::Danger {
+            return Err(capture.blocked("unsupported_request", None));
+        }
+        // Unsupplied bodies prove no foreign assets, sat paths or total fee.
+        // No caller caption can restore these deliberately suppressed claims.
+        analysis.wallet_bound = Some(bound);
+        analysis.assets_verified = false;
+        analysis.sat_flow_reliable = false;
+        analysis.warning_level = crate::ordinals::shield::WarningLevel::Warn;
+        analysis.fee_sats = 0;
+        analysis.fee_rate_sat_vb = None;
+        analysis.new_inscriptions.clear();
+        analysis.inscriptions_burned.clear();
+        analysis.inscription_destinations.clear();
+        analysis.rare_sats_burned.clear();
+        analysis.rune_actions = None;
+        analysis.warnings.clear();
+        analysis.findings = vec![crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::ForeignInputsUnverified,
+            crate::ordinals::shield::WarningLevel::Warn,
+            None,
+        )];
+        for input in &mut analysis.inputs {
+            input.inscriptions.clear();
+            input.runes.clear();
+            input.rare_sats.clear();
+            if !input.is_mine {
+                input.confirmation = Some(crate::review_facts::InputConfirmationStatus::Unknown);
+            }
+        }
+        for output in &mut analysis.outputs {
+            output.inscriptions.clear();
+            output.runes.clear();
+            output.rare_sats.clear();
+        }
+        crate::review_facts::apply_encoding_findings(&mut analysis, &capture.entry.psbt)?;
+        self.store_generic_review(resolved, analysis)
+    }
+    pub(crate) fn authorize_wallet_bounded_review(
+        &self,
+        psbt: &Psbt,
+        scope: Option<&[usize]>,
+    ) -> Result<bool, String> {
+        let Some(proof) = self.generic_reviews.values().find(|proof| {
+            proof.review.analysis.wallet_bound.is_some()
+                && proof.review.unsigned_txid == psbt.unsigned_tx.compute_txid().to_string()
+        }) else {
+            return Ok(false);
+        };
+        if !context_current(self, &proof.context)
+            || proof.observed_at > wasm_now_secs()
+            || wasm_now_secs() - proof.observed_at > 120
+        {
+            return Err(crate::review_facts::blocked("review_stale", None, false));
+        }
+        let original = Psbt::deserialize(
+            &STANDARD
+                .decode(&proof.entry_psbt)
+                .map_err(|_| "generic.invalid_request")?,
+        )
+        .map_err(|_| "generic.invalid_request")?;
+        if original.unsigned_tx != psbt.unsigned_tx {
+            return Err("generic.review_mismatch".into());
+        }
+        // Unverified fields can affect digest construction, but never the debit
+        // bound. Their exact saved value/script must nevertheless stay unchanged.
+        for &index in &proof
+            .review
+            .analysis
+            .wallet_bound
+            .as_ref()
+            .unwrap()
+            .unverified_input_indices
+        {
+            if original.inputs.get(index) != psbt.inputs.get(index) {
+                return Err("generic.review_mismatch".into());
+            }
+        }
+        let scope = scope.ok_or("generic.review_scope_required")?;
+        let actual = self.derive_wallet_bound(psbt, scope)?;
+        if Some(&actual) != proof.review.analysis.wallet_bound.as_ref() {
+            return Err("generic.review_mismatch".into());
+        }
+        Ok(true)
     }
 
     fn generic_review_account_mismatch(
@@ -1519,6 +1701,8 @@ pub(crate) fn prepare_generic_fixture_reviews(
             .map(|parent| (parent.compute_txid(), parent))
             .collect();
         wallet.apply_generic_psbt_review(ResolvedPurchaseReview {
+            limited: false,
+            confirmations: BTreeMap::new(),
             unconfirmed: None,
             capture,
             foreign_transactions,
@@ -1539,6 +1723,243 @@ mod tests {
         batch_entry, decode, encode, ready_utxos, setup, setup_versioned, verify_selected,
     };
     use bitcoin::{Amount, TxOut};
+
+    fn limited_fixture(
+        scheme: AddressScheme,
+        payment: crate::builder::PaymentAddressType,
+    ) -> (ZincWallet, PsbtSigningEntryV1) {
+        let (mut wallet, mut psbt, _) =
+            setup_versioned(scheme, payment, bitcoin::transaction::Version::TWO, 1000);
+        ready_utxos(&mut wallet);
+        psbt = decode(&wallet.enrich_psbt_key_origins(&encode(&psbt)).unwrap());
+        psbt.inputs[0].non_witness_utxo = None;
+        let mut entry = batch_entry("limited", &psbt, 1, false);
+        entry.options.sign_inputs = Some(vec![1, 2]);
+        (wallet, entry)
+    }
+    fn limited_resolved(capture: PurchaseReviewCapture) -> ResolvedPurchaseReview {
+        ResolvedPurchaseReview {
+            limited: true,
+            confirmations: BTreeMap::new(),
+            unconfirmed: None,
+            capture,
+            foreign_transactions: BTreeMap::new(),
+            foreign_assets: ResolvedAssets::default(),
+            observed_at: wasm_now_secs(),
+            sources_sha256: sources_hash("https://ord.test", "https://chain.test"),
+        }
+    }
+    #[test]
+    fn withheld_parents_produce_bound_review_and_exact_selected_plan_without_asset_claims() {
+        for (scheme, payment) in [
+            (
+                AddressScheme::Unified,
+                crate::builder::PaymentAddressType::NativeSegwit,
+            ),
+            (
+                AddressScheme::Dual,
+                crate::builder::PaymentAddressType::NativeSegwit,
+            ),
+            (
+                AddressScheme::Dual,
+                crate::builder::PaymentAddressType::NestedSegwit,
+            ),
+        ] {
+            let (mut wallet, entry) = limited_fixture(scheme, payment);
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let review = wallet
+                .apply_generic_psbt_review(limited_resolved(capture))
+                .unwrap();
+            assert_eq!(review.evidence_status, "wallet-bounded");
+            assert!(!review.analysis.assets_verified);
+            assert!(!review.analysis.sat_flow_reliable);
+            assert_eq!(review.analysis.fee_sats, 0);
+            assert!(review.analysis.fee_rate_sat_vb.is_none());
+            assert!(review.analysis.inscription_destinations.is_empty());
+            assert!(review
+                .analysis
+                .inputs
+                .iter()
+                .all(|i| i.inscriptions.is_empty()));
+            assert_eq!(
+                review.analysis.inputs[0].confirmation,
+                Some(crate::review_facts::InputConfirmationStatus::Unknown)
+            );
+            let request = PsbtBatchRequestV1 {
+                version: 1,
+                review: None,
+                entries: vec![entry.clone()],
+            };
+            let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+            assert_eq!(plan.entries[0].operations.len(), 2);
+            assert_eq!(
+                plan.entries[0].review_facts.wallet_bound,
+                review.analysis.wallet_bound
+            );
+            assert_eq!(
+                plan.entries[0].review_facts.level,
+                crate::ordinals::shield::WarningLevel::Warn
+            );
+            plan.validate().unwrap();
+            assert!(wallet
+                .generic_psbt_review_for_sources(&entry, "https://other.test", "https://chain.test")
+                .is_err());
+            let mut changed = request.clone();
+            changed.entries[0].caption = Some("Changed request".into());
+            assert!(wallet.preflight_psbt_batch_plan(&changed).is_err());
+            let refreshed = wallet.capture_generic_psbt_review(&entry).unwrap();
+            assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+            wallet
+                .apply_generic_psbt_review(limited_resolved(refreshed))
+                .unwrap();
+            let mut changed = decode(&entry.psbt);
+            changed.unsigned_tx.output[0].value = Amount::from_sat(58000);
+            assert!(!wallet
+                .authorize_wallet_bounded_review(&changed, Some(&[1, 2]))
+                .unwrap());
+        }
+    }
+    #[test]
+    fn wallet_bound_final_software_boundary_keeps_foreign_records_and_rechecks_protection() {
+        for (scheme, payment) in [
+            (
+                AddressScheme::Unified,
+                crate::builder::PaymentAddressType::NativeSegwit,
+            ),
+            (
+                AddressScheme::Dual,
+                crate::builder::PaymentAddressType::NativeSegwit,
+            ),
+            (
+                AddressScheme::Dual,
+                crate::builder::PaymentAddressType::NestedSegwit,
+            ),
+        ] {
+            // Only the existing deterministic regtest fixtures, never a live wallet.
+            let (mut wallet, entry) = limited_fixture(scheme, payment);
+            let original = decode(&entry.psbt);
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            wallet
+                .apply_generic_psbt_review(limited_resolved(capture))
+                .unwrap();
+            let mut batch = PsbtBatchRequestV1 {
+                version: 1,
+                review: None,
+                entries: vec![entry.clone()],
+            };
+            batch.review = Some(
+                wallet
+                    .preflight_psbt_batch_plan(&batch)
+                    .unwrap()
+                    .review_binding(),
+            );
+            let result = wallet.sign_psbt_batch(&batch).unwrap();
+            let signed = decode(&result[0].psbt);
+            assert_eq!(signed.inputs[0], original.inputs[0]);
+            verify_selected(&signed, 1);
+            verify_selected(&signed, 2);
+            let mut altered = original.clone();
+            altered.inputs[0].unknown.clear();
+            assert!(wallet
+                .authorize_wallet_bounded_review(&altered, Some(&[1, 2]))
+                .is_err());
+            // Even without a generation change, loss of classification revokes
+            // authority. Unknown received outputs cannot become spending inputs.
+            wallet
+                .classified_outpoints
+                .remove(&original.unsigned_tx.input[1].previous_output);
+            assert!(wallet
+                .preflight_psbt_batch_plan(&PsbtBatchRequestV1 {
+                    review: None,
+                    ..batch
+                })
+                .is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "Explicit public synthetic review export; fresh output path required"]
+    fn export_wallet_bounded_review_vectors() {
+        let output = std::env::var("ZINC_WALLET_BOUND_VECTORS").expect("fresh output path");
+        let mut rows = Vec::new();
+        for (scheme, payment) in [
+            (
+                AddressScheme::Unified,
+                crate::builder::PaymentAddressType::NativeSegwit,
+            ),
+            (
+                AddressScheme::Dual,
+                crate::builder::PaymentAddressType::NativeSegwit,
+            ),
+            (
+                AddressScheme::Dual,
+                crate::builder::PaymentAddressType::NestedSegwit,
+            ),
+        ] {
+            let (mut wallet, entry) = limited_fixture(scheme, payment);
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let review = wallet
+                .apply_generic_psbt_review(limited_resolved(capture))
+                .unwrap();
+            let mut analysis = serde_json::to_value(&review.analysis).unwrap();
+            let mut facts = serde_json::to_value(&review).unwrap();
+            facts.as_object_mut().unwrap().remove("analysis");
+            analysis["foreign_facts"] = facts;
+            let mut request = PsbtBatchRequestV1 {
+                version: 1,
+                review: None,
+                entries: vec![entry],
+            };
+            let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+            request.review = Some(plan.review_binding());
+            rows.push(serde_json::json!({"request":request,"plan":plan,"analyses":[analysis]}));
+        }
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)
+            .unwrap();
+        file.write_all(serde_json::to_string_pretty(&rows).unwrap().as_bytes())
+            .unwrap();
+    }
+    #[test]
+    fn withheld_parent_authority_refuses_mutated_amounts_scope_stale_state_and_declared_purchases()
+    {
+        let (mut wallet, entry) = limited_fixture(
+            AddressScheme::Dual,
+            crate::builder::PaymentAddressType::NativeSegwit,
+        );
+        let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+        wallet
+            .apply_generic_psbt_review(limited_resolved(capture))
+            .unwrap();
+        let mut changed = decode(&entry.psbt);
+        changed.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(19999);
+        assert!(wallet
+            .authorize_wallet_bounded_review(&changed, Some(&[1, 2]))
+            .is_err());
+        let original = decode(&entry.psbt);
+        assert!(wallet
+            .authorize_wallet_bounded_review(&original, Some(&[1]))
+            .is_err());
+        wallet.chain_observed_at_unix = Some(0);
+        assert!(wallet
+            .authorize_wallet_bounded_review(&original, Some(&[1, 2]))
+            .is_err());
+        let (mut wallet, mut entry) = limited_fixture(
+            AddressScheme::Dual,
+            crate::builder::PaymentAddressType::NativeSegwit,
+        );
+        entry.purchase = Some(PurchaseDeclarationV1 {
+            inscription_ids: vec![format!("{}i0", "11".repeat(32))],
+            review_id: None,
+        });
+        let capture = wallet.capture_purchase_review(&entry).unwrap();
+        assert!(wallet
+            .apply_wallet_bounded_review(limited_resolved(capture), &[])
+            .is_err());
+    }
 
     fn fixture(scheme: AddressScheme, count: u32) -> (ZincWallet, PsbtSigningEntryV1, Transaction) {
         let (mut wallet, mut psbt, foreign) = setup(scheme);
@@ -1622,6 +2043,8 @@ mod tests {
         }
         assets.protected_outpoints.insert(outpoint);
         ResolvedPurchaseReview {
+            limited: false,
+            confirmations: BTreeMap::new(),
             unconfirmed: None,
             capture,
             foreign_transactions: [(foreign.compute_txid(), foreign)].into_iter().collect(),
@@ -1659,6 +2082,8 @@ mod tests {
             assets.protected_outpoints.insert(outpoint);
         }
         ResolvedPurchaseReview {
+            limited: false,
+            confirmations: BTreeMap::new(),
             unconfirmed: None,
             capture,
             foreign_transactions: [(foreign.compute_txid(), foreign)].into_iter().collect(),
@@ -1756,6 +2181,8 @@ mod tests {
             .map(|parent| (parent.compute_txid(), parent))
             .collect();
         ResolvedPurchaseReview {
+            limited: false,
+            confirmations: BTreeMap::new(),
             unconfirmed: None,
             capture,
             foreign_transactions,
@@ -3692,6 +4119,13 @@ mod tests {
                 } else {
                     equivalent_provider = Some((server.url(), financial, facts));
                 }
+            } else if case == "unconfirmed" {
+                // Missing ancestry no longer fabricates an asset result. The
+                // narrow wallet-bound path still refuses this partial own scope.
+                let candidate = result.expect("missing ancestor offers a bounded review candidate");
+                assert!(candidate.limited);
+                assert!(wallet.apply_generic_psbt_review(candidate).is_err());
+                assert!(wallet.generic_reviews.is_empty());
             } else {
                 if case == "tip-changed" {
                     assert!(
@@ -4264,6 +4698,8 @@ mod tests {
                 }
             }
             wallet.apply_generic_psbt_review(ResolvedPurchaseReview {
+                limited: false,
+                confirmations: BTreeMap::new(),
                 unconfirmed: None,
                 capture,
                 foreign_transactions: parents
@@ -4305,6 +4741,8 @@ mod tests {
             assets: ResolvedAssets,
         ) -> ResolvedPurchaseReview {
             ResolvedPurchaseReview {
+                limited: false,
+                confirmations: BTreeMap::new(),
                 unconfirmed: None,
                 capture,
                 foreign_transactions: [(foreign.compute_txid(), foreign)].into_iter().collect(),
@@ -5123,6 +5561,8 @@ mod tests {
                         assets.protected_outpoints.insert(outpoint);
                     }
                     let review = wallet.apply_purchase_review(ResolvedPurchaseReview {
+                        limited: false,
+                        confirmations: BTreeMap::new(),
                         unconfirmed: None,
                         capture,
                         foreign_transactions: parents

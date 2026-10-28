@@ -42,6 +42,8 @@ mod ancestry;
 pub mod backend_error;
 pub mod backend_pacing;
 pub mod backend_receipt;
+mod bounded_review;
+pub use bounded_review::WalletBoundV1;
 pub mod builder;
 pub mod cancellation;
 /// Authenticated provenance for clean pending CPFP outputs.

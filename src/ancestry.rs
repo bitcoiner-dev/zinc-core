@@ -276,6 +276,16 @@ pub(crate) struct AncestryEvidence {
     spends: BTreeMap<OutPoint, (Txid, usize)>,
 }
 impl AncestryEvidence {
+    pub(crate) fn confirmation(&self, txid: &Txid) -> crate::review_facts::InputConfirmationStatus {
+        use crate::review_facts::InputConfirmationStatus::*;
+        if self.confirmed.contains(txid) {
+            Confirmed
+        } else if self.unconfirmed.contains(txid) && !self.unpublished.contains(txid) {
+            Unconfirmed
+        } else {
+            Unknown
+        }
+    }
     pub async fn resolve(
         chain: &esplora_client::AsyncClient<SyncSleeper>,
         targets: &BTreeMap<OutPoint, TxOut>,
@@ -844,5 +854,31 @@ mod supplied_contract_tests {
             precheck_psbt(&valid).is_ok(),
             "existing trailing-byte finding remains available"
         );
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+    #[test]
+    fn only_observed_direct_parents_are_called_unconfirmed() {
+        use crate::review_facts::InputConfirmationStatus::*;
+        use bitcoin::hashes::Hash;
+        let confirmed = Txid::from_byte_array([1; 32]);
+        let pending = Txid::from_byte_array([2; 32]);
+        let unpublished = Txid::from_byte_array([3; 32]);
+        let absent = Txid::from_byte_array([4; 32]);
+        let evidence = AncestryEvidence {
+            transactions: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            confirmed: [confirmed].into(),
+            unconfirmed: [pending, unpublished].into(),
+            unpublished: [unpublished].into(),
+            spends: BTreeMap::new(),
+        };
+        assert_eq!(evidence.confirmation(&confirmed), Confirmed);
+        assert_eq!(evidence.confirmation(&pending), Unconfirmed);
+        assert_eq!(evidence.confirmation(&unpublished), Unknown);
+        assert_eq!(evidence.confirmation(&absent), Unknown);
     }
 }

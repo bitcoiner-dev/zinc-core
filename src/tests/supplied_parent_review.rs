@@ -280,6 +280,33 @@ async fn review_case(
         );
         return None;
     }
+    if case == "missing" && !explicit {
+        let reviewed = wallet
+            .apply_generic_psbt_review(resolved.expect("bounded review candidate"))
+            .unwrap();
+        assert_eq!(reviewed.evidence_status, "wallet-bounded");
+        assert!(reviewed.analysis.wallet_bound.is_some());
+        assert!(!reviewed.analysis.assets_verified);
+        assert!(!reviewed.analysis.sat_flow_reliable);
+        assert!(reviewed.analysis.inscription_destinations.is_empty());
+        assert!(reviewed
+            .analysis
+            .inputs
+            .iter()
+            .all(|input| input.inscriptions.is_empty()));
+        let request = PsbtBatchRequestV1 {
+            version: 1,
+            review: None,
+            entries: vec![entry],
+        };
+        assert!(
+            wallet.preflight_psbt_batch_plan(&request).unwrap().entries[0]
+                .review_facts
+                .wallet_bound
+                .is_some()
+        );
+        return None;
+    }
     if case == "missing" || case == "conflict" || case == "lost-root-inscription" {
         let err = resolved.err().unwrap();
         let code = crate::review_facts::parse_review_blocked_error(&err)

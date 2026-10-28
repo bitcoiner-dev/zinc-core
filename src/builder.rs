@@ -6901,6 +6901,9 @@ impl ZincWallet {
             }
         }
 
+        if self.authorize_wallet_bounded_review(psbt, inputs_to_sign)? {
+            return Ok(());
+        }
         self.require_authenticated_prevouts_for_non_taproot(psbt, inputs_to_sign)?;
         let analysis = self.analyze_psbt_with_wallet_context(psbt)?;
         if !selected_wallet_outpoints.is_empty() && !analysis.sat_flow_reliable {
@@ -7011,7 +7014,7 @@ impl ZincWallet {
 
     /// Resolve the input scope before attaching any private signer. A supplied
     /// index never grants ownership, and an empty selection is not signing.
-    fn selected_signing_inputs(
+    pub(crate) fn selected_signing_inputs(
         &self,
         psbt: &Psbt,
         options: Option<&SignOptions>,
@@ -8455,9 +8458,42 @@ impl ZincWallet {
             internal(&self.vault_wallet) || self.payment_wallet.as_ref().is_some_and(internal)
         };
 
+        let observed = self.chain_observed_at_unix.is_some_and(|time| {
+            time <= wasm_now_secs() && wasm_now_secs().saturating_sub(time) <= 120
+        });
+        use crate::review_facts::InputConfirmationStatus as Status;
+        let confirmations: std::collections::HashMap<_, _> = std::iter::once(&self.vault_wallet)
+            .chain(self.payment_wallet.iter())
+            .flat_map(|wallet| {
+                self.current_unspent(wallet).map(|u| {
+                    let status = match u.chain_position {
+                        bdk_chain::ChainPosition::Confirmed { .. } => Status::Confirmed,
+                        bdk_chain::ChainPosition::Unconfirmed {
+                            last_seen: Some(at),
+                            ..
+                        } if at <= wasm_now_secs() && wasm_now_secs().saturating_sub(at) <= 120 => {
+                            Status::Unconfirmed
+                        }
+                        _ => Status::Unknown,
+                    };
+                    (u.outpoint.to_string(), status)
+                })
+            })
+            .collect();
         for input in &mut analysis.inputs {
             if let Some(spk) = script_is_mine(&input.script_pubkey) {
                 input.is_mine = input.is_mine || is_mine(&spk);
+            }
+            if input.is_mine {
+                use crate::review_facts::InputConfirmationStatus::*;
+                input.confirmation = Some(if observed {
+                    confirmations
+                        .get(&format!("{}:{}", input.txid, input.vout))
+                        .copied()
+                        .unwrap_or(Unknown)
+                } else {
+                    Unknown
+                });
             }
             self.enrich_rune_amounts(&mut input.runes);
         }

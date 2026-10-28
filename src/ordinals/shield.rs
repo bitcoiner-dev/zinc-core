@@ -57,6 +57,10 @@ pub struct RareSatInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Input-side metadata exposed for Shield analysis UI.
 pub struct InputInfo {
+    /// Parent observation supplied by Core's wallet or authenticated resolver.
+    /// Absent on context-free analyses; never inferred from witness_utxo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<crate::review_facts::InputConfirmationStatus>,
     /// Previous transaction id being spent.
     pub txid: String,
     /// Previous output index being spent.
@@ -116,6 +120,9 @@ pub struct OutputInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Full Ordinal Shield analysis report for a candidate PSBT.
 pub struct AnalysisResult {
+    /// No foreign-asset or total-fee guarantee; clean wallet debit only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_bound: Option<crate::bounded_review::WalletBoundV1>,
     /// Overall risk level.
     pub warning_level: WarningLevel,
     #[serde(default)]
@@ -863,6 +870,7 @@ pub fn analyze_psbt_with_scope(
         });
 
         inputs_info.push(InputInfo {
+            confirmation: None,
             txid: outpoint.txid.to_string(),
             vout: outpoint.vout,
             value,
@@ -1340,6 +1348,7 @@ pub fn analyze_psbt_with_scope(
         ))
     });
     Ok(AnalysisResult {
+        wallet_bound: None,
         warning_level,
         new_inscriptions,
         inscriptions_burned,
