@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 /// Direct parent observation, not an asset or signing guarantee. A supplied
-/// unpublished body and a failed lookup are Unknown, never Unconfirmed.
+/// unpublished body has zero confirmations. Failed or unperformed observations
+/// stay Unknown; an explicit backend absence may be shown as Unconfirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputConfirmationStatus {

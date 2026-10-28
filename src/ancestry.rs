@@ -280,11 +280,63 @@ impl AncestryEvidence {
         use crate::review_facts::InputConfirmationStatus::*;
         if self.confirmed.contains(txid) {
             Confirmed
-        } else if self.unconfirmed.contains(txid) && !self.unpublished.contains(txid) {
+        } else if self.unconfirmed.contains(txid) {
             Unconfirmed
         } else {
             Unknown
         }
+    }
+    /// Display-only direct-parent observations for a limited review. A 404 is
+    /// an explicit absence observation at the selected backend (unconfirmed);
+    /// transport, malformed status and unverifiable block anchors stay unknown.
+    /// These observations never authenticate prevout values or authorize signing.
+    pub(crate) async fn observe_direct_confirmations(
+        chain: &esplora_client::AsyncClient<SyncSleeper>,
+        targets: &BTreeMap<OutPoint, TxOut>,
+        chain_height: u32,
+    ) -> BTreeMap<Txid, crate::review_facts::InputConfirmationStatus> {
+        use crate::review_facts::InputConfirmationStatus::*;
+        use futures_util::{stream, StreamExt};
+        let ids: BTreeSet<_> = targets.keys().map(|op| op.txid).collect();
+        let started = wasm_now_secs();
+        stream::iter(ids.into_iter().take(MAX_ROOTS).map(|txid| async move {
+            let status = if wasm_now_secs().saturating_sub(started) > MAX_LIFETIME {
+                Unknown
+            } else {
+                match json_optional::<esplora_client::TxStatus>(
+                    chain,
+                    &format!("/tx/{txid}/status"),
+                )
+                .await
+                {
+                    Ok(None) => Unconfirmed,
+                    Ok(Some(status))
+                        if !status.confirmed
+                            && status.block_height.is_none()
+                            && status.block_hash.is_none() =>
+                    {
+                        Unconfirmed
+                    }
+                    Ok(Some(status)) if status.confirmed => {
+                        match (status.block_height, status.block_hash) {
+                            (Some(height), Some(hash)) if height <= chain_height => {
+                                if block_hash(chain, height).await == Ok(hash) {
+                                    Confirmed
+                                } else {
+                                    Unknown
+                                }
+                            }
+                            _ => Unknown,
+                        }
+                    }
+                    _ => Unknown,
+                }
+            };
+            (txid, status)
+        }))
+        .buffer_unordered(4)
+        .collect()
+        .await
     }
     pub async fn resolve(
         chain: &esplora_client::AsyncClient<SyncSleeper>,
@@ -861,7 +913,7 @@ mod supplied_contract_tests {
 mod confirmation_tests {
     use super::*;
     #[test]
-    fn only_observed_direct_parents_are_called_unconfirmed() {
+    fn unpublished_parents_are_unconfirmed_but_unobserved_status_stays_unknown() {
         use crate::review_facts::InputConfirmationStatus::*;
         use bitcoin::hashes::Hash;
         let confirmed = Txid::from_byte_array([1; 32]);
@@ -878,7 +930,7 @@ mod confirmation_tests {
         };
         assert_eq!(evidence.confirmation(&confirmed), Confirmed);
         assert_eq!(evidence.confirmation(&pending), Unconfirmed);
-        assert_eq!(evidence.confirmation(&unpublished), Unknown);
+        assert_eq!(evidence.confirmation(&unpublished), Unconfirmed);
         assert_eq!(evidence.confirmation(&absent), Unknown);
     }
 }

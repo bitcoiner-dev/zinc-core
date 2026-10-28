@@ -459,3 +459,74 @@ async fn aggregate_raw_body_budget_includes_confirmed_roots() {
         "parent_resource_limit"
     );
 }
+
+#[tokio::test]
+async fn limited_review_direct_statuses_distinguish_confirmed_pending_absent_and_failed_reads() {
+    use crate::review_facts::InputConfirmationStatus::*;
+    use bitcoin::hashes::Hash;
+    let mut server = mockito::Server::new_async().await;
+    let ids: Vec<_> = (1u8..=7).map(|n| Txid::from_byte_array([n; 32])).collect();
+    let bodies = [
+        (
+            200,
+            serde_json::json!({"confirmed":true,"block_height":100,"block_hash":"00".repeat(32)})
+                .to_string(),
+        ),
+        (200, "{\"confirmed\":false}".into()),
+        (404, "not found".into()),
+        (503, "temporarily unavailable".into()),
+        (200, "invalid json".into()),
+        (
+            200,
+            serde_json::json!({"confirmed":true,"block_height":101,"block_hash":"00".repeat(32)})
+                .to_string(),
+        ),
+        (
+            200,
+            serde_json::json!({"confirmed":true,"block_height":100,"block_hash":"11".repeat(32)})
+                .to_string(),
+        ),
+    ];
+    let mut mocks = Vec::new();
+    for (id, (code, body)) in ids.iter().zip(bodies) {
+        mocks.push(
+            server
+                .mock("GET", format!("/tx/{id}/status").as_str())
+                .with_status(code)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await,
+        );
+    }
+    server
+        .mock("GET", "/block-height/100")
+        .with_body("00".repeat(32))
+        .create_async()
+        .await;
+    let txout = TxOut {
+        value: Amount::from_sat(546),
+        script_pubkey: bitcoin::ScriptBuf::new(),
+    };
+    let mut targets: BTreeMap<_, _> = ids
+        .iter()
+        .map(|id| (OutPoint::new(*id, 0), txout.clone()))
+        .collect();
+    targets.insert(OutPoint::new(ids[2], 1), txout);
+    let chain = crate::builder::configured_esplora_client(&server.url()).unwrap();
+    let observed = AncestryEvidence::observe_direct_confirmations(&chain, &targets, 100).await;
+    for (id, expected) in ids.iter().zip([
+        Confirmed,
+        Unconfirmed,
+        Unconfirmed,
+        Unknown,
+        Unknown,
+        Unknown,
+        Unknown,
+    ]) {
+        assert_eq!(observed.get(id), Some(&expected));
+    }
+    for m in mocks {
+        m.assert_async().await;
+    }
+}

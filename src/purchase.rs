@@ -933,9 +933,16 @@ impl PurchaseReviewCapture {
                     && self.entry.sale.is_none()
                     && self.entry.parent_evidence.is_none() =>
             {
+                let confirmations =
+                    crate::ancestry::AncestryEvidence::observe_direct_confirmations(
+                        &chain,
+                        &self.foreign,
+                        chain_height,
+                    )
+                    .await;
                 return Ok(ResolvedPurchaseReview {
                     limited: true,
-                    confirmations: BTreeMap::new(),
+                    confirmations,
                     unconfirmed: None,
                     capture: self,
                     foreign_transactions: BTreeMap::new(),
@@ -1441,7 +1448,14 @@ impl ZincWallet {
             input.runes.clear();
             input.rare_sats.clear();
             if !input.is_mine {
-                input.confirmation = Some(crate::review_facts::InputConfirmationStatus::Unknown);
+                input.confirmation = Some(
+                    input
+                        .txid
+                        .parse::<Txid>()
+                        .ok()
+                        .and_then(|txid| resolved.confirmations.get(&txid).copied())
+                        .unwrap_or(crate::review_facts::InputConfirmationStatus::Unknown),
+                );
             }
         }
         for output in &mut analysis.outputs {
@@ -1750,6 +1764,49 @@ mod tests {
         let mut entry = batch_entry("limited", &psbt, 1, false);
         entry.options.sign_inputs = Some(vec![1, 2]);
         (wallet, entry)
+    }
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn limited_review_retains_direct_confirmation_observations_and_reported_fee() {
+        for status in [
+            crate::review_facts::InputConfirmationStatus::Confirmed,
+            crate::review_facts::InputConfirmationStatus::Unconfirmed,
+            crate::review_facts::InputConfirmationStatus::Unknown,
+        ] {
+            let (mut wallet, entry) = limited_fixture(
+                AddressScheme::Dual,
+                crate::builder::PaymentAddressType::NestedSegwit,
+            );
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let txid = capture.psbt.unsigned_tx.input[0].previous_output.txid;
+            let mut resolved = limited_resolved(capture);
+            resolved.confirmations.insert(txid, status);
+            let review = wallet.apply_generic_psbt_review(resolved).unwrap();
+            assert_eq!(review.analysis.inputs[0].confirmation, Some(status));
+            assert!(review
+                .analysis
+                .inputs
+                .iter()
+                .filter(|input| input.is_mine)
+                .all(|input| input.confirmation
+                    == Some(crate::review_facts::InputConfirmationStatus::Confirmed)));
+            assert_eq!(
+                review
+                    .analysis
+                    .wallet_bound
+                    .as_ref()
+                    .unwrap()
+                    .reported_fee_sats,
+                Some(1000)
+            );
+            assert_eq!(review.analysis.fee_sats, 0);
+            assert!(!review.analysis.assets_verified);
+            assert!(!review.analysis.sat_flow_reliable);
+            assert_eq!(
+                review.analysis.warning_level,
+                crate::ordinals::shield::WarningLevel::Warn
+            );
+        }
     }
     fn limited_resolved(capture: PurchaseReviewCapture) -> ResolvedPurchaseReview {
         ResolvedPurchaseReview {

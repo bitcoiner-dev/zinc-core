@@ -14,6 +14,9 @@ pub struct WalletBoundV1 {
     pub wallet_outputs_sats: u64,
     pub maximum_debit_sats: u64,
     pub unverified_input_indices: Vec<usize>,
+    /// Arithmetic using request-supplied foreign amounts; never a verified fee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_fee_sats: Option<u64>,
 }
 impl WalletBoundV1 {
     pub(crate) fn validate(&self, inputs: usize) -> Result<(), String> {
@@ -26,6 +29,9 @@ impl WalletBoundV1 {
                     .wallet_inputs_sats
                     .saturating_sub(self.wallet_outputs_sats)
             || self.maximum_debit_sats > ABSURD_FEE_SATS
+            || self
+                .reported_fee_sats
+                .is_some_and(|n| n > 2_100_000_000_000_000)
             || self.unverified_input_indices.is_empty()
             || self.unverified_input_indices.len() >= inputs
             || self.unverified_input_indices.iter().any(|i| *i >= inputs)
@@ -151,12 +157,24 @@ impl ZincWallet {
                     .filter(|v| *v <= 2_100_000_000_000_000)
             })
             .ok_or_else(refused)?;
+        let supplied_inputs = (0..psbt.inputs.len()).try_fold(0u64, |sum, index| {
+            sum.checked_add(psbt.spend_utxo(index).ok()?.value.to_sat())
+                .filter(|value| *value <= 2_100_000_000_000_000)
+        });
+        let supplied_outputs = psbt.unsigned_tx.output.iter().try_fold(0u64, |sum, out| {
+            sum.checked_add(out.value.to_sat())
+                .filter(|value| *value <= 2_100_000_000_000_000)
+        });
+        let reported_fee_sats = supplied_inputs
+            .zip(supplied_outputs)
+            .and_then(|(inputs, outputs)| inputs.checked_sub(outputs));
         let bound = WalletBoundV1 {
             version: 1,
             wallet_inputs_sats: wallet_inputs,
             wallet_outputs_sats: wallet_outputs,
             maximum_debit_sats: wallet_inputs.saturating_sub(wallet_outputs),
             unverified_input_indices: foreign,
+            reported_fee_sats,
         };
         // With no verified foreign values we cannot bound total fee. Conservatively
         // cap the wallet's entire potential fee contribution at the ordinary
@@ -205,9 +223,26 @@ mod tests {
                 alternate.inputs[0].non_witness_utxo = None;
                 alternate.inputs[0].witness_utxo.as_mut().unwrap().value =
                     bitcoin::Amount::from_sat(amount);
+                let changed = wallet.derive_wallet_bound(&alternate, &indices).unwrap();
+                assert_eq!(changed.wallet_inputs_sats, bound.wallet_inputs_sats);
+                assert_eq!(changed.wallet_outputs_sats, bound.wallet_outputs_sats);
+                assert_eq!(changed.maximum_debit_sats, bound.maximum_debit_sats);
                 assert_eq!(
-                    wallet.derive_wallet_bound(&alternate, &indices).unwrap(),
-                    bound
+                    changed.unverified_input_indices,
+                    bound.unverified_input_indices
+                );
+                let supplied_inputs: u64 = (0..alternate.inputs.len())
+                    .map(|i| alternate.spend_utxo(i).unwrap().value.to_sat())
+                    .sum();
+                let supplied_outputs: u64 = alternate
+                    .unsigned_tx
+                    .output
+                    .iter()
+                    .map(|o| o.value.to_sat())
+                    .sum();
+                assert_eq!(
+                    changed.reported_fee_sats,
+                    supplied_inputs.checked_sub(supplied_outputs)
                 );
             }
         }
@@ -264,10 +299,13 @@ mod tests {
                     .p2wpkh_signature_hash(1, script, prevout.value, bitcoin::EcdsaSighashType::All)
                     .unwrap()
             );
-            assert_eq!(
-                wallet.derive_wallet_bound(&psbt, &[1, 2]).unwrap(),
-                wallet.derive_wallet_bound(&alternative, &[1, 2]).unwrap()
-            );
+            let expected = wallet.derive_wallet_bound(&psbt, &[1, 2]).unwrap();
+            let changed = wallet.derive_wallet_bound(&alternative, &[1, 2]).unwrap();
+            assert_eq!(expected.maximum_debit_sats, changed.maximum_debit_sats);
+            assert_eq!(expected.wallet_inputs_sats, changed.wallet_inputs_sats);
+            assert_eq!(expected.wallet_outputs_sats, changed.wallet_outputs_sats);
+            assert_eq!(expected.reported_fee_sats, Some(1000));
+            assert_eq!(changed.reported_fee_sats, None);
             alternative.unsigned_tx.output[0].value = bitcoin::Amount::from_sat(58000);
             assert_ne!(
                 hash,
@@ -310,6 +348,7 @@ mod tests {
             wallet_outputs_sats: 19000,
             maximum_debit_sats: 21000,
             unverified_input_indices: vec![0],
+            reported_fee_sats: Some(1000),
         };
         good.validate(3).unwrap();
         let mut bad = good.clone();
