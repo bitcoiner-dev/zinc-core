@@ -54,9 +54,54 @@ pub struct RareSatInfo {
     pub inscriptions: Vec<String>,
 }
 
+/// Signature material observed in the requested spending path. `Supplied`
+/// is presence only, not verification or proof that the input is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputSignatureStatus {
+    /// A recognized single-key spending path has no signature material.
+    Missing,
+    /// The PSBT contains signature or finalization material; validity is separate.
+    Supplied,
+}
+
+fn input_signature_status(
+    input: &bitcoin::psbt::Input,
+    prevout: Option<&bitcoin::TxOut>,
+) -> Option<InputSignatureStatus> {
+    if !input.partial_sigs.is_empty()
+        || input.tap_key_sig.is_some()
+        || !input.tap_script_sigs.is_empty()
+        || input
+            .final_script_sig
+            .as_ref()
+            .is_some_and(|script| !script.is_empty())
+        || input
+            .final_script_witness
+            .as_ref()
+            .is_some_and(|witness| !witness.is_empty())
+    {
+        return Some(InputSignatureStatus::Supplied);
+    }
+    let script = &prevout?.script_pubkey;
+    let single_key = script.is_p2wpkh()
+        || script.is_p2pkh()
+        || script.is_p2sh()
+            && input
+                .redeem_script
+                .as_ref()
+                .is_some_and(|redeem| redeem.is_p2wpkh() && redeem.to_p2sh() == *script);
+    // An arbitrary script, including an unrevealed Taproot script path, need
+    // not require a signature. Do not infer its requirements from ownership.
+    single_key.then_some(InputSignatureStatus::Missing)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Input-side metadata exposed for Shield analysis UI.
 pub struct InputInfo {
+    /// Display-only signature presence. Absent when requirements are unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<InputSignatureStatus>,
     /// Parent observation supplied by Core's wallet or authenticated resolver.
     /// Absent on context-free analyses; never inferred from `witness_utxo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -870,6 +915,7 @@ pub fn analyze_psbt_with_scope(
         });
 
         inputs_info.push(InputInfo {
+            signature_status: input_signature_status(input, utxo.as_ref()),
             confirmation: None,
             txid: outpoint.txid.to_string(),
             vout: outpoint.vout,
@@ -1397,4 +1443,55 @@ pub fn audit_psbt(
     // are shown as warnings in the popup — the user decides.
     let _analysis = analyze_psbt_with_scope(psbt, known_inscriptions, input_scope, network)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod signature_presence_tests {
+    use super::*;
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Amount, ScriptBuf, WPubkeyHash, Witness};
+
+    #[test]
+    fn signature_status_requires_a_known_single_key_path_and_never_verifies_presence() {
+        let script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([42; 20]));
+        let coin = bitcoin::TxOut {
+            value: Amount::from_sat(330),
+            script_pubkey: script.clone(),
+        };
+        let mut input = bitcoin::psbt::Input::default();
+        assert_eq!(
+            input_signature_status(&input, Some(&coin)),
+            Some(InputSignatureStatus::Missing)
+        );
+        assert_eq!(input_signature_status(&input, None), None);
+        // Supplied material is deliberately not called a valid or complete signature.
+        input.final_script_witness = Some(Witness::from_slice(&[&[1u8][..]]));
+        assert_eq!(
+            input_signature_status(&input, Some(&coin)),
+            Some(InputSignatureStatus::Supplied)
+        );
+        input.final_script_witness = Some(Witness::new());
+        assert_eq!(
+            input_signature_status(&input, Some(&coin)),
+            Some(InputSignatureStatus::Missing)
+        );
+        let nested = bitcoin::TxOut {
+            script_pubkey: script.to_p2sh(),
+            ..coin.clone()
+        };
+        assert_eq!(input_signature_status(&input, Some(&nested)), None);
+        input.redeem_script = Some(script.clone());
+        assert_eq!(
+            input_signature_status(&input, Some(&nested)),
+            Some(InputSignatureStatus::Missing)
+        );
+        input.redeem_script = Some(ScriptBuf::new());
+        assert_eq!(input_signature_status(&input, Some(&nested)), None);
+        // A script that needs no signature must not create a signing claim.
+        let anyone = bitcoin::TxOut {
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            ..coin
+        };
+        assert_eq!(input_signature_status(&input, Some(&anyone)), None);
+    }
 }
