@@ -436,7 +436,7 @@ impl ZincWallet {
                             || !input.tap_scripts.is_empty()
                             || input.tap_merkle_root.is_some()
                             || input.witness_script.is_some()
-                            || !(prev.script_pubkey.is_p2tr() || prev.script_pubkey.is_p2wpkh())
+                            || !prev.script_pubkey.is_p2tr()
                         {
                             return Err("authorization.ancestor_witness_unqualified".into());
                         }
@@ -647,6 +647,11 @@ impl ZincWallet {
                 .cloned()
                 .unwrap_or_default();
             let weak = ![0, 1].contains(&mode);
+            // This one-input authorization is completed by adding funding.
+            // Non-ACP SINGLE fixes the input set and cannot support that shape.
+            if mode == 3 {
+                return Err("authorization.single_shape_unqualified".into());
+            }
             partial |= weak;
             if weak
                 && (psbt.inputs.len() != 1
@@ -1459,7 +1464,7 @@ mod tests {
     }
     #[test]
     fn sources_shapes_and_metadata_cannot_expand_authority() {
-        for mutation in 0..8 {
+        for mutation in 0..9 {
             let (mut wallet, mut request, assets) = fixture(true);
             let mut p = decode(&request.entries[1]).unwrap();
             match mutation {
@@ -1494,6 +1499,10 @@ mod tests {
                     p.inputs[0].tap_key_origins.clear();
                     p.inputs[0].tap_scripts.clear();
                     p.inputs[0].tap_internal_key = None;
+                }
+                8 => {
+                    request.entries[1].options.sighash = Some(3);
+                    p.inputs[0].sighash_type = Some(bitcoin::psbt::PsbtSighashType::from_u32(3));
                 }
                 7 => {
                     request.entries.push(request.entries[1].clone());
