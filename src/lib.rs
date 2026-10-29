@@ -104,6 +104,7 @@ pub mod sale_package;
 mod sale_script;
 /// Signed pairing + sign-intent protocol primitives.
 pub mod sign_intent;
+pub mod signature_authorization;
 mod startup_diagnostics;
 pub mod sync_pair;
 #[cfg(any(target_arch = "wasm32", test))]
