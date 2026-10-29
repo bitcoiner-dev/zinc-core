@@ -40,9 +40,11 @@ input in a valid completion.
 These are proofs of signature scope, not new signing authority or proof of a
 recovery registry. A batch boundary, review expiry, sale sibling, fresh process
 or separate approval cannot cryptographically prevent reuse of released
-`ALL|ANYONECANPAY` signatures. Independent recovery must remain gated until its
-cross-request payment-reuse boundary is established, including restore, rollback
-and reorg handling. A seed or older backup cannot reconstruct unpublished
+`ALL|ANYONECANPAY` signatures. The approved policy allows the existing scoped return authorization with explicit
+acceptance of this residual risk. Core must disclose that payments can be shared;
+wallet review must not promise an exclusive refund. These proofs deliberately
+continue to reproduce the risk; it has not been eliminated. Broader independent
+request support and any claim of guaranteed recovery require separate review. A seed or older backup cannot reconstruct unpublished
 signature history from the chain. Local bookkeeping alone cannot prove that
 no compatible authorization was released elsewhere or before a restore.
 This evidence does not establish relay or settlement for

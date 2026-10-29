@@ -3234,6 +3234,7 @@ fn conditional_recovery_binds_only_named_carrier_and_owned_btc_return() {
         assert_eq!(recovery.return_sats, 20_000);
         assert_eq!(recovery.assets.len(), 2);
         assert_eq!(recovery.inscription_return, "not-guaranteed");
+        assert_eq!(recovery.payment_reuse, "possible-across-authorizations");
         assert!(recovery.carrier_disposal_authorized);
         assert_eq!(
             action.commitment_scope,

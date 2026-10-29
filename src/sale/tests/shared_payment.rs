@@ -313,11 +313,34 @@ fn shared_payment_existing_package_authority_does_not_bind_separate_releases() {
         .map(|a| a.satpoint.outpoint)
         .collect();
     super::ready_utxos(&mut wallet);
-    super::authorize(&mut wallet, &mut first, first_assets);
+    let first_review = super::authorize(&mut wallet, &mut first, first_assets);
+    let first_return = &first_review.entries[2];
+    assert_eq!(
+        first_return.analysis.warning_level,
+        crate::ordinals::shield::WarningLevel::Warn
+    );
+    assert_eq!(
+        first_return
+            .action
+            .conditional_recovery
+            .as_ref()
+            .unwrap()
+            .payment_reuse,
+        "possible-across-authorizations"
+    );
     let signed_a = wallet.sign_psbt_batch(&first).unwrap();
     // A second approval clears/replaces local review state, not the first
     // Bitcoin signature. Both requests have independently valid package graphs.
-    super::authorize(&mut wallet, &mut second, second_assets);
+    let second_review = super::authorize(&mut wallet, &mut second, second_assets);
+    assert_eq!(
+        second_review.entries[2]
+            .action
+            .conditional_recovery
+            .as_ref()
+            .unwrap()
+            .payment_reuse,
+        "possible-across-authorizations"
+    );
     let signed_b = wallet.sign_psbt_batch(&second).unwrap();
     let a = super::decode(&signed_a[2].psbt);
     let b = super::decode(&signed_b[2].psbt);

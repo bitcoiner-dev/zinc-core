@@ -1,5 +1,6 @@
 //! Explicit carrier-disposal authority for an owned BTC return. This does not
-//! claim inscription preservation across future ANYONECANPAY completions.
+//! claim inscription preservation or an exclusive return payment across future
+//! ANYONECANPAY completions. Compatible authorizations can share one output.
 use super::{
     conditional, PreparedSaleEntry, ResolvedSaleKey, SaleActionSemanticsV1, SaleEntryReviewV1,
     SaleScriptOperationV1,
@@ -25,6 +26,7 @@ pub struct ConditionalRecoveryV1 {
     pub return_sats: u64,
     pub carrier_disposal_authorized: bool,
     pub inscription_return: String,
+    pub payment_reuse: String,
     pub future_miner_fee: String,
     pub signature_expiry: String,
 }
@@ -275,6 +277,7 @@ impl ZincWallet {
                     return_sats: value,
                     carrier_disposal_authorized: true,
                     inscription_return: "not-guaranteed".into(),
+                    payment_reuse: "possible-across-authorizations".into(),
                     future_miner_fee: "determined-at-completion".into(),
                     signature_expiry: "until-outpoint-spent".into(),
                 }),
