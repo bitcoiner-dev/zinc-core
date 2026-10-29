@@ -300,3 +300,26 @@ with a closed code, optional input index and conservatively established ownershi
 The public `review_facts::parse_review_blocked_error` parser rejects unknown
 versions/codes, extra keys and oversized payloads. Diagnostics include no outpoints,
 source URLs or transaction bodies. Unknown legacy failures remain refusals.
+
+
+## Per-transaction partial asset permissions
+
+A software Taproot asset input may authorize one paired payment output with
+SINGLE|ANYONECANPAY, or several fixed outputs with ALL|ANYONECANPAY. Core derives
+the exact inscription IDs and rune holdings from current authenticated sources,
+checks wallet ownership of the committed payment, and requires that payment to
+cover the carrier (strictly exceed it for multiple outputs). Additional wallet
+inputs, finalization, unqualified keys, rare sats and asset-creation artifacts
+remain refused. Rune permissions currently require direct confirmed roots;
+inscription-only ancestry tracing cannot prove rune ancestry.
+
+The review remains a warning. It names only the input assets being authorized,
+not a listing workflow, final recipient, final network fee or exclusive payment.
+Output asset assignments are withheld. Optional declarations are cross-checks;
+no website identity or caller ordering grants authority. Returned PSBT transaction
+structure and unrelated records remain unchanged.
+
+A short-lived asset-index lag is retried at the shared read-only readiness gate,
+before collecting review evidence: at most five observations over 7.5 seconds of
+backoff. Persistent lag remains a typed refusal. Context/source/expiry checks and
+final signing checks are unchanged; retries never sign or refresh an approval.
