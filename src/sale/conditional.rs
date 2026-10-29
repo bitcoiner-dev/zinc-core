@@ -209,6 +209,7 @@ impl ZincWallet {
             analysis,
             action: SaleActionSemanticsV1 {
                 conditional_sale: Some(conditional),
+                conditional_recovery: None,
                 version: 1,
                 action: sale.action.clone(),
                 evidence_status: "verified-current-sources".into(),

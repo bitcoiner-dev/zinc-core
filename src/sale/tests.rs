@@ -3024,3 +3024,458 @@ fn independent_conditional_listings_keep_each_carrier_and_payment_bound_in_one_b
     request.entries[1].psbt = first;
     assert!(wallet.sign_psbt_batch(&request).is_err());
 }
+
+/// A key-path ALL|ACP signature binds the return output but not the position of
+/// the named carrier. Prove the boundary without creating a key or signature.
+#[test]
+fn recovery_all_anyonecanpay_can_burn_carrier_without_changing_signature_message() {
+    use crate::ordinals::shield::analyze_psbt;
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Sequence, TapSighashType, Transaction, Txid, Witness};
+    let carrier_outpoint = OutPoint::new(Txid::from_byte_array([41; 32]), 0);
+    // Public generator x coordinate; this fixture contains no private key.
+    let script = ScriptBuf::from_bytes(
+        hex::decode("512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .unwrap(),
+    );
+    let carrier = TxOut {
+        value: Amount::from_sat(330),
+        script_pubkey: script.clone(),
+    };
+    let input = |previous_output| TxIn {
+        previous_output,
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+        witness: Witness::new(),
+    };
+    let original = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![input(carrier_outpoint)],
+        output: vec![carrier.clone()],
+    };
+    let inscription = format!("{}i0", "42".repeat(32));
+    let known = HashMap::from([((carrier_outpoint.txid, 0), vec![(inscription.clone(), 0)])]);
+    let make_psbt = |tx: Transaction, values: Vec<TxOut>| {
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+        for (metadata, value) in psbt.inputs.iter_mut().zip(values) {
+            metadata.witness_utxo = Some(value);
+        }
+        psbt
+    };
+    let before = make_psbt(original.clone(), vec![carrier.clone()]);
+    let analysis = analyze_psbt(&before, &known, bitcoin::Network::Regtest).unwrap();
+    assert_eq!(
+        analysis.inscription_destinations[&inscription].vout,
+        Some(0)
+    );
+    // Both a prepended input and a larger prepended input can consume the fixed
+    // output before the inscription's sats arrive. An appended input cannot.
+    for added in [330, 1000] {
+        let foreign = TxOut {
+            value: Amount::from_sat(added),
+            // Independent P2WPKH coin, spendable with a different signature.
+            script_pubkey: ScriptBuf::from_bytes(
+                hex::decode("0014751e76e8199196d454941c45d1b3a323f1433bd6").unwrap(),
+            ),
+        };
+        let mut changed = original.clone();
+        changed
+            .input
+            .insert(0, input(OutPoint::new(Txid::from_byte_array([43; 32]), 0)));
+        let after = make_psbt(changed.clone(), vec![foreign.clone(), carrier.clone()]);
+        assert_eq!(changed.output, original.output);
+        let hash = |tx: &Transaction, index, mode| {
+            SighashCache::new(tx)
+                .taproot_key_spend_signature_hash(index, &Prevouts::One(index, &carrier), mode)
+                .unwrap()
+        };
+        assert_eq!(
+            hash(&original, 0, TapSighashType::AllPlusAnyoneCanPay),
+            hash(&changed, 1, TapSighashType::AllPlusAnyoneCanPay)
+        );
+        let analysis = analyze_psbt(&after, &known, bitcoin::Network::Regtest).unwrap();
+        assert_eq!(analysis.inscription_destinations[&inscription].vout, None);
+        // ALL is the negative control: it binds the input vector/amounts and
+        // therefore needs a fresh authorization for this mutated transaction.
+        let all_before = SighashCache::new(&original)
+            .taproot_key_spend_signature_hash(
+                0,
+                &Prevouts::All(&[carrier.clone()]),
+                TapSighashType::All,
+            )
+            .unwrap();
+        let all_after = SighashCache::new(&changed)
+            .taproot_key_spend_signature_hash(
+                1,
+                &Prevouts::All(&[foreign.clone(), carrier.clone()]),
+                TapSighashType::All,
+            )
+            .unwrap();
+        assert_ne!(all_before, all_after);
+        let mut appended = original.clone();
+        appended.input.push(changed.input[0].clone());
+        let analysis = analyze_psbt(
+            &make_psbt(appended, vec![carrier.clone(), foreign]),
+            &known,
+            bitcoin::Network::Regtest,
+        )
+        .unwrap();
+        assert_eq!(
+            analysis.inscription_destinations[&inscription].vout,
+            Some(0)
+        );
+        let mut output_changed = changed.clone();
+        output_changed.output[0].value = Amount::from_sat(329);
+        assert_ne!(
+            hash(&changed, 1, TapSighashType::AllPlusAnyoneCanPay),
+            hash(&output_changed, 1, TapSighashType::AllPlusAnyoneCanPay)
+        );
+    }
+}
+
+fn return_authorization_package(
+    tweaked: bool,
+) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    let (mut wallet, mut request, mut assets) = passive_sale(tweaked, false);
+    let key: XOnlyPublicKey = request.entries[0]
+        .sale
+        .as_ref()
+        .unwrap()
+        .script_operations
+        .as_ref()
+        .unwrap()[0]
+        .public_key
+        .parse()
+        .unwrap();
+    let mut internal: XOnlyPublicKey = wallet.get_taproot_public_key(0).unwrap().parse().unwrap();
+    if tweaked {
+        internal = internal
+            .tap_tweak(&Secp256k1::verification_only(), None)
+            .0
+            .to_x_only_public_key();
+    }
+    conditional_tree(&mut request, &mut assets, key, internal, false);
+    let mut child = decode(&request.entries[0].psbt);
+    let (_, roots, _) = standard();
+    let mut parent = Psbt::from_unsigned_tx(Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![roots_placeholder(&roots)],
+        output: vec![child.inputs[0].witness_utxo.clone().unwrap()],
+    })
+    .unwrap();
+    let root = decode(&roots.entries[0].psbt);
+    parent.inputs[0] = root.inputs[0].clone();
+    parent.inputs[0].tap_key_sig = None;
+    parent.inputs[0].sighash_type = None;
+    let root_outpoint = parent.unsigned_tx.input[0].previous_output;
+    for asset in &mut assets {
+        asset.satpoint.outpoint = root_outpoint;
+    }
+    wallet.inscriptions = assets.clone();
+    wallet.inscribed_utxos = assets.iter().map(|a| a.satpoint.outpoint).collect();
+    let source = OutPoint::new(parent.unsigned_tx.compute_txid(), 0);
+    child.unsigned_tx.input[0].previous_output = source;
+    child.inputs[0].non_witness_utxo = Some(parent.unsigned_tx.clone());
+    let ids = assets.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+    let mut setup_sale = declaration(ids.clone());
+    setup_sale.action = "move-into-sale-script".into();
+    setup_sale.payout = None;
+    setup_sale.miner_fee_sats = 0;
+    setup_sale.package = Some(crate::sale_package::PackageDeclarationV1 {
+        parents: vec![],
+        alternatives: vec![],
+    });
+    let setup_entry = entry("setup", &parent, setup_sale);
+    let mut sale_entry = request.entries.remove(0);
+    sale_entry.id = "sale".into();
+    sale_entry.psbt = encode(&child);
+    sale_entry.sale.as_mut().unwrap().package = Some(crate::sale_package::PackageDeclarationV1 {
+        parents: vec!["setup".into()],
+        alternatives: vec!["return".into()],
+    });
+    let mut recovery = child.clone();
+    recovery.inputs[0].tap_scripts.clear();
+    recovery.inputs[0].tap_key_origins.clear();
+    recovery.inputs[0].sighash_type = Some(TapSighashType::AllPlusAnyoneCanPay.into());
+    recovery.unsigned_tx.output = vec![TxOut {
+        value: Amount::from_sat(20_000),
+        script_pubkey: wallet.peek_taproot_address(3).script_pubkey(),
+    }];
+    recovery.outputs = vec![Default::default()];
+    let mut terms = declaration(ids);
+    terms.action = "recover-piece".into();
+    terms.payout = None;
+    terms.miner_fee_sats = 0;
+    terms.package = Some(crate::sale_package::PackageDeclarationV1 {
+        parents: vec!["setup".into()],
+        alternatives: vec!["sale".into()],
+    });
+    let mut recovery_entry = entry("return", &recovery, terms);
+    recovery_entry.options.sighash = Some(0x81);
+    request.entries = vec![setup_entry, sale_entry, recovery_entry];
+    (wallet, request, assets)
+}
+fn roots_placeholder(request: &PsbtBatchRequestV1) -> TxIn {
+    decode(&request.entries[0].psbt).unsigned_tx.input[0].clone()
+}
+
+#[test]
+fn conditional_recovery_binds_only_named_carrier_and_owned_btc_return() {
+    for tweaked in [false, true] {
+        let (mut wallet, mut request, assets) = return_authorization_package(tweaked);
+        let review = authorize(&mut wallet, &mut request, assets);
+        let action = &review.entries[2].action;
+        let recovery = action.conditional_recovery.as_ref().unwrap();
+        assert_eq!(recovery.carrier_sats, 20_000);
+        assert_eq!(recovery.return_sats, 20_000);
+        assert_eq!(recovery.assets.len(), 2);
+        assert_eq!(recovery.inscription_return, "not-guaranteed");
+        assert!(recovery.carrier_disposal_authorized);
+        assert_eq!(
+            action.commitment_scope,
+            "named-carrier-disposal-for-owned-return"
+        );
+        assert!(action.inscriptions.is_empty());
+        assert!(review.entries[2]
+            .analysis
+            .inscription_destinations
+            .is_empty());
+        assert!(!review.entries[2].analysis.sat_flow_reliable);
+        let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+        assert_eq!(
+            plan.entries[2].operations[0].kind,
+            "p2tr-recovery-authorization"
+        );
+        assert_eq!(plan.entries[2].operations[0].sighash, 129);
+        assert_eq!(
+            plan.entries[2].review_facts.reasons,
+            [crate::review_facts::ReviewReasonV1::new(
+                crate::review_facts::ReviewReasonCodeV1::ConditionalRecovery,
+                None
+            )]
+        );
+        // Synthetic existing fixture keys only. Never executes a live request.
+        let signed = wallet.sign_psbt_batch(&request).unwrap();
+        let result = decode(&signed[2].psbt);
+        assert_eq!(
+            result.unsigned_tx,
+            decode(&request.entries[2].psbt).unsigned_tx
+        );
+        wallet
+            .verify_selected_software_signatures(&result, 0)
+            .unwrap();
+        assert_eq!(
+            result.inputs[0].tap_key_sig.unwrap().sighash_type,
+            TapSighashType::AllPlusAnyoneCanPay
+        );
+        assert!(result.inputs[0].final_script_witness.is_none());
+    }
+}
+
+#[test]
+fn conditional_recovery_refuses_scope_and_metadata_mutations() {
+    for mutation in 0..22 {
+        let (mut wallet, mut request, assets) = return_authorization_package(true);
+        let mut psbt = decode(&request.entries[2].psbt);
+        match mutation {
+            0 => request.entries[2].options.finalize = true,
+            1 => request.entries[2].options.sign_inputs = Some(vec![]),
+            2 => psbt.unsigned_tx.output[0].value = Amount::from_sat(19_999),
+            3 => psbt.unsigned_tx.output[0].value = Amount::from_sat(20_001),
+            4 => {
+                psbt.unsigned_tx.output[0].script_pubkey =
+                    decode(&request.entries[0].psbt).unsigned_tx.output[0]
+                        .script_pubkey
+                        .clone()
+            }
+            5 => {
+                psbt.unsigned_tx
+                    .input
+                    .push(psbt.unsigned_tx.input[0].clone());
+                psbt.inputs.push(psbt.inputs[0].clone());
+            }
+            6 => {
+                psbt.unsigned_tx
+                    .output
+                    .push(psbt.unsigned_tx.output[0].clone());
+                psbt.outputs.push(Default::default());
+            }
+            7 => psbt.inputs[0].tap_merkle_root = None,
+            8 => psbt.inputs[0].tap_internal_key = None,
+            9 => psbt.inputs[0].sighash_type = Some(TapSighashType::All.into()),
+            10 => {
+                request.entries[2]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .max_cardinal_contribution_sats = 1
+            }
+            11 => request.entries[2].sale.as_mut().unwrap().miner_fee_sats = 1,
+            12 => {
+                request.entries[2]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .inscription_ids
+                    .pop();
+            }
+            13 => request.entries[2]
+                .sale
+                .as_mut()
+                .unwrap()
+                .package
+                .as_mut()
+                .unwrap()
+                .alternatives
+                .clear(),
+            14 => request.entries[1]
+                .sale
+                .as_mut()
+                .unwrap()
+                .package
+                .as_mut()
+                .unwrap()
+                .alternatives
+                .clear(),
+            15 => request.entries[2]
+                .sale
+                .as_mut()
+                .unwrap()
+                .package
+                .as_mut()
+                .unwrap()
+                .parents
+                .clear(),
+            16 => {
+                psbt.inputs[0].tap_scripts = decode(&request.entries[1].psbt).inputs[0]
+                    .tap_scripts
+                    .clone()
+            }
+            17 => {
+                request.entries[1]
+                    .sale
+                    .as_mut()
+                    .unwrap()
+                    .inscription_ids
+                    .pop();
+            }
+            18 => psbt.inputs[0].final_script_witness = Some(bitcoin::Witness::new()),
+            19 => request.entries[2].sale.as_mut().unwrap().action = "sale".into(),
+            20 => psbt.unsigned_tx.lock_time = bitcoin::absolute::LockTime::from_consensus(500),
+            21 => psbt.unsigned_tx.input[0].sequence = bitcoin::Sequence::from_consensus(1),
+            _ => unreachable!(),
+        }
+        request.entries[2].psbt = encode(&psbt);
+        if let Ok(capture) = wallet.capture_sale_review(&request) {
+            let transactions = capture
+                .psbts
+                .iter()
+                .flat_map(|p| p.inputs.iter().filter_map(|i| i.non_witness_utxo.clone()))
+                .map(|t| (t.compute_txid(), t))
+                .collect();
+            let proof = ResolvedSaleReview {
+                resolved_height: capture.context.height,
+                capture,
+                transactions,
+                assets: ResolvedAssets {
+                    protected_outpoints: assets.iter().map(|a| a.satpoint.outpoint).collect(),
+                    inscriptions: assets,
+                    ..Default::default()
+                },
+                observed_at: wasm_now_secs(),
+                sources_sha256: sources("https://ord.test", "https://chain.test"),
+            };
+            assert!(
+                wallet.apply_sale_review(proof).is_err(),
+                "mutation {mutation}"
+            );
+        }
+        assert!(
+            wallet.preflight_psbt_batch_plan(&request).is_err(),
+            "mutation {mutation}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "Explicit synthetic contract export; fresh output required"]
+fn export_conditional_recovery_reviews() {
+    let path = std::env::var("ZINC_CONDITIONAL_RECOVERY_OUTPUT").expect("fresh output required");
+    let mut rows = vec![];
+    for tweaked in [false, true] {
+        let (mut wallet, mut request, assets) = return_authorization_package(tweaked);
+        let review = authorize(&mut wallet, &mut request, assets);
+        let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+        let analyses = review
+            .entries
+            .into_iter()
+            .map(|e| {
+                let mut a = serde_json::to_value(e.analysis).unwrap();
+                a["action_semantics"] = serde_json::to_value(e.action).unwrap();
+                a
+            })
+            .collect::<Vec<_>>();
+        let mut request = serde_json::to_value(request).unwrap();
+        for entry in request["entries"].as_array_mut().unwrap() {
+            entry["options"]
+                .as_object_mut()
+                .unwrap()
+                .retain(|k, v| k != "signingAddresses" && !v.is_null());
+        }
+        rows.push(serde_json::json!({"request":request,"analyses":analyses,"plan":plan}));
+    }
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    f.write_all(serde_json::to_string_pretty(&rows).unwrap().as_bytes())
+        .unwrap();
+}
+
+#[test]
+fn conditional_recovery_rejects_unclassified_assets_devices_and_stale_approvals() {
+    for kind in 0..3 {
+        let (mut wallet, request, assets) = return_authorization_package(true);
+        assert!(wallet.capture_external_sale_review(&request).is_err());
+        let mut proof = resolved(&mut wallet, &request, assets);
+        match kind {
+            0 => {
+                proof.assets.outpoint_runes.insert(
+                    proof.assets.inscriptions[0].satpoint.outpoint,
+                    vec![("1:1".into(), 1)],
+                );
+            }
+            1 => {
+                let mut extra = proof.assets.inscriptions[0].clone();
+                extra.id = format!("{}i0", "ef".repeat(32));
+                proof.assets.inscriptions.push(extra);
+            }
+            2 => proof.observed_at = 0,
+            _ => unreachable!(),
+        }
+        assert!(wallet.apply_sale_review(proof).is_err(), "case {kind}");
+        assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+    }
+    let (mut wallet, mut request, assets) = return_authorization_package(true);
+    authorize(&mut wallet, &mut request, assets);
+    let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+    for kind in 0..4 {
+        let mut tampered = plan.clone();
+        match kind {
+            0 => tampered.entries[2].operations[0].kind = "p2tr-key-path".into(),
+            1 => tampered.entries[2].review_facts.reasons.clear(),
+            2 => tampered.entries[2].finalize = true,
+            3 => tampered.entries[2].review_facts.informational_only = true,
+            _ => unreachable!(),
+        }
+        assert!(tampered.validate().is_err());
+    }
+    request.entries[2].caption =
+        Some("Different caption is still a different approved request".into());
+    assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+}

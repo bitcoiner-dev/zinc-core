@@ -2,6 +2,7 @@
 //! can create a review; a site declaration or supplied parent never classifies an
 //! outpoint. A review signs no transaction and cannot be deserialized by callers.
 mod conditional;
+mod recovery;
 
 use crate::builder::{configured_esplora_client, wasm_now_secs, ZincWallet};
 use crate::ordinals::client::ResolvedAssets;
@@ -15,7 +16,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::key::TapTweak;
 use bitcoin::secp256k1::XOnlyPublicKey;
-use bitcoin::{OutPoint, Psbt, TapLeafHash, TapSighashType, Transaction, TxOut, Txid};
+use bitcoin::{OutPoint, Psbt, ScriptBuf, TapLeafHash, TapSighashType, Transaction, TxOut, Txid};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
@@ -172,6 +173,8 @@ pub struct SaleScriptConditionsV1 {
 pub struct SaleActionSemanticsV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditional_sale: Option<conditional::ConditionalSaleV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional_recovery: Option<recovery::ConditionalRecoveryV1>,
     pub version: u8,
     pub action: String,
     pub evidence_status: String,
@@ -248,6 +251,7 @@ pub(crate) struct PreparedSaleEntry {
     pub psbt: Psbt,
     pub standard_indices: Vec<usize>,
     pub scripts: Vec<PreparedSaleScript>,
+    pub recovery: Option<recovery::PreparedRecovery>,
 }
 pub(crate) struct VerifiedSaleBatch {
     context: SaleContext,
@@ -354,6 +358,7 @@ impl ZincWallet {
                 e.sale
                     .as_ref()
                     .is_some_and(|s| s.action == "authorize-sale")
+                    || recovery::requested(e)
             })
         {
             return Err("signing.external_sale_policy_unqualified".into());
@@ -823,6 +828,21 @@ impl ZincWallet {
                 }
             }
             self.enrich_and_validate_prevouts(&mut psbt)?;
+            if recovery::requested(entry) {
+                let recovery = self.prepare_return_authorization(
+                    entry,
+                    &psbt,
+                    &capture.request,
+                    &capture.psbts,
+                )?;
+                prepared.push(PreparedSaleEntry {
+                    psbt,
+                    standard_indices: vec![],
+                    scripts: vec![],
+                    recovery: Some(recovery),
+                });
+                continue;
+            }
             let scripts = self.prepare_sale_scripts(entry, &psbt)?;
             let custom: BTreeSet<_> = scripts.iter().map(|s| s.input_index).collect();
             let selected = entry
@@ -875,6 +895,7 @@ impl ZincWallet {
                 psbt,
                 standard_indices,
                 scripts,
+                recovery: None,
             });
         }
         // Every branch of a newly funded script must be disclosed, parsed and
@@ -940,6 +961,17 @@ impl ZincWallet {
         {
             let psbt = &prepared_entry.psbt;
             let sale = entry.sale.as_ref().ok_or("sale.invalid_declaration")?;
+            if prepared_entry.recovery.is_some() {
+                reviews.push(self.review_return_authorization(
+                    entry,
+                    prepared_entry,
+                    &known,
+                    &capture.request,
+                    position,
+                    &graph,
+                )?);
+                continue;
+            }
             if sale.action == "authorize-sale" {
                 let review = self.review_conditional_sale(
                     entry,
@@ -1178,6 +1210,7 @@ impl ZincWallet {
                 analysis,
                 action: SaleActionSemanticsV1 {
                     conditional_sale: None,
+                    conditional_recovery: None,
                     version: 1,
                     action: sale.action.clone(),
                     evidence_status: "verified-current-sources".into(),
@@ -1373,6 +1406,28 @@ impl ZincWallet {
                     });
                 }
             }
+            if let Some(recovery) = &prepared.recovery {
+                let prevout = prepared
+                    .psbt
+                    .spend_utxo(0)
+                    .map_err(|_| "recovery.missing_prevout")?;
+                operations.push(ResolvedPsbtOperationV1 {
+                    input_index: 0,
+                    public_key: recovery.key.public_key.to_string(),
+                    derivation_path: recovery.key.path.clone(),
+                    address: bitcoin::Address::from_script(&prevout.script_pubkey, self.network())
+                        .map_err(|_| "recovery.invalid_source")?
+                        .to_string(),
+                    outpoint: prepared.psbt.unsigned_tx.input[0]
+                        .previous_output
+                        .to_string(),
+                    value_sats: prevout.value.to_sat(),
+                    kind: "p2tr-recovery-authorization".into(),
+                    sighash: 0x81,
+                    leaf_hash: None,
+                    key_form: Some(recovery.key.key_form.clone()),
+                });
+            }
             let review = &proof.review.entries[entry_index];
             let constrained = review.action.evidence_status == "verified-current-sources"
                 && ["exact-transaction", "mandatory-same-input-all-signature"]
@@ -1390,6 +1445,15 @@ impl ZincWallet {
                 }
                 review_facts.reasons = vec![crate::review_facts::ReviewReasonV1::new(
                     crate::review_facts::ReviewReasonCodeV1::ConditionalSale,
+                    None,
+                )];
+            }
+            if review.action.conditional_recovery.is_some() {
+                if review_facts.level == crate::ordinals::shield::WarningLevel::Danger {
+                    return Err("recovery.inconsistent_review".into());
+                }
+                review_facts.reasons = vec![crate::review_facts::ReviewReasonV1::new(
+                    crate::review_facts::ReviewReasonCodeV1::ConditionalRecovery,
                     None,
                 )];
             }
@@ -1468,6 +1532,58 @@ impl ZincWallet {
                     }
                     self.verify_selected_software_signatures(&psbt, *index)?;
                 }
+            }
+            if let Some(recovery) = &prepared.recovery {
+                let key = &recovery.key;
+                let mut secret = self.derive_private_key_internal(
+                    key.purpose,
+                    self.active_derivation_account(),
+                    key.chain,
+                    key.index,
+                )?;
+                let raw = EphemeralKeypair(Keypair::from_secret_key(&secp, &secret));
+                secret.non_secure_erase();
+                let internal = EphemeralKeypair(if key.key_form == "bip86" {
+                    raw.0.tap_tweak(&secp, None).to_keypair()
+                } else {
+                    raw.0
+                });
+                if internal.0.x_only_public_key().0 != key.public_key {
+                    return Err("recovery.key_mismatch".into());
+                }
+                let signer = EphemeralKeypair(
+                    internal
+                        .0
+                        .tap_tweak(&secp, Some(recovery.merkle_root))
+                        .to_keypair(),
+                );
+                let expected = ScriptBuf::new_p2tr_tweaked(
+                    bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(
+                        signer.0.x_only_public_key().0,
+                    ),
+                );
+                if psbt
+                    .spend_utxo(0)
+                    .map_err(|_| "recovery.missing_prevout")?
+                    .script_pubkey
+                    != expected
+                {
+                    return Err("recovery.key_mismatch".into());
+                }
+                let prevout = psbt.spend_utxo(0).map_err(|_| "recovery.missing_prevout")?;
+                let hash = SighashCache::new(&psbt.unsigned_tx)
+                    .taproot_key_spend_signature_hash(
+                        0,
+                        &Prevouts::One(0, prevout),
+                        TapSighashType::AllPlusAnyoneCanPay,
+                    )
+                    .map_err(|_| "recovery.invalid_sighash")?;
+                psbt.inputs[0].tap_key_sig = Some(bitcoin::taproot::Signature {
+                    signature: secp
+                        .sign_schnorr(&Message::from_digest(hash.to_byte_array()), &signer.0),
+                    sighash_type: TapSighashType::AllPlusAnyoneCanPay,
+                });
+                self.verify_selected_software_signatures(&psbt, 0)?;
             }
             for script in &prepared.scripts {
                 let prevouts = (0..psbt.inputs.len())

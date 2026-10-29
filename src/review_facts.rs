@@ -137,6 +137,8 @@ pub enum ReviewReasonCodeV1 {
     PartialCommitment,
     /// Explicit named-carrier disposal for a committed wallet payment.
     ConditionalSale,
+    /// Explicit carrier disposal for a committed owned BTC return.
+    ConditionalRecovery,
     /// A wallet signature is requested for an input the wallet does not own.
     SignsUnownedInput,
     /// Another party's declared signature mode is not one Core recognizes.
