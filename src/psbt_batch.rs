@@ -524,7 +524,10 @@ impl PsbtBatchSigningPlanV1 {
                 }
                 if !matches!(
                     operation.kind.as_str(),
-                    "p2tr-script-path" | "p2tr-sale-authorization" | "p2tr-recovery-authorization"
+                    "p2tr-script-path"
+                        | "p2tr-sale-authorization"
+                        | "p2tr-recovery-authorization"
+                        | "p2tr-partial-authorization"
                 ) && (operation.leaf_hash.is_some() || operation.key_form.is_some())
                 {
                     return Err("Unsupported signing operation".into());
@@ -561,6 +564,16 @@ impl PsbtBatchSigningPlanV1 {
                                 .key_form
                                 .as_ref()
                                 .is_some_and(|form| ["raw", "bip86"].contains(&form.as_str())) => {}
+                    "p2tr-partial-authorization"
+                        if [3, 129, 131].contains(&operation.sighash)
+                            && operation
+                                .key_form
+                                .as_ref()
+                                .is_some_and(|s| ["raw", "bip86"].contains(&s.as_str()))
+                            && operation
+                                .public_key
+                                .parse::<bitcoin::secp256k1::XOnlyPublicKey>()
+                                .is_ok() => {}
                     "p2tr-recovery-authorization"
                         if operation.sighash == 0x81
                             && operation.leaf_hash.is_none()
@@ -586,6 +599,24 @@ impl PsbtBatchSigningPlanV1 {
             }
             for group in groups.values() {
                 for op in group {
+                    if op.kind == "p2tr-partial-authorization" {
+                        if group.len() != 1
+                            || entry.operations.len() != 1
+                            || entry.input_count != 1
+                            || entry.finalize
+                            || entry.review_facts.level
+                                != crate::ordinals::shield::WarningLevel::Warn
+                            || entry.review_facts.informational_only
+                            || entry.review_facts.reasons
+                                != [crate::review_facts::ReviewReasonV1::new(
+                                    crate::review_facts::ReviewReasonCodeV1::PartialAuthorization,
+                                    None,
+                                )]
+                        {
+                            return Err("Invalid signature authorization".into());
+                        }
+                        continue;
+                    }
                     if op.kind == "p2tr-recovery-authorization" {
                         if group.len() != 1
                             || entry.operations.len() != 1

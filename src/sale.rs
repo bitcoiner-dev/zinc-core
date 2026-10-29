@@ -1,8 +1,13 @@
 //! Exact-consideration sale authority. Only configured chain/indexer observations
 //! can create a review; a site declaration or supplied parent never classifies an
 //! outpoint. A review signs no transaction and cannot be deserialized by callers.
+pub(crate) mod authorization;
 mod conditional;
 mod recovery;
+pub use authorization::{
+    AuthorizationReviewCapture, ResolvedAuthorizationReview, SignatureAuthorizationBatchV1,
+    SignatureAuthorizationEntryV1,
+};
 
 use crate::builder::{configured_esplora_client, wasm_now_secs, ZincWallet};
 use crate::ordinals::client::ResolvedAssets;
@@ -209,6 +214,7 @@ pub struct SaleBatchReviewV1 {
     pub version: u8,
     pub entries: Vec<SaleEntryReviewV1>,
 }
+#[derive(Clone)]
 struct SaleContext {
     authority: ReviewAuthority,
     state: String,
@@ -447,12 +453,32 @@ impl ZincWallet {
         psbt: &Psbt,
         op: &SaleScriptOperationV1,
     ) -> Result<ResolvedSaleKey, String> {
+        self.resolve_authorization_key(
+            psbt,
+            op.input_index,
+            &op.public_key,
+            &op.key_form,
+            op.derivation_path.as_deref(),
+            Some(&op.leaf_hash),
+        )
+    }
+    fn resolve_authorization_key(
+        &self,
+        psbt: &Psbt,
+        input_index: usize,
+        public_key: &str,
+        key_form: &str,
+        derivation_path: Option<&str>,
+        leaf_hash: Option<&str>,
+    ) -> Result<ResolvedSaleKey, String> {
         use bitcoin::bip32::{ChildNumber, DerivationPath};
-        let requested =
-            XOnlyPublicKey::from_str(&op.public_key).map_err(|_| "signing.invalid_key")?;
+        if !["raw", "bip86"].contains(&key_form) {
+            return Err("signing.invalid_key_form".into());
+        }
+        let requested = XOnlyPublicKey::from_str(public_key).map_err(|_| "signing.invalid_key")?;
         let input = psbt
             .inputs
-            .get(op.input_index)
+            .get(input_index)
             .ok_or("signing.invalid_input")?;
         let coin = u32::from(self.network() != bitcoin::Network::Bitcoin);
         let account = self.active_derivation_account();
@@ -460,14 +486,18 @@ impl ZincWallet {
             .then_some(self.account_index);
         let branches = self.public_account_keys()?;
         let purposes: BTreeSet<_> = branches.iter().map(|branch| branch.purpose).collect();
-        let mut hint = op.derivation_path.clone();
+        let mut hint = derivation_path.map(str::to_owned);
         let origin = input.tap_key_origins.get(&requested);
         if let Some((leaves, (fingerprint, path))) = origin {
-            let leaf = TapLeafHash::from_str(&op.leaf_hash).map_err(|_| "signing.invalid_leaf")?;
+            let leaf = leaf_hash
+                .map(TapLeafHash::from_str)
+                .transpose()
+                .map_err(|_| "signing.invalid_leaf")?;
             if *fingerprint != branches[0].fingerprint
-                || leaves.is_empty()
+                || leaf.is_some() && leaves.is_empty()
                 || leaves.len() > 8
-                || !leaves.contains(&leaf)
+                || leaf.is_some_and(|leaf| !leaves.contains(&leaf))
+                || leaf.is_none() && !leaves.is_empty()
                 || leaves.iter().collect::<BTreeSet<_>>().len() != leaves.len()
             {
                 return Err("signing.invalid_origin".into());
@@ -516,7 +546,7 @@ impl ZincWallet {
                 .collect()
         };
         for (purpose, chain, index) in candidates {
-            if op.key_form == "bip86" && purpose != 86 {
+            if key_form == "bip86" && purpose != 86 {
                 continue;
             }
             let branch = branches
@@ -537,7 +567,7 @@ impl ZincWallet {
                 .map_err(|_| "signing.key_unavailable")?
                 .public_key;
             let raw = key.x_only_public_key().0;
-            let key = if op.key_form == "bip86" {
+            let key = if key_form == "bip86" {
                 raw.tap_tweak(&bitcoin::secp256k1::Secp256k1::verification_only(), None)
                     .0
                     .to_x_only_public_key()
@@ -550,7 +580,7 @@ impl ZincWallet {
                     purpose,
                     chain,
                     index,
-                    key_form: op.key_form.clone(),
+                    key_form: key_form.into(),
                     path: format!("m/{purpose}'/{coin}'/{account}'/{chain}/{index}"),
                 });
             }
@@ -1484,175 +1514,13 @@ impl ZincWallet {
         &mut self,
         request: &PsbtBatchRequestV1,
     ) -> Result<Vec<crate::psbt_batch::SignedPsbtEntryV1>, String> {
-        use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
-        use bitcoin::sighash::{Prevouts, SighashCache};
-        struct EphemeralKeypair(Keypair);
-        impl Drop for EphemeralKeypair {
-            fn drop(&mut self) {
-                self.0.non_secure_erase();
-            }
-        }
         // All entries and all operations are resolved and validated before any
         // temporary key exists; no callback can receive one mixed-mode subset.
         self.sale_signing_plan(request)?;
         let prepared = self.require_sale_review(request)?.entries.clone();
-        let layout = self.signing_layout.ok_or("signing.capability_missing")?;
-        let secp = Secp256k1::new();
         let mut results = Vec::new();
         for (entry, prepared) in request.entries.iter().zip(prepared) {
-            let original = Psbt::deserialize(
-                &STANDARD
-                    .decode(&entry.psbt)
-                    .map_err(|_| "sale.invalid_request")?,
-            )
-            .map_err(|_| "sale.invalid_request")?;
-            let mut psbt = prepared.psbt;
-            if !prepared.standard_indices.is_empty() {
-                self.sign_selected_with_temporary_signers(
-                    &self.vault_wallet,
-                    layout.vault,
-                    &mut psbt,
-                    &prepared.standard_indices,
-                )?;
-                if let Some(wallet) = &self.payment_wallet {
-                    self.sign_selected_with_temporary_signers(
-                        wallet,
-                        layout.payment.ok_or("signing.capability_missing")?,
-                        &mut psbt,
-                        &prepared.standard_indices,
-                    )?;
-                }
-                for index in &prepared.standard_indices {
-                    let before = &original.inputs[*index];
-                    let after = &psbt.inputs[*index];
-                    if before.tap_key_sig == after.tap_key_sig
-                        && before.partial_sigs == after.partial_sigs
-                    {
-                        return Err("signing.no_signature_produced".into());
-                    }
-                    self.verify_selected_software_signatures(&psbt, *index)?;
-                }
-            }
-            if let Some(recovery) = &prepared.recovery {
-                let key = &recovery.key;
-                let mut secret = self.derive_private_key_internal(
-                    key.purpose,
-                    self.active_derivation_account(),
-                    key.chain,
-                    key.index,
-                )?;
-                let raw = EphemeralKeypair(Keypair::from_secret_key(&secp, &secret));
-                secret.non_secure_erase();
-                let internal = EphemeralKeypair(if key.key_form == "bip86" {
-                    raw.0.tap_tweak(&secp, None).to_keypair()
-                } else {
-                    raw.0
-                });
-                if internal.0.x_only_public_key().0 != key.public_key {
-                    return Err("recovery.key_mismatch".into());
-                }
-                let signer = EphemeralKeypair(
-                    internal
-                        .0
-                        .tap_tweak(&secp, Some(recovery.merkle_root))
-                        .to_keypair(),
-                );
-                let expected = ScriptBuf::new_p2tr_tweaked(
-                    bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(
-                        signer.0.x_only_public_key().0,
-                    ),
-                );
-                if psbt
-                    .spend_utxo(0)
-                    .map_err(|_| "recovery.missing_prevout")?
-                    .script_pubkey
-                    != expected
-                {
-                    return Err("recovery.key_mismatch".into());
-                }
-                let prevout = psbt.spend_utxo(0).map_err(|_| "recovery.missing_prevout")?;
-                let hash = SighashCache::new(&psbt.unsigned_tx)
-                    .taproot_key_spend_signature_hash(
-                        0,
-                        &Prevouts::One(0, prevout),
-                        TapSighashType::AllPlusAnyoneCanPay,
-                    )
-                    .map_err(|_| "recovery.invalid_sighash")?;
-                psbt.inputs[0].tap_key_sig = Some(bitcoin::taproot::Signature {
-                    signature: secp
-                        .sign_schnorr(&Message::from_digest(hash.to_byte_array()), &signer.0),
-                    sighash_type: TapSighashType::AllPlusAnyoneCanPay,
-                });
-                self.verify_selected_software_signatures(&psbt, 0)?;
-            }
-            for script in &prepared.scripts {
-                let prevouts = (0..psbt.inputs.len())
-                    .map(|i| psbt.spend_utxo(i).cloned())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| "signing.missing_prevout")?;
-                for (key, mode) in &script.operations {
-                    let mut secret = self.derive_private_key_internal(
-                        key.purpose,
-                        self.active_derivation_account(),
-                        key.chain,
-                        key.index,
-                    )?;
-                    let raw = EphemeralKeypair(Keypair::from_secret_key(&secp, &secret));
-                    secret.non_secure_erase();
-                    let signer = EphemeralKeypair(if key.key_form == "bip86" {
-                        raw.0.tap_tweak(&secp, None).to_keypair()
-                    } else {
-                        raw.0
-                    });
-                    if signer.0.x_only_public_key().0 != key.public_key {
-                        return Err("signing.key_mismatch".into());
-                    }
-                    let hash = SighashCache::new(&psbt.unsigned_tx)
-                        .taproot_script_spend_signature_hash(
-                            script.input_index,
-                            &Prevouts::All(&prevouts),
-                            script.leaf.hash,
-                            *mode,
-                        )
-                        .map_err(|_| "signing.invalid_sighash")?;
-                    let sig = bitcoin::taproot::Signature {
-                        signature: secp
-                            .sign_schnorr(&Message::from_digest(hash.to_byte_array()), &signer.0),
-                        sighash_type: *mode,
-                    };
-                    script.leaf.verify_signature(
-                        &psbt,
-                        script.input_index,
-                        key.public_key,
-                        &sig,
-                    )?;
-                    psbt.inputs[script.input_index]
-                        .tap_script_sigs
-                        .insert((key.public_key, script.leaf.hash), sig);
-                }
-            }
-            if entry.options.finalize {
-                self.finalize_selected_inputs(&mut psbt, &prepared.standard_indices)?;
-                for script in &prepared.scripts {
-                    script.leaf.finalize(&mut psbt, script.input_index)?;
-                }
-            }
-            let selected = entry
-                .options
-                .sign_inputs
-                .as_ref()
-                .ok_or("sale.explicit_selection_required")?;
-            for (index, input) in psbt.inputs.iter_mut().enumerate() {
-                if !selected.contains(&index) {
-                    *input = original.inputs[index].clone();
-                }
-            }
-            psbt.outputs = original.outputs;
-            results.push(crate::psbt_batch::SignedPsbtEntryV1 {
-                id: entry.id.clone(),
-                psbt: Self::encode_psbt_base64(&psbt),
-                encoding: "base64".into(),
-            });
+            results.push(self.sign_prepared_authorization_entry(entry, prepared)?);
         }
         if serde_json::to_vec(&results)
             .map_err(|_| "sale.invalid_result")?
@@ -1662,6 +1530,168 @@ impl ZincWallet {
             return Err("sale.result_too_large".into());
         }
         Ok(results)
+    }
+    pub(crate) fn sign_prepared_authorization_entry(
+        &self,
+        entry: &PsbtSigningEntryV1,
+        prepared: PreparedSaleEntry,
+    ) -> Result<crate::psbt_batch::SignedPsbtEntryV1, String> {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
+        use bitcoin::sighash::{Prevouts, SighashCache};
+        struct EphemeralKeypair(Keypair);
+        impl Drop for EphemeralKeypair {
+            fn drop(&mut self) {
+                self.0.non_secure_erase();
+            }
+        }
+        let layout = self.signing_layout.ok_or("signing.capability_missing")?;
+        let secp = Secp256k1::new();
+        let original = Psbt::deserialize(
+            &STANDARD
+                .decode(&entry.psbt)
+                .map_err(|_| "sale.invalid_request")?,
+        )
+        .map_err(|_| "sale.invalid_request")?;
+        let mut psbt = prepared.psbt;
+        if !prepared.standard_indices.is_empty() {
+            self.sign_selected_with_temporary_signers(
+                &self.vault_wallet,
+                layout.vault,
+                &mut psbt,
+                &prepared.standard_indices,
+            )?;
+            if let Some(wallet) = &self.payment_wallet {
+                self.sign_selected_with_temporary_signers(
+                    wallet,
+                    layout.payment.ok_or("signing.capability_missing")?,
+                    &mut psbt,
+                    &prepared.standard_indices,
+                )?;
+            }
+            for index in &prepared.standard_indices {
+                let before = &original.inputs[*index];
+                let after = &psbt.inputs[*index];
+                if before.tap_key_sig == after.tap_key_sig
+                    && before.partial_sigs == after.partial_sigs
+                {
+                    return Err("signing.no_signature_produced".into());
+                }
+                self.verify_selected_software_signatures(&psbt, *index)?;
+            }
+        }
+        if let Some(recovery) = &prepared.recovery {
+            let key = &recovery.key;
+            let mut secret = self.derive_private_key_internal(
+                key.purpose,
+                self.active_derivation_account(),
+                key.chain,
+                key.index,
+            )?;
+            let raw = EphemeralKeypair(Keypair::from_secret_key(&secp, &secret));
+            secret.non_secure_erase();
+            let internal = EphemeralKeypair(if key.key_form == "bip86" {
+                raw.0.tap_tweak(&secp, None).to_keypair()
+            } else {
+                raw.0
+            });
+            if internal.0.x_only_public_key().0 != key.public_key {
+                return Err("recovery.key_mismatch".into());
+            }
+            let signer = EphemeralKeypair(
+                internal
+                    .0
+                    .tap_tweak(&secp, recovery.merkle_root)
+                    .to_keypair(),
+            );
+            let expected = ScriptBuf::new_p2tr_tweaked(
+                bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(
+                    signer.0.x_only_public_key().0,
+                ),
+            );
+            if psbt
+                .spend_utxo(0)
+                .map_err(|_| "recovery.missing_prevout")?
+                .script_pubkey
+                != expected
+            {
+                return Err("recovery.key_mismatch".into());
+            }
+            let prevout = psbt.spend_utxo(0).map_err(|_| "recovery.missing_prevout")?;
+            let hash = SighashCache::new(&psbt.unsigned_tx)
+                .taproot_key_spend_signature_hash(0, &Prevouts::One(0, prevout), recovery.sighash)
+                .map_err(|_| "recovery.invalid_sighash")?;
+            psbt.inputs[0].tap_key_sig = Some(bitcoin::taproot::Signature {
+                signature: secp
+                    .sign_schnorr(&Message::from_digest(hash.to_byte_array()), &signer.0),
+                sighash_type: recovery.sighash,
+            });
+            self.verify_selected_software_signatures(&psbt, 0)?;
+        }
+        for script in &prepared.scripts {
+            let prevouts = (0..psbt.inputs.len())
+                .map(|i| psbt.spend_utxo(i).cloned())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "signing.missing_prevout")?;
+            for (key, mode) in &script.operations {
+                let mut secret = self.derive_private_key_internal(
+                    key.purpose,
+                    self.active_derivation_account(),
+                    key.chain,
+                    key.index,
+                )?;
+                let raw = EphemeralKeypair(Keypair::from_secret_key(&secp, &secret));
+                secret.non_secure_erase();
+                let signer = EphemeralKeypair(if key.key_form == "bip86" {
+                    raw.0.tap_tweak(&secp, None).to_keypair()
+                } else {
+                    raw.0
+                });
+                if signer.0.x_only_public_key().0 != key.public_key {
+                    return Err("signing.key_mismatch".into());
+                }
+                let hash = SighashCache::new(&psbt.unsigned_tx)
+                    .taproot_script_spend_signature_hash(
+                        script.input_index,
+                        &Prevouts::All(&prevouts),
+                        script.leaf.hash,
+                        *mode,
+                    )
+                    .map_err(|_| "signing.invalid_sighash")?;
+                let sig = bitcoin::taproot::Signature {
+                    signature: secp
+                        .sign_schnorr(&Message::from_digest(hash.to_byte_array()), &signer.0),
+                    sighash_type: *mode,
+                };
+                script
+                    .leaf
+                    .verify_signature(&psbt, script.input_index, key.public_key, &sig)?;
+                psbt.inputs[script.input_index]
+                    .tap_script_sigs
+                    .insert((key.public_key, script.leaf.hash), sig);
+            }
+        }
+        if entry.options.finalize {
+            self.finalize_selected_inputs(&mut psbt, &prepared.standard_indices)?;
+            for script in &prepared.scripts {
+                script.leaf.finalize(&mut psbt, script.input_index)?;
+            }
+        }
+        let selected = entry
+            .options
+            .sign_inputs
+            .as_ref()
+            .ok_or("sale.explicit_selection_required")?;
+        for (index, input) in psbt.inputs.iter_mut().enumerate() {
+            if !selected.contains(&index) {
+                *input = original.inputs[index].clone();
+            }
+        }
+        psbt.outputs = original.outputs;
+        Ok(crate::psbt_batch::SignedPsbtEntryV1 {
+            id: entry.id.clone(),
+            psbt: Self::encode_psbt_base64(&psbt),
+            encoding: "base64".into(),
+        })
     }
 }
 

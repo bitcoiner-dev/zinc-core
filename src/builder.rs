@@ -1327,6 +1327,8 @@ pub struct ZincWallet {
     pub(crate) activity_pages: std::collections::BTreeMap<String, crate::history::TransactionPage>,
     pub(crate) current_state: Option<crate::current_state::CurrentStateSnapshot>,
     pub(crate) dapp_read_generation: u64,
+    pub(crate) authorization_reviews:
+        std::collections::BTreeMap<String, crate::sale::authorization::VerifiedAuthorizationBatch>,
     pub(crate) sale_reviews: std::collections::BTreeMap<String, crate::sale::VerifiedSaleBatch>,
     pub(crate) purchase_reviews:
         std::collections::BTreeMap<String, crate::purchase::VerifiedPurchaseReview>,
@@ -3681,6 +3683,7 @@ impl ZincWallet {
         self.generic_reviews.clear();
         self.generic_review_captures.clear();
         self.sale_reviews.clear();
+        self.authorization_reviews.clear();
         self.dapp_read_generation = self.dapp_read_generation.wrapping_add(1);
     }
 
@@ -7414,14 +7417,20 @@ impl ZincWallet {
             }
         }
         crate::review_authority::ReviewAuthority::capture(self, external)?;
-        if request.entries.iter().any(|entry| entry.sale.is_some()) {
-            self.require_sale_review(request)?;
-            return Ok(());
+        if let Some(declared) = self.declared_sale_subrequest(request)? {
+            self.require_sale_review(&declared)?;
+        }
+        if external && self.signature_authorization_required(request)? {
+            return Err("signing.external_authorization_unqualified".into());
         }
         if self.is_syncing {
             return Err("Wallet busy preparing signing review".into());
         }
-        for entry in &request.entries {
+        for (index, entry) in request.entries.iter().enumerate() {
+            if self.signature_authorization_plan(request, index)?.is_some() || entry.sale.is_some()
+            {
+                continue;
+            }
             self.require_purchase_review(entry)?;
             self.require_generic_review_if_foreign(entry)?;
             let options = entry.effective_options()?;
@@ -7458,11 +7467,32 @@ impl ZincWallet {
             ResolvedPsbtOperationV1,
         };
         self.preflight_psbt_batch_for_signer(request, external)?;
-        if request.entries.iter().any(|entry| entry.sale.is_some()) {
+        if request.entries.iter().all(|entry| entry.sale.is_some())
+            && self.signature_authorization_binding(request)?.is_none()
+        {
             return self.sale_signing_plan(request);
         }
+        let declared = self.declared_sale_subrequest(request)?;
+        let declared_plan = declared
+            .as_ref()
+            .map(|r| self.sale_signing_plan(r))
+            .transpose()?;
         let mut entries = Vec::with_capacity(request.entries.len());
-        for entry in &request.entries {
+        for (position, entry) in request.entries.iter().enumerate() {
+            if let Some(plan) = self.signature_authorization_plan(request, position)? {
+                entries.push(plan);
+                continue;
+            }
+            if entry.sale.is_some() {
+                entries.push(
+                    declared_plan
+                        .as_ref()
+                        .and_then(|p| p.entries.iter().find(|e| e.id == entry.id))
+                        .ok_or("sale.review_required")?
+                        .clone(),
+                );
+                continue;
+            }
             let options = entry.effective_options()?;
             let (_, psbt, indices) =
                 self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
@@ -7531,6 +7561,8 @@ impl ZincWallet {
             self.wallet_data_generation(),
             self.dapp_read_generation,
             self.generic_review_plan_bindings(request)?,
+            self.signature_authorization_binding(request)?,
+            declared_plan.as_ref().map(|p| &p.state_sha256),
             crate::review_authority::ReviewAuthority::capture(self, external)?,
         ))
         .map_err(|_| "Invalid review state")?;
@@ -7559,11 +7591,33 @@ impl ZincWallet {
             return Err("Security Violation: Batch signing review is required".into());
         }
         self.preflight_psbt_batch_plan(request)?;
-        if request.entries.iter().any(|entry| entry.sale.is_some()) {
+        if request.entries.iter().all(|entry| entry.sale.is_some())
+            && self.signature_authorization_binding(request)?.is_none()
+        {
             return self.sign_sale_batch(request);
         }
+        let declared = self.declared_sale_subrequest(request)?;
+        let declared_results = declared
+            .as_ref()
+            .map(|r| self.sign_sale_batch(r))
+            .transpose()?
+            .unwrap_or_default();
         let mut results = Vec::with_capacity(request.entries.len());
-        for entry in &request.entries {
+        for (position, entry) in request.entries.iter().enumerate() {
+            if let Some(prepared) = self.signature_authorization_prepared(request, position)? {
+                results.push(self.sign_prepared_authorization_entry(entry, prepared)?);
+                continue;
+            }
+            if entry.sale.is_some() {
+                results.push(
+                    declared_results
+                        .iter()
+                        .find(|r| r.id == entry.id)
+                        .ok_or("sale.review_required")?
+                        .clone(),
+                );
+                continue;
+            }
             let psbt = self.sign_psbt(&entry.psbt, Some(entry.effective_options()?))?;
             results.push(crate::psbt_batch::SignedPsbtEntryV1 {
                 id: entry.id.clone(),
@@ -9624,6 +9678,7 @@ impl WalletBuilder {
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
             sale_reviews: Default::default(),
+            authorization_reviews: Default::default(),
             purchase_reviews: Default::default(),
             generic_reviews: Default::default(),
             generic_review_captures: Default::default(),
@@ -9788,6 +9843,7 @@ impl WalletBuilder {
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
             sale_reviews: Default::default(),
+            authorization_reviews: Default::default(),
             purchase_reviews: Default::default(),
             generic_reviews: Default::default(),
             generic_review_captures: Default::default(),

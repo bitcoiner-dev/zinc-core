@@ -3,7 +3,7 @@
 use crate::builder::{DerivationMode, WalletKind, ZincWallet};
 use bdk_wallet::KeychainKind;
 
-#[derive(PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ReviewAuthority {
     external: bool,
     network: bitcoin::Network,

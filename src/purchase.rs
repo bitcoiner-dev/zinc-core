@@ -1649,7 +1649,11 @@ impl ZincWallet {
         request
             .entries
             .iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(index, entry)| {
+                if self.signature_authorization_plan(request, index)?.is_some() {
+                    return Ok(None);
+                }
                 if entry.purchase.is_none()
                     && entry.sale.is_none()
                     && self.generic_entry_has_foreign_inputs(entry)?

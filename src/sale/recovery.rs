@@ -33,7 +33,8 @@ pub struct ConditionalRecoveryV1 {
 #[derive(Clone)]
 pub(crate) struct PreparedRecovery {
     pub key: ResolvedSaleKey,
-    pub merkle_root: bitcoin::TapNodeHash,
+    pub merkle_root: Option<bitcoin::TapNodeHash>,
+    pub sighash: bitcoin::TapSighashType,
 }
 pub(super) fn requested(entry: &PsbtSigningEntryV1) -> bool {
     entry
@@ -186,7 +187,8 @@ impl ZincWallet {
         }
         Ok(PreparedRecovery {
             key: keys.remove(0),
-            merkle_root: root,
+            merkle_root: Some(root),
+            sighash: bitcoin::TapSighashType::AllPlusAnyoneCanPay,
         })
     }
     pub(super) fn review_return_authorization(

@@ -3136,7 +3136,7 @@ fn recovery_all_anyonecanpay_can_burn_carrier_without_changing_signature_message
     }
 }
 
-fn return_authorization_package(
+pub(super) fn return_authorization_package(
     tweaked: bool,
 ) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
     let (mut wallet, mut request, mut assets) = passive_sale(tweaked, false);

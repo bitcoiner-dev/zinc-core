@@ -3968,6 +3968,79 @@ impl ZincWasmWallet {
         }))
     }
 
+    #[wasm_bindgen(js_name = requiresPsbtAuthorizationReview)]
+    pub fn requires_psbt_authorization_review(&self, request_json: &str) -> Result<bool, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        self.inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .signature_authorization_required(&request)
+            .map_err(JsValue::from)
+    }
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = preparePsbtAuthorizationReview)]
+    pub fn prepare_psbt_authorization_review(
+        &self,
+        request_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let capture = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .capture_signature_authorization_review(&request)
+            .map_err(JsValue::from)?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let ord = crate::ordinals::OrdClient::new(ord_url);
+            let ord = if bulk_inscriptions == Some(true) {
+                ord.with_bulk_inscriptions()
+            } else {
+                ord
+            };
+            let resolved = reads
+                .run(capture.resolve(&ord, &esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("authorization.stale_review"))?
+                .map_err(JsValue::from)?;
+            let review = inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?
+                .apply_signature_authorization_review(resolved)
+                .map_err(JsValue::from)?;
+            serde_json::to_string(&review)
+                .map(JsValue::from)
+                .map_err(|_| JsValue::from_str("Authorization serialization failed"))
+        }))
+    }
+    #[wasm_bindgen(js_name = getPsbtAuthorizationReview)]
+    pub fn get_psbt_authorization_review(
+        &self,
+        request_json: &str,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let review = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .signature_authorization_review_for_sources(&request, ord_url, esplora_url)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&review)
+            .map_err(|_| JsValue::from_str("Authorization serialization failed"))
+    }
+
     /// Resolve the complete bounded sale package using configured observations.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = prepareSaleReview)]
