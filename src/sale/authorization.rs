@@ -34,6 +34,9 @@ pub struct SignatureAuthorizationFactsV1 {
     pub unsigned_txid: String,
     pub inputs: Vec<AuthorizedInputV1>,
     pub owned_output_indices: Vec<usize>,
+    /// Complete only for the authenticated input state, never a promise about
+    /// inscriptions a still-unsigned ancestor's eventual witness may create.
+    pub asset_set_verified: bool,
     pub future_fee_verified: bool,
     pub asset_destination_verified: bool,
     pub payment_exclusivity: String,
@@ -380,6 +383,22 @@ impl ZincWallet {
         let mut pending = ancestors.clone();
         let mut finished = BTreeSet::new();
         let mut depths = BTreeMap::<Txid, usize>::new();
+        let mut uncertain = BTreeSet::new();
+        // An explicit carrier disposal can cover a new output only when its
+        // entire sat interval is exactly an already-classified owned carrier.
+        // This does not classify new/change outputs as clean or spendable.
+        let mut carriers: BTreeSet<_> = capture
+            .source
+            .roots
+            .iter()
+            .filter(|(outpoint, output)| {
+                self.owns_output_script(&output.script_pubkey)
+                    && known
+                        .get(&(outpoint.txid, outpoint.vout))
+                        .is_some_and(|ids| !ids.is_empty())
+            })
+            .map(|(outpoint, _)| *outpoint)
+            .collect();
         while !pending.is_empty() {
             let ready: Vec<_> = pending
                 .iter()
@@ -425,14 +444,24 @@ impl ZincWallet {
                         .iter()
                         .any(|i| i.previous_output.txid == id)
                 }) {
-                    // Only independently owned standard key-path funding may
-                    // establish a new carrier before broadcast. A foreign or
-                    // scripted ancestor's alternate witness can add assets.
+                    let mut uncertain_witness = parent
+                        .unsigned_tx
+                        .input
+                        .iter()
+                        .any(|input| uncertain.contains(&input.previous_output.txid));
                     for (i, input) in parent.inputs.iter().enumerate() {
                         let prev = parent
                             .spend_utxo(i)
                             .map_err(|_| "authorization.missing_prevout")?;
-                        if !self.owns_output_script(&prev.script_pubkey)
+                        if prev.script_pubkey.is_p2wpkh()
+                            && input.witness_script.is_none()
+                            && input.tap_scripts.is_empty()
+                            && input.tap_merkle_root.is_none()
+                        {
+                            // P2WPKH is NOT a witness-independent cleanliness
+                            // proof. Carry the uncertainty into every child.
+                            uncertain_witness = true;
+                        } else if !self.owns_output_script(&prev.script_pubkey)
                             || !input.tap_scripts.is_empty()
                             || input.tap_merkle_root.is_some()
                             || input.witness_script.is_some()
@@ -441,8 +470,37 @@ impl ZincWallet {
                             return Err("authorization.ancestor_witness_unqualified".into());
                         }
                     }
+                    let mut input_start = 0u64;
+                    for (i, input) in parent.unsigned_tx.input.iter().enumerate() {
+                        let value = parent
+                            .spend_utxo(i)
+                            .map_err(|_| "authorization.missing_prevout")?
+                            .value
+                            .to_sat();
+                        if carriers.contains(&input.previous_output) {
+                            let mut output_start = 0u64;
+                            for (vout, output) in parent.unsigned_tx.output.iter().enumerate() {
+                                if input_start == output_start && value == output.value.to_sat() {
+                                    carriers.insert(bitcoin::OutPoint::new(id, vout as u32));
+                                }
+                                output_start = output_start
+                                    .checked_add(output.value.to_sat())
+                                    .ok_or("authorization.money_range")?;
+                            }
+                        }
+                        input_start = input_start
+                            .checked_add(value)
+                            .ok_or("authorization.money_range")?;
+                    }
+                    if uncertain_witness {
+                        uncertain.insert(id);
+                    }
                     let analysis = self.authorization_analysis(parent, &known)?;
-                    if !analysis.sat_flow_reliable || !analysis.inscriptions_burned.is_empty() {
+                    if !analysis.sat_flow_reliable
+                        || !analysis.inscriptions_burned.is_empty()
+                        || analysis.rune_actions.is_some()
+                        || !analysis.new_inscriptions.is_empty()
+                    {
                         return Err("authorization.asset_flow_unverified".into());
                     }
                     for (asset, destination) in analysis.inscription_destinations {
@@ -487,8 +545,43 @@ impl ZincWallet {
         let mut entries = Vec::new();
         for position in &capture.affected {
             let entry = &capture.request.entries[*position];
+            let asset_set_verified = !psbts[*position]
+                .unsigned_tx
+                .input
+                .iter()
+                .any(|input| uncertain.contains(&input.previous_output.txid));
+            if !asset_set_verified
+                && entry
+                    .effective_options()?
+                    .sign_inputs
+                    .as_ref()
+                    .is_none_or(|indices| {
+                        indices
+                            .iter()
+                            .any(|i| !matches!(mode(entry, &psbts[*position], *i), Ok(129 | 131)))
+                    })
+            {
+                return Err("authorization.carrier_provenance_unqualified".into());
+            }
+            if !asset_set_verified
+                && psbts[*position]
+                    .unsigned_tx
+                    .input
+                    .iter()
+                    .any(|input| !carriers.contains(&input.previous_output))
+            {
+                return Err("authorization.carrier_provenance_unqualified".into());
+            }
             let (item, mut plan, mut review) =
                 self.prepare_signature_authorization_entry(entry, &psbts[*position], &known)?;
+            if !asset_set_verified {
+                review.authorization.asset_set_verified = false;
+                review.analysis.assets_verified = false;
+                plan.review_facts.reasons.push(ReviewReasonV1::new(
+                    ReviewReasonCodeV1::AssetsUnverified,
+                    None,
+                ));
+            }
             for input in &mut review.analysis.inputs {
                 input.confirmation = Some(
                     if ancestors.contains(
@@ -678,7 +771,7 @@ impl ZincWallet {
             let mut conditions = Vec::new();
             if weak {
                 let output = &psbt.unsigned_tx.output[0];
-                if !self.vault_wallet.is_mine(output.script_pubkey.clone())
+                if !self.owns_output_script(&output.script_pubkey)
                     || output.value.to_sat() < prevout.value.to_sat()
                     || mode != 0x81 && output.value == prevout.value
                     || assets.is_empty()
@@ -970,6 +1063,7 @@ impl ZincWallet {
                 .enumerate()
                 .filter_map(|(i, o)| self.owns_output_script(&o.script_pubkey).then_some(i))
                 .collect(),
+            asset_set_verified: true,
             future_fee_verified: !partial,
             asset_destination_verified: !partial,
             payment_exclusivity: if partial {
@@ -1242,6 +1336,199 @@ mod tests {
     ) -> Result<SignatureAuthorizationBatchV1, String> {
         let capture = wallet.capture_signature_authorization_review(request)?;
         wallet.apply_signature_authorization_review(resolved(capture, assets))
+    }
+    fn with_foreign_anchor(request: &mut PsbtBatchRequestV1) {
+        use bitcoin::{absolute, transaction, Amount, OutPoint, TxIn, Witness};
+        let mut parent = decode(&request.entries[0]).unwrap();
+        let script = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20]));
+        let funding = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(330),
+                script_pubkey: script.clone(),
+            }],
+        };
+        parent.unsigned_tx.input.push(TxIn {
+            previous_output: OutPoint::new(funding.compute_txid(), 0),
+            ..parent.unsigned_tx.input[0].clone()
+        });
+        parent.inputs.push(bitcoin::psbt::Input {
+            witness_utxo: Some(funding.output[0].clone()),
+            non_witness_utxo: Some(funding),
+            ..Default::default()
+        });
+        parent.unsigned_tx.output.push(TxOut {
+            value: Amount::from_sat(309),
+            script_pubkey: script,
+        });
+        parent.outputs.push(Default::default());
+        request.entries[0].psbt = ZincWallet::encode_psbt_base64(&parent);
+        for entry in request.entries.iter_mut().skip(1) {
+            let mut child = decode(entry).unwrap();
+            child.unsigned_tx.input[0].previous_output.txid = parent.unsigned_tx.compute_txid();
+            child.inputs[0].non_witness_utxo = Some(parent.unsigned_tx.clone());
+            entry.psbt = ZincWallet::encode_psbt_base64(&child);
+        }
+    }
+    #[test]
+    fn foreign_anchor_authorizes_only_the_exact_existing_carrier_without_cleanliness_claims() {
+        let (mut wallet, mut request, assets) = fixture(true);
+        with_foreign_anchor(&mut request);
+        let before = request.clone();
+        let review = prepare(&mut wallet, &request, assets).unwrap();
+        assert!(review.entries[0].authorization.asset_set_verified);
+        for entry in &review.entries[1..] {
+            assert!(!entry.authorization.asset_set_verified);
+            assert!(!entry.analysis.assets_verified);
+            assert!(!entry.authorization.asset_destination_verified);
+            assert!(!entry.authorization.future_fee_verified);
+            assert_eq!(entry.authorization.payment_exclusivity, "not-established");
+            assert_eq!(entry.analysis.warning_level, WarningLevel::Warn);
+        }
+        let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+        assert!(plan.entries[1]
+            .review_facts
+            .reasons
+            .iter()
+            .any(|r| r.code == ReviewReasonCodeV1::AssetsUnverified));
+        request.review = Some(plan.review_binding());
+        let signed = wallet.sign_psbt_batch(&request).unwrap();
+        for (original, result) in before.entries.iter().zip(signed) {
+            assert_eq!(
+                decode(original).unwrap().unsigned_tx,
+                Psbt::deserialize(&STANDARD.decode(result.psbt).unwrap())
+                    .unwrap()
+                    .unsigned_tx
+            );
+        }
+        let new_carrier = decode(&before.entries[1]).unwrap().unsigned_tx.input[0].previous_output;
+        assert!(!wallet.signing_input_is_classified(&new_carrier));
+    }
+    #[test]
+    fn foreign_anchor_evidence_is_independent_of_caller_order() {
+        let (mut wallet, mut request, assets) = fixture(true);
+        with_foreign_anchor(&mut request);
+        request.entries.reverse();
+        let review = prepare(&mut wallet, &request, assets).unwrap();
+        assert_eq!(
+            review
+                .entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["return", "sale", "setup"]
+        );
+        assert!(!review.entries[0].authorization.asset_set_verified);
+        wallet.preflight_psbt_batch_plan(&request).unwrap();
+    }
+    #[test]
+    fn foreign_anchor_does_not_authorize_mixed_replaced_or_split_carriers() {
+        for mutation in 0..3 {
+            let (mut wallet, mut request, assets) = fixture(true);
+            with_foreign_anchor(&mut request);
+            let mut parent = decode(&request.entries[0]).unwrap();
+            match mutation {
+                0 => {
+                    parent.unsigned_tx.input.swap(0, 1);
+                    parent.inputs.swap(0, 1);
+                }
+                1 => {
+                    parent.unsigned_tx.output[0].value += bitcoin::Amount::from_sat(1);
+                    parent.unsigned_tx.output[1].value -= bitcoin::Amount::from_sat(1);
+                }
+                2 => {
+                    parent.inputs[1]
+                        .witness_utxo
+                        .as_mut()
+                        .unwrap()
+                        .script_pubkey = wallet.peek_taproot_address(1).script_pubkey();
+                }
+                _ => unreachable!(),
+            }
+            request.entries[0].psbt = ZincWallet::encode_psbt_base64(&parent);
+            for entry in request.entries.iter_mut().skip(1) {
+                let mut child = decode(entry).unwrap();
+                child.unsigned_tx.input[0].previous_output.txid = parent.unsigned_tx.compute_txid();
+                child.inputs[0].non_witness_utxo = Some(parent.unsigned_tx.clone());
+                child.inputs[0].witness_utxo = Some(parent.unsigned_tx.output[0].clone());
+                entry.psbt = ZincWallet::encode_psbt_base64(&child);
+            }
+            assert!(
+                prepare(&mut wallet, &request, assets).is_err(),
+                "mutation {mutation}"
+            );
+            assert!(wallet.sign_psbt_batch(&request).is_err());
+        }
+    }
+    #[test]
+    fn committed_payment_may_use_any_independently_owned_payment_branch() {
+        use crate::builder::{AddressScheme, PaymentAddressType, Seed64, WalletBuilder};
+        for payment_type in [
+            PaymentAddressType::NativeSegwit,
+            PaymentAddressType::NestedSegwit,
+        ] {
+            let (mut wallet, mut request, assets) = fixture(true);
+            // Same existing public fixture seed; only add its payment branch.
+            let mut dual =
+                WalletBuilder::from_seed(bitcoin::Network::Regtest, Seed64::from_array([42; 64]))
+                    .with_scheme(AddressScheme::Dual)
+                    .with_payment_address_type(payment_type)
+                    .build()
+                    .unwrap();
+            let address = dual
+                .payment_wallet
+                .as_mut()
+                .unwrap()
+                .reveal_next_address(bdk_wallet::KeychainKind::External)
+                .address;
+            wallet.payment_wallet = dual.payment_wallet;
+            wallet.signing_layout = dual.signing_layout;
+            wallet.scheme = AddressScheme::Dual;
+            wallet.payment_address_type = payment_type;
+            with_foreign_anchor(&mut request);
+            let mut sale = decode(&request.entries[1]).unwrap();
+            sale.unsigned_tx.output[0].script_pubkey = address.script_pubkey();
+            request.entries[1].psbt = ZincWallet::encode_psbt_base64(&sale);
+            let review = prepare(&mut wallet, &request, assets).unwrap();
+            assert_eq!(review.entries[1].authorization.owned_output_indices, [0]);
+            assert_eq!(
+                review.entries[1].authorization.inputs[0].committed_owned_payment_sats,
+                sale.unsigned_tx.output[0].value.to_sat()
+            );
+            let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+            request.review = Some(plan.review_binding());
+            assert_eq!(wallet.sign_psbt_batch(&request).unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn foreign_anchor_never_authorizes_ordinary_spending_of_uncertain_descendants() {
+        let (mut wallet, mut request, assets) = fixture(true);
+        with_foreign_anchor(&mut request);
+        let mut child = decode(&request.entries[1]).unwrap();
+        child.inputs[0].sighash_type = Some(bitcoin::TapSighashType::All.into());
+        request.entries[1].options.sighash = Some(1);
+        request.entries[1].psbt = ZincWallet::encode_psbt_base64(&child);
+        // Force the entry through the authorization feature with an optional
+        // cross-check; it must not become an ordinary spendability exception.
+        request.entries[1].sale = crate::sale::tests::return_authorization_package(true)
+            .1
+            .entries[1]
+            .sale
+            .clone();
+        request.entries[1].sale.as_mut().unwrap().package = None;
+        // The ordinary entry is intentionally not borrowed into authorization;
+        // its normal preflight must still refuse the uncertain input.
+        prepare(&mut wallet, &request, assets).unwrap();
+        assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+        assert!(wallet.sign_psbt_batch(&request).is_err());
     }
     #[test]
     fn declaration_free_authorization_preserves_transactions_and_has_no_workflow_claim() {
@@ -1524,6 +1811,9 @@ mod tests {
     fn export_declaration_free_review_fixture() {
         use std::io::Write;
         let (mut wallet, mut request, assets) = fixture(true);
+        if std::env::var_os("ZINC_AUTHORIZATION_FOREIGN_ANCHOR").is_some() {
+            with_foreign_anchor(&mut request);
+        }
         let review = prepare(&mut wallet, &request, assets).unwrap();
         let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
         request.review = Some(plan.review_binding());

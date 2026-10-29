@@ -607,11 +607,14 @@ impl PsbtBatchSigningPlanV1 {
                             || entry.review_facts.level
                                 != crate::ordinals::shield::WarningLevel::Warn
                             || entry.review_facts.informational_only
-                            || entry.review_facts.reasons
+                            || (entry.review_facts.reasons
                                 != [crate::review_facts::ReviewReasonV1::new(
                                     crate::review_facts::ReviewReasonCodeV1::PartialAuthorization,
                                     None,
-                                )]
+                                )] && entry.review_facts.reasons != [
+                                    crate::review_facts::ReviewReasonV1::new(crate::review_facts::ReviewReasonCodeV1::PartialAuthorization, None),
+                                    crate::review_facts::ReviewReasonV1::new(crate::review_facts::ReviewReasonCodeV1::AssetsUnverified, None),
+                                ])
                         {
                             return Err("Invalid signature authorization".into());
                         }
