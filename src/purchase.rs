@@ -241,7 +241,12 @@ impl ZincWallet {
                 return Err("purchase.duplicate_input".into());
             }
         }
-        if foreign.is_empty() || foreign.len() > 32 {
+        if (foreign.is_empty()
+            && ordinals::Runestone::decipher(&psbt.unsigned_tx)
+                .and_then(|a| a.mint())
+                .is_none())
+            || foreign.len() > 32
+        {
             return Err(crate::review_facts::blocked(
                 "unsupported_request",
                 None,
@@ -323,7 +328,7 @@ impl ZincWallet {
         {
             rare.insert((outpoint.txid, outpoint.vout), summary.sats.clone());
         }
-        let mint_terms = self
+        let mut mint_terms: HashMap<String, u128> = self
             .rune_info_cache
             .iter()
             .chain(foreign_assets.rune_infos.iter())
@@ -334,6 +339,23 @@ impl ZincWallet {
                     .map(|amount| (id.clone(), amount))
             })
             .collect();
+        // The requested mint's terms belong to this configured-source read,
+        // never to an old holdings/display cache. Missing terms stay unknown.
+        if let Some(id) =
+            ordinals::Runestone::decipher(&prepared.unsigned_tx).and_then(|a| a.mint())
+        {
+            let id = id.to_string();
+            mint_terms.remove(&id);
+            if let Some(amount) = foreign_assets
+                .rune_infos
+                .get(&id)
+                .filter(|info| info.mintable && info.divisibility <= 38)
+                .and_then(|info| info.terms_amount.as_ref())
+                .and_then(|amount| amount.parse::<u128>().ok())
+            {
+                mint_terms.insert(id, amount);
+            }
+        }
         let mut analysis = analyze_psbt_with_context(
             &prepared,
             &ShieldContext {
@@ -358,6 +380,16 @@ impl ZincWallet {
                         .and_then(|txid| confirmations.get(&txid).copied())
                         .unwrap_or(crate::review_facts::InputConfirmationStatus::Unknown),
                 );
+            }
+        }
+        // Mint display metadata must come from the same terms read too.
+        if let Some(mint) = analysis.rune_actions.as_ref().and_then(|a| a.mint.as_ref()) {
+            for rune in analysis.outputs.iter_mut().flat_map(|out| &mut out.runes) {
+                if rune.rune_id == mint.rune_id {
+                    rune.name = None;
+                    rune.divisibility = None;
+                    rune.symbol = None;
+                }
             }
         }
         // The resolver already fetched names for the counterparty's runes;
@@ -982,6 +1014,33 @@ impl PurchaseReviewCapture {
             .resolve_assets_for_owned_utxos(&utxos, &scripts, self.network)
             .await
             .map_err(|_| self.blocked("asset_identity_unverified", None))?;
+        // A mint can involve only wallet-owned inputs, so it has no foreign
+        // holdings from which to discover the rune. Fetch its immutable terms
+        // explicitly within this review's existing time/source/state bounds.
+        // A failed or mismatched response never becomes a quantity claim.
+        if let Some(id) =
+            ordinals::Runestone::decipher(&self.psbt.unsigned_tx).and_then(|a| a.mint())
+        {
+            let id = id.to_string();
+            assets.rune_infos.remove(&id);
+            if let Ok(info) = ord
+                .clone()
+                .with_bounded_ancestry_assets()
+                .get_rune_info(&id)
+                .await
+            {
+                if info.id == id
+                    && info.mintable
+                    && info.divisibility <= 38
+                    && info
+                        .terms_amount
+                        .as_ref()
+                        .is_some_and(|amount| amount.parse::<u128>().is_ok())
+                {
+                    assets.rune_infos.insert(id, info);
+                }
+            }
+        }
         let unconfirmed = if evidence.unconfirmed.is_empty() {
             None
         } else {
@@ -1104,7 +1163,10 @@ pub(crate) struct VerifiedGenericReview {
     review: GenericPsbtReviewV1,
 }
 impl ZincWallet {
-    fn generic_entry_has_foreign_inputs(&self, entry: &PsbtSigningEntryV1) -> Result<bool, String> {
+    fn generic_entry_requires_backend_review(
+        &self,
+        entry: &PsbtSigningEntryV1,
+    ) -> Result<bool, String> {
         let mut psbt = Psbt::deserialize(
             &STANDARD
                 .decode(&entry.psbt)
@@ -1123,7 +1185,10 @@ impl ZincWallet {
         if entry.parent_evidence.is_some() {
             return Err("parent.unused_evidence".into());
         }
-        Ok(false)
+        // Mint terms are backend facts even when every input is ours.
+        Ok(ordinals::Runestone::decipher(&psbt.unsigned_tx)
+            .and_then(|a| a.mint())
+            .is_some())
     }
     pub fn capture_generic_psbt_review(
         &mut self,
@@ -1152,7 +1217,7 @@ impl ZincWallet {
             return Err("generic.invalid_request".into());
         }
         ReviewAuthority::capture(self, external)?;
-        if !self.generic_entry_has_foreign_inputs(entry)? {
+        if !self.generic_entry_requires_backend_review(entry)? {
             return Err("generic.not_required".into());
         }
         let mut capture = self
@@ -1573,7 +1638,7 @@ impl ZincWallet {
         if entry.purchase.is_some() {
             return Ok(self.purchase_review(entry)?.analysis);
         }
-        if self.generic_entry_has_foreign_inputs(entry)? {
+        if self.generic_entry_requires_backend_review(entry)? {
             return Ok(self.require_generic_review(entry)?.review.analysis.clone());
         }
         let mut analysis = self.analyze_psbt_with_wallet_context(psbt)?;
@@ -1604,7 +1669,7 @@ impl ZincWallet {
     ) -> Result<(), String> {
         if entry.purchase.is_none()
             && entry.sale.is_none()
-            && self.generic_entry_has_foreign_inputs(entry)?
+            && self.generic_entry_requires_backend_review(entry)?
         {
             self.require_generic_review(entry)?;
         }
@@ -1614,7 +1679,7 @@ impl ZincWallet {
         &self,
         entry: &PsbtSigningEntryV1,
     ) -> Result<String, String> {
-        if !self.generic_entry_has_foreign_inputs(entry)? {
+        if !self.generic_entry_requires_backend_review(entry)? {
             return Ok(entry.psbt.clone());
         }
         let proof = self.require_generic_review(entry)?;
@@ -1627,7 +1692,7 @@ impl ZincWallet {
         ord_url: &str,
         esplora_url: &str,
     ) -> Result<GenericPsbtReviewV1, String> {
-        if !self.generic_entry_has_foreign_inputs(entry)? {
+        if !self.generic_entry_requires_backend_review(entry)? {
             return Err("generic.not_required".into());
         }
         let proof = self.require_generic_review(entry)?;
@@ -1650,7 +1715,7 @@ impl ZincWallet {
                 }
                 if entry.purchase.is_none()
                     && entry.sale.is_none()
-                    && self.generic_entry_has_foreign_inputs(entry)?
+                    && self.generic_entry_requires_backend_review(entry)?
                 {
                     Ok(Some(
                         self.require_generic_review(entry)?.review.review_id.clone(),
@@ -4015,6 +4080,135 @@ mod tests {
             wallet.apply_purchase_review(proof).is_err(),
             "a provider-change round trip cannot revive pending observations"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn owned_mint_resolves_bound_terms_and_never_guesses_quantity() {
+        for case in [
+            "valid", "large", "wrong-id", "missing", "overflow", "closed", "offline", "stale",
+        ] {
+            let (mut wallet, entry, _) = generic_fixture(AddressScheme::Dual);
+            let mut psbt = decode(&entry.psbt);
+            psbt.unsigned_tx.input.remove(0);
+            psbt.inputs.remove(0);
+            let value = psbt.spend_utxo(0).unwrap().value.to_sat();
+            psbt.unsigned_tx.output = vec![
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ordinals::Runestone {
+                        mint: Some(ordinals::RuneId { block: 1, tx: 0 }),
+                        pointer: Some(1),
+                        ..Default::default()
+                    }
+                    .encipher(),
+                },
+                TxOut {
+                    value: Amount::from_sat(value - 500),
+                    script_pubkey: wallet.peek_taproot_address(0).script_pubkey(),
+                },
+            ];
+            psbt.outputs = vec![Default::default(); 2];
+            let entry = batch_entry("mint", &psbt, 0, false);
+            // An old holdings cache must not supply the requested mint's amount.
+            wallet.cache_rune_infos([crate::ordinals::types::RuneInfo {
+                id: "1:0".into(),
+                spaced_rune: "OLD".into(),
+                divisibility: 0,
+                symbol: None,
+                parent: None,
+                terms_amount: Some("999999".into()),
+                terms_cap: None,
+                mintable: true,
+            }]);
+            assert!(wallet
+                .generic_entry_requires_backend_review(&entry)
+                .unwrap());
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("GET", "/blocks/tip/height")
+                .with_body("100")
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/blockheight")
+                .with_body("100")
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/block-height/0")
+                .with_body(
+                    bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                        .block_hash()
+                        .to_string(),
+                )
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/block-height/100")
+                .with_body("00".repeat(32))
+                .create_async()
+                .await;
+            let amount = match case {
+                "large" => u128::MAX.to_string(),
+                "overflow" => format!("{}0", u128::MAX),
+                _ => "1000".into(),
+            };
+            let lookup = server.mock("GET", "/rune/1:0").with_status(if case == "offline" { 404 } else { 200 })
+                .with_body(serde_json::json!({"id": if case == "wrong-id" { "2:0" } else { "1:0" }, "mintable": case != "closed",
+                  "entry":{"spaced_rune":"TEST•RUNE","divisibility":0,"terms":{"amount":if case == "missing" { serde_json::Value::Null } else {serde_json::json!(amount)}}}}).to_string())
+                .expect(1).create_async().await;
+            let resolved = capture
+                .resolve(
+                    &crate::ordinals::OrdClient::new(server.url()),
+                    &server.url(),
+                )
+                .await
+                .unwrap();
+            lookup.assert_async().await;
+            if case == "stale" {
+                wallet.invalidate_interoperability_reviews();
+            }
+            let review = wallet.apply_generic_psbt_review(resolved);
+            if case == "stale" {
+                assert!(review.is_err());
+                continue;
+            }
+            let analysis = review.unwrap().analysis;
+            let actions = analysis.rune_actions.unwrap();
+            let known = matches!(case, "valid" | "large");
+            assert_eq!(actions.mint_amount_unknown, !known, "{case}");
+            assert_eq!(
+                actions.mint.unwrap().amount,
+                known.then_some(amount.clone()),
+                "{case}"
+            );
+            if known {
+                assert_eq!(analysis.outputs[1].runes[0].amount, amount, "{case}");
+                assert_eq!(
+                    analysis.outputs[1].runes[0].name.as_deref(),
+                    Some("TEST•RUNE")
+                );
+            } else {
+                assert!(
+                    analysis.outputs.iter().all(|out| out.runes.is_empty()),
+                    "{case}"
+                );
+                assert_ne!(
+                    analysis.warning_level,
+                    crate::ordinals::shield::WarningLevel::Safe
+                );
+            }
+            assert_eq!(
+                decode(&entry.psbt).unsigned_tx,
+                psbt.unsigned_tx,
+                "review never edits transaction"
+            );
+            assert!(wallet
+                .generic_psbt_review_for_sources(&entry, "https://other.test", &server.url())
+                .is_err());
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
