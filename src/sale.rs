@@ -597,19 +597,12 @@ impl SaleReviewCapture {
     ) -> Result<ResolvedSaleReview, String> {
         let chain =
             configured_esplora_client(esplora_url).map_err(|_| "sale.backend_unavailable")?;
-        let height = chain
-            .get_height()
-            .await
-            .map_err(|_| "sale.backend_unavailable")?;
-        let indexed = ord
-            .get_indexing_height()
-            .await
-            .map_err(|_| "sale.indexer_unavailable")?;
-        if height < self.context.height
-            || height > self.context.height.saturating_add(2)
-            || indexed < height
-        {
-            return Err("sale.indexer_or_wallet_stale".into());
+        let (height, indexed) =
+            crate::ancestry::indexed_chain_tip(&chain, ord, self.context.height)
+                .await
+                .map_err(|error| crate::review_facts::blocked(error.0, None, false))?;
+        if height < self.context.height || height > self.context.height.saturating_add(2) {
+            return Err(crate::review_facts::blocked("review_stale", None, false));
         }
         let mut transactions = BTreeMap::new();
         for (outpoint, expected) in &self.roots {

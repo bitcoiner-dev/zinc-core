@@ -879,20 +879,14 @@ impl PurchaseReviewCapture {
     ) -> Result<ResolvedPurchaseReview, String> {
         let chain = configured_esplora_client(esplora_url)
             .map_err(|_| self.blocked("backend_unavailable", None))?;
-        let chain_height = crate::ancestry::height(&chain)
-            .await
-            .map_err(|error| self.blocked(error.0, None))?;
-        let ord_height = ord
-            .get_bounded_cpfp_height()
-            .await
-            .map_err(|_| self.blocked("indexer_unavailable", None))?;
+        let (chain_height, ord_height) =
+            crate::ancestry::indexed_chain_tip(&chain, ord, self.context.height)
+                .await
+                .map_err(|error| self.blocked(error.0, None))?;
         if chain_height < self.context.height
             || chain_height > self.context.height.saturating_add(2)
         {
             return Err(self.blocked("review_stale", None));
-        }
-        if ord_height < chain_height {
-            return Err(self.blocked("indexer_stale", None));
         }
         // Both explicit and generic reviews use the same network/tip anchors.
         let read_hash = |height| crate::ancestry::block_hash(&chain, height);

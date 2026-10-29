@@ -18,6 +18,114 @@ const MAX_LIFETIME: u64 = 120;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Failure(pub &'static str);
 type Result<T> = std::result::Result<T, Failure>;
+
+/// A new block can precede its asset index briefly. Retry only this read-only
+/// readiness gate, before collecting any signing evidence. No stale facts or
+/// signatures are reused, and the caller's read lease still cancels the future.
+pub(crate) async fn indexed_chain_tip(
+    chain: &esplora_client::AsyncClient<SyncSleeper>,
+    ord: &crate::ordinals::OrdClient,
+    captured_height: u32,
+) -> Result<(u32, u32)> {
+    use esplora_client::Sleeper;
+    wait_for_asset_index(
+        || async {
+            let chain_height = height(chain).await?;
+            // An obsolete wallet must refresh rather than wait for an index
+            // against a chain snapshot it cannot authorize in the first place.
+            if chain_height < captured_height || chain_height > captured_height.saturating_add(2) {
+                return Err(Failure("review_stale"));
+            }
+            let indexed = ord
+                .get_bounded_cpfp_height()
+                .await
+                .map_err(|_| Failure("indexer_unavailable"))?;
+            Ok((chain_height, indexed))
+        },
+        SyncSleeper::sleep,
+    )
+    .await
+}
+async fn wait_for_asset_index<Read, ReadFuture, Wait, WaitFuture>(
+    mut read: Read,
+    mut wait: Wait,
+) -> Result<(u32, u32)>
+where
+    Read: FnMut() -> ReadFuture,
+    ReadFuture: std::future::Future<Output = Result<(u32, u32)>>,
+    Wait: FnMut(std::time::Duration) -> WaitFuture,
+    WaitFuture: std::future::Future<Output = ()>,
+{
+    for delay in [Some(500), Some(1000), Some(2000), Some(4000), None] {
+        let (chain, indexed) = read().await?;
+        if indexed >= chain {
+            return Ok((chain, indexed));
+        }
+        let Some(milliseconds) = delay else {
+            return Err(Failure("indexer_stale"));
+        };
+        wait(std::time::Duration::from_millis(milliseconds)).await;
+    }
+    unreachable!()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod readiness_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    #[tokio::test]
+    async fn transient_index_lag_rechecks_both_heights_before_proceeding() {
+        let reads = Cell::new(0);
+        let delays = RefCell::new(Vec::new());
+        let pairs = [(100, 99), (101, 100), (101, 101)];
+        let result = wait_for_asset_index(
+            || {
+                let pair = pairs[reads.get()];
+                reads.set(reads.get() + 1);
+                std::future::ready(Ok(pair))
+            },
+            |duration| {
+                delays.borrow_mut().push(duration.as_millis());
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(result, Ok((101, 101)));
+        assert_eq!(*delays.borrow(), [500, 1000]);
+    }
+    #[tokio::test]
+    async fn persistent_lag_is_bounded_and_backend_failure_is_not_retried() {
+        for unavailable in [false, true] {
+            let reads = Cell::new(0);
+            let delays = Cell::new(0);
+            let result = wait_for_asset_index(
+                || {
+                    reads.set(reads.get() + 1);
+                    std::future::ready(if unavailable {
+                        Err(Failure("indexer_unavailable"))
+                    } else {
+                        Ok((100, 99))
+                    })
+                },
+                |_| {
+                    delays.set(delays.get() + 1);
+                    std::future::ready(())
+                },
+            )
+            .await;
+            assert_eq!(
+                result,
+                Err(Failure(if unavailable {
+                    "indexer_unavailable"
+                } else {
+                    "indexer_stale"
+                }))
+            );
+            assert_eq!(reads.get(), if unavailable { 1 } else { 5 });
+            assert_eq!(delays.get(), if unavailable { 0 } else { 4 });
+        }
+    }
+}
 fn unavailable() -> Failure {
     Failure("parent_unavailable")
 }
