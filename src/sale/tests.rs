@@ -7,6 +7,8 @@ use bitcoin::sighash::{Prevouts, SighashCache};
 use bitcoin::taproot::{LeafVersion, TaprootBuilder};
 use bitcoin::{Amount, ScriptBuf, TxIn};
 
+mod shared_payment;
+
 fn asset(id: u8, outpoint: OutPoint, offset: u64) -> Inscription {
     Inscription {
         id: format!("{}i0", format!("{id:02x}").repeat(32)),
