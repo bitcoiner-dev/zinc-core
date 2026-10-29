@@ -24,8 +24,16 @@ one transaction spending 660 sats and returning 330 sats. Input reordering can
 choose which known inscription reaches fees. Independent per-input full-value
 return checks therefore do not establish a full-value aggregate wallet return.
 
+The end-to-end Core regression obtains two releases from separate, independently
+verified setup/sale/return packages in the same synthetic wallet. Their package
+graphs do not prevent the same composition. A separate mixed-family proof shows
+that a `SINGLE|ANYONECANPAY` sale and an `ALL|ANYONECANPAY` return can also share
+one owned payment: the return input funds the sale's paired output. Recovery-only
+duplicate detection therefore does not establish aggregate sale proceeds either.
+
 `ALL` and `DEFAULT` bind the input vector and reject that composition. Different
-fixed output scripts prevent sharing the one output. `SINGLE|ANYONECANPAY` binds
+fixed output scripts prevent two such return signatures sharing the one output;
+this alone is not a proof against mixed-family overlap. `SINGLE|ANYONECANPAY` binds
 each input's corresponding output, requiring a distinct paired payment for each
 input in a valid completion.
 
@@ -34,5 +42,8 @@ recovery registry. A batch boundary, review expiry, sale sibling, fresh process
 or separate approval cannot cryptographically prevent reuse of released
 `ALL|ANYONECANPAY` signatures. Independent recovery must remain gated until its
 cross-request payment-reuse boundary is established, including restore, rollback
-and reorg handling. This evidence does not establish relay or settlement for
+and reorg handling. A seed or older backup cannot reconstruct unpublished
+signature history from the chain. Local bookkeeping alone cannot prove that
+no compatible authorization was released elsewhere or before a restore.
+This evidence does not establish relay or settlement for
 arbitrary transactions or identify a transaction's business purpose.
