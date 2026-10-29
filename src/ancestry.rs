@@ -277,7 +277,7 @@ pub(crate) struct AncestryEvidence {
 }
 impl AncestryEvidence {
     pub(crate) fn confirmation(&self, txid: &Txid) -> crate::review_facts::InputConfirmationStatus {
-        use crate::review_facts::InputConfirmationStatus::*;
+        use crate::review_facts::InputConfirmationStatus::{Confirmed, Unconfirmed, Unknown};
         if self.confirmed.contains(txid) {
             Confirmed
         } else if self.unconfirmed.contains(txid) {
@@ -295,7 +295,7 @@ impl AncestryEvidence {
         targets: &BTreeMap<OutPoint, TxOut>,
         chain_height: u32,
     ) -> BTreeMap<Txid, crate::review_facts::InputConfirmationStatus> {
-        use crate::review_facts::InputConfirmationStatus::*;
+        use crate::review_facts::InputConfirmationStatus::{Confirmed, Unconfirmed, Unknown};
         use futures_util::{stream, StreamExt};
         let ids: BTreeSet<_> = targets.keys().map(|op| op.txid).collect();
         let started = wasm_now_secs();

@@ -2806,7 +2806,7 @@ fn conditional_sale_refuses_unsafe_or_ambiguous_authorizations_before_releasing_
                     .as_ref()
                     .unwrap()
                     .script_pubkey
-                    .clone()
+                    .clone();
             }
             1 => psbt.unsigned_tx.output[0].value = Amount::from_sat(119_999),
             2 => {
@@ -2831,7 +2831,7 @@ fn conditional_sale_refuses_unsafe_or_ambiguous_authorizations_before_releasing_
                     .script_operations
                     .as_mut()
                     .unwrap()[0]
-                    .sighash = 129
+                    .sighash = 129;
             }
             7 => {
                 entry
@@ -2841,7 +2841,7 @@ fn conditional_sale_refuses_unsafe_or_ambiguous_authorizations_before_releasing_
                     .script_operations
                     .as_mut()
                     .unwrap()[0]
-                    .sighash = 0
+                    .sighash = 0;
             }
             8 => entry.sale.as_mut().unwrap().script_operations = None,
             9 => {
@@ -2853,7 +2853,7 @@ fn conditional_sale_refuses_unsafe_or_ambiguous_authorizations_before_releasing_
                     .as_mut()
                     .unwrap()[0]
                     .public_key =
-                    "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9".into()
+                    "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9".into();
             }
             10 | 11 => {} // Tree mutations below rebuild the actual commitment.
             12 => {
@@ -2872,7 +2872,7 @@ fn conditional_sale_refuses_unsafe_or_ambiguous_authorizations_before_releasing_
                     signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&[1; 64])
                         .unwrap(),
                     sighash_type: TapSighashType::Default,
-                })
+                });
             }
             19 => assets[0].satpoint.offset = 20_000,
             20 => {
@@ -2894,7 +2894,7 @@ fn conditional_sale_refuses_unsafe_or_ambiguous_authorizations_before_releasing_
                     .script_operations
                     .as_mut()
                     .unwrap()[0]
-                    .leaf_hash = "11".repeat(32)
+                    .leaf_hash = "11".repeat(32);
             }
             _ => unreachable!(),
         }
@@ -3103,7 +3103,7 @@ fn recovery_all_anyonecanpay_can_burn_carrier_without_changing_signature_message
         let all_before = SighashCache::new(&original)
             .taproot_key_spend_signature_hash(
                 0,
-                &Prevouts::All(&[carrier.clone()]),
+                &Prevouts::All(std::slice::from_ref(&carrier)),
                 TapSighashType::All,
             )
             .unwrap();
@@ -3290,7 +3290,7 @@ fn conditional_recovery_refuses_scope_and_metadata_mutations() {
                 psbt.unsigned_tx.output[0].script_pubkey =
                     decode(&request.entries[0].psbt).unsigned_tx.output[0]
                         .script_pubkey
-                        .clone()
+                        .clone();
             }
             5 => {
                 psbt.unsigned_tx
@@ -3312,7 +3312,7 @@ fn conditional_recovery_refuses_scope_and_metadata_mutations() {
                     .sale
                     .as_mut()
                     .unwrap()
-                    .max_cardinal_contribution_sats = 1
+                    .max_cardinal_contribution_sats = 1;
             }
             11 => request.entries[2].sale.as_mut().unwrap().miner_fee_sats = 1,
             12 => {
@@ -3353,7 +3353,7 @@ fn conditional_recovery_refuses_scope_and_metadata_mutations() {
             16 => {
                 psbt.inputs[0].tap_scripts = decode(&request.entries[1].psbt).inputs[0]
                     .tap_scripts
-                    .clone()
+                    .clone();
             }
             17 => {
                 request.entries[1]

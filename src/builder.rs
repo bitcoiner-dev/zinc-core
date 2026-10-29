@@ -8474,7 +8474,7 @@ impl ZincWallet {
                         } if at <= wasm_now_secs() && wasm_now_secs().saturating_sub(at) <= 120 => {
                             Status::Unconfirmed
                         }
-                        _ => Status::Unknown,
+                        bdk_chain::ChainPosition::Unconfirmed { .. } => Status::Unknown,
                     };
                     (u.outpoint.to_string(), status)
                 })
@@ -8485,7 +8485,7 @@ impl ZincWallet {
                 input.is_mine = input.is_mine || is_mine(&spk);
             }
             if input.is_mine {
-                use crate::review_facts::InputConfirmationStatus::*;
+                use crate::review_facts::InputConfirmationStatus::Unknown;
                 input.confirmation = Some(if observed {
                     confirmations
                         .get(&format!("{}:{}", input.txid, input.vout))

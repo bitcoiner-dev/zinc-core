@@ -58,7 +58,7 @@ pub struct RareSatInfo {
 /// Input-side metadata exposed for Shield analysis UI.
 pub struct InputInfo {
     /// Parent observation supplied by Core's wallet or authenticated resolver.
-    /// Absent on context-free analyses; never inferred from witness_utxo.
+    /// Absent on context-free analyses; never inferred from `witness_utxo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<crate::review_facts::InputConfirmationStatus>,
     /// Previous transaction id being spent.

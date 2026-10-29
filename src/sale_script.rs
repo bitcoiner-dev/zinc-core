@@ -326,7 +326,7 @@ impl SaleLeaf {
     }
 
     /// Explicit named-carrier disposal is a distinct authority, not a relaxation
-    /// of validate_modes. A single indispensable wallet key signs SINGLE|ACP.
+    /// of `validate_modes`. A single indispensable wallet key signs SINGLE|ACP.
     pub(crate) fn validate_disposal_modes(
         &self,
         operations: &[(XOnlyPublicKey, TapSighashType)],

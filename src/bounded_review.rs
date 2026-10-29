@@ -93,12 +93,9 @@ impl ZincWallet {
                 continue;
             }
             let record = &psbt.inputs[index];
-            let mode = record.sighash_type.map(|s| s.to_u32()).unwrap_or(
-                if prevout.script_pubkey.is_p2tr() {
-                    0
-                } else {
-                    1
-                },
+            let mode = record.sighash_type.map_or(
+                u32::from(!prevout.script_pubkey.is_p2tr()),
+                bitcoin::psbt::PsbtSighashType::to_u32,
             );
             if own_txouts.get(&txin.previous_output) != Some(prevout)
                 || !scope.contains(&index)

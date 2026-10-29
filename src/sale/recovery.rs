@@ -1,8 +1,19 @@
 //! Explicit carrier-disposal authority for an owned BTC return. This does not
 //! claim inscription preservation across future ANYONECANPAY completions.
-use super::*;
-use crate::ordinals::shield::WarningLevel;
+use super::{
+    conditional, PreparedSaleEntry, ResolvedSaleKey, SaleActionSemanticsV1, SaleEntryReviewV1,
+    SaleScriptOperationV1,
+};
+use crate::builder::ZincWallet;
+use crate::ordinals::shield::{
+    analyze_psbt_with_context, KnownRareSats, KnownRunes, ShieldContext, WarningLevel,
+};
+use crate::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
 use crate::review_facts::{FindingCode, ReviewFindingV1};
+use crate::sale_script::SaleLeaf;
+use bitcoin::{Psbt, ScriptBuf, Txid};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -38,7 +49,7 @@ impl ZincWallet {
         originals: &[Psbt],
     ) -> Result<PreparedRecovery, String> {
         let sale = entry.sale.as_ref().ok_or("recovery.invalid_shape")?;
-        if !recovery::requested(entry)
+        if !requested(entry)
             || entry.options.finalize
             || entry.options.sign_inputs.as_deref() != Some(&[0])
             || entry.options.signing_addresses.is_some()
@@ -62,7 +73,10 @@ impl ZincWallet {
             return Err("recovery.invalid_shape".into());
         }
         let input = &psbt.inputs[0];
-        if input.sighash_type.map(|s| s.to_u32()) != Some(0x81)
+        if input
+            .sighash_type
+            .map(bitcoin::psbt::PsbtSighashType::to_u32)
+            != Some(0x81)
             || input.tap_key_sig.is_some()
             || !input.tap_script_sigs.is_empty()
             || !input.partial_sigs.is_empty()

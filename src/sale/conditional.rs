@@ -1,8 +1,17 @@
 //! Named-carrier disposal for a committed owned payment. This is deliberately
 //! separate from exact-transaction sale and recovery authority.
-use super::*;
-use crate::ordinals::shield::WarningLevel;
+use super::{PreparedSaleEntry, SaleActionSemanticsV1, SaleEntryReviewV1, SaleScriptOperationV1};
+use crate::builder::ZincWallet;
+use crate::ordinals::shield::{
+    analyze_psbt_with_context, KnownRareSats, KnownRunes, ShieldContext, WarningLevel,
+};
+use crate::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
 use crate::review_facts::{FindingCode, ReviewFindingV1};
+use crate::sale_script::SaleLeaf;
+use bitcoin::secp256k1::XOnlyPublicKey;
+use bitcoin::{Psbt, TapSighashType, Txid};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -182,11 +191,8 @@ impl ZincWallet {
             ReviewFindingV1::new(FindingCode::SighashSingle, WarningLevel::Warn, Some(0)),
         ];
         crate::review_facts::apply_encoding_findings(&mut analysis, &entry.psbt)?;
-        let alternatives = sale
-            .package
-            .as_ref()
-            .map(|p| p.alternatives.clone())
-            .unwrap_or_else(|| {
+        let alternatives = sale.package.as_ref().map_or_else(
+            || {
                 if sale.parent_entry_id.is_some() {
                     request
                         .entries
@@ -203,7 +209,9 @@ impl ZincWallet {
                 } else {
                     vec![]
                 }
-            });
+            },
+            |p| p.alternatives.clone(),
+        );
         Ok(SaleEntryReviewV1 {
             id: entry.id.clone(),
             analysis,
