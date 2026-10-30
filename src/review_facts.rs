@@ -790,6 +790,7 @@ pub enum ReviewBlockedCodeV1 {
     EvidenceInconsistent,
     FeePolicyExceeded,
     InscriptionBurn,
+    PaymentAddressMismatch,
 }
 impl ReviewBlockedCodeV1 {
     pub fn upstream_code(self) -> &'static str {
@@ -812,6 +813,7 @@ impl ReviewBlockedCodeV1 {
             Self::EvidenceInconsistent => "REVIEW_EVIDENCE_INCONSISTENT",
             Self::FeePolicyExceeded => "REVIEW_FEE_POLICY_EXCEEDED",
             Self::InscriptionBurn => "REVIEW_INSCRIPTION_BURN",
+            Self::PaymentAddressMismatch => "REVIEW_PAYMENT_ADDRESS_MISMATCH",
         }
     }
 }

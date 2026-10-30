@@ -838,6 +838,19 @@ impl ZincWallet {
                     .to_string();
             let mut conditions = Vec::new();
             if weak {
+                // Receiving ownership belongs to the installed wallet context.
+                // A stale site's payment address must not silently expand it.
+                if !commitment
+                    .committed_output_indices
+                    .iter()
+                    .any(|i| self.owns_output_script(&psbt.unsigned_tx.output[*i].script_pubkey))
+                {
+                    return Err(crate::review_facts::blocked(
+                        "payment_address_mismatch",
+                        Some(*index),
+                        false,
+                    ));
+                }
                 let payment = money(
                     commitment
                         .committed_output_indices
@@ -1895,6 +1908,76 @@ mod tests {
             let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
             request.review = Some(plan.review_binding());
             assert_eq!(wallet.sign_psbt_batch(&request).unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn stale_payment_family_refuses_until_the_receiving_context_matches() {
+        use crate::builder::{AddressScheme, PaymentAddressType, Seed64, WalletBuilder};
+        for active in [
+            PaymentAddressType::NativeSegwit,
+            PaymentAddressType::NestedSegwit,
+        ] {
+            let stale = if active == PaymentAddressType::NativeSegwit {
+                PaymentAddressType::NestedSegwit
+            } else {
+                PaymentAddressType::NativeSegwit
+            };
+            let (mut wallet, mut request, assets) = fixture(true);
+            let mut installed =
+                WalletBuilder::from_seed(bitcoin::Network::Regtest, Seed64::from_array([42; 64]))
+                    .with_scheme(AddressScheme::Dual)
+                    .with_payment_address_type(active)
+                    .build()
+                    .unwrap();
+            let current_address = installed
+                .payment_wallet
+                .as_mut()
+                .unwrap()
+                .reveal_next_address(bdk_wallet::KeychainKind::External)
+                .address;
+            let mut old =
+                WalletBuilder::from_seed(bitcoin::Network::Regtest, Seed64::from_array([42; 64]))
+                    .with_scheme(AddressScheme::Dual)
+                    .with_payment_address_type(stale)
+                    .build()
+                    .unwrap();
+            let stale_address = old
+                .payment_wallet
+                .as_mut()
+                .unwrap()
+                .reveal_next_address(bdk_wallet::KeychainKind::External)
+                .address;
+            wallet.payment_wallet = installed.payment_wallet;
+            wallet.signing_layout = installed.signing_layout;
+            wallet.scheme = AddressScheme::Dual;
+            wallet.payment_address_type = active;
+            with_foreign_anchor(&mut request);
+            let mut sale = decode(&request.entries[1]).unwrap();
+            let original_input = sale.unsigned_tx.input.clone();
+            sale.unsigned_tx.output[0].script_pubkey = stale_address.script_pubkey();
+            request.entries[1].psbt = ZincWallet::encode_psbt_base64(&sale);
+            for caption in ["List an inscription", "An unrelated app"] {
+                request.entries[1].caption = Some(caption.into());
+                let error = prepare(&mut wallet, &request, assets.clone()).unwrap_err();
+                let reason = crate::review_facts::parse_review_blocked_error(&error).unwrap();
+                assert_eq!(
+                    reason.code,
+                    crate::review_facts::ReviewBlockedCodeV1::PaymentAddressMismatch
+                );
+                assert_eq!(reason.input_index, Some(0));
+                assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+                assert!(wallet.sign_psbt_batch(&request).is_err());
+            }
+            sale.unsigned_tx.output[0].script_pubkey = current_address.script_pubkey();
+            request.entries[1].psbt = ZincWallet::encode_psbt_base64(&sale);
+            let review = prepare(&mut wallet, &request, assets).unwrap();
+            assert_eq!(review.entries[1].authorization.owned_output_indices, [0]);
+            assert_eq!(
+                decode(&request.entries[1]).unwrap().unsigned_tx.input,
+                original_input
+            );
+            assert!(wallet.preflight_psbt_batch_plan(&request).is_ok());
         }
     }
 
