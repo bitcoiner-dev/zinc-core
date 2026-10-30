@@ -1373,6 +1373,8 @@ fn decode_enriched(wallet: &ZincWallet, psbt: &Psbt) -> Result<Psbt, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod regtest_signing;
     use crate::ordinals::client::ResolvedAssets;
     use crate::ordinals::Inscription;
     use bitcoin::{Transaction, TxOut};
@@ -1919,7 +1921,7 @@ mod tests {
             PaymentAddressType::NativeSegwit,
             PaymentAddressType::NestedSegwit,
         ] {
-            let stale = if active == PaymentAddressType::NativeSegwit {
+            let previous_payment_type = if active == PaymentAddressType::NativeSegwit {
                 PaymentAddressType::NestedSegwit
             } else {
                 PaymentAddressType::NativeSegwit
@@ -1940,7 +1942,7 @@ mod tests {
             let mut old =
                 WalletBuilder::from_seed(bitcoin::Network::Regtest, Seed64::from_array([42; 64]))
                     .with_scheme(AddressScheme::Dual)
-                    .with_payment_address_type(stale)
+                    .with_payment_address_type(previous_payment_type)
                     .build()
                     .unwrap();
             let stale_address = old
