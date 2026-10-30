@@ -15,7 +15,7 @@ use crate::ordinals::shield::{
     analyze_psbt_with_context, AnalysisResult, KnownRareSats, KnownRunes, ShieldContext,
 };
 use crate::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
-use crate::review_authority::ReviewAuthority;
+use crate::review_authority::{review_evidence_is_fresh, ReviewAuthority};
 use crate::sale_script::SaleLeaf;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bitcoin::hashes::{sha256, Hash};
@@ -313,7 +313,7 @@ fn fresh(wallet: &ZincWallet) -> bool {
             wallet.ordinals_observed_at_unix,
         ]
         .iter()
-        .all(|at| at.is_some_and(|at| at <= now && now - at <= 120))
+        .all(|at| at.is_some_and(|at| review_evidence_is_fresh(at, now)))
 }
 fn current(wallet: &ZincWallet, context: &SaleContext, at: u64) -> bool {
     fresh(wallet)
@@ -322,8 +322,7 @@ fn current(wallet: &ZincWallet, context: &SaleContext, at: u64) -> bool {
         && context.chain_observed == wallet.chain_observed_at_unix
         && context.assets_observed == wallet.ordinals_observed_at_unix
         && context.height == wallet.chain_tip_height()
-        && at <= wasm_now_secs()
-        && wasm_now_secs() - at <= 120
+        && review_evidence_is_fresh(at, wasm_now_secs())
 }
 fn sources(ord: &str, chain: &str) -> String {
     sha256::Hash::hash(

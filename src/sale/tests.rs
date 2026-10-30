@@ -452,7 +452,7 @@ fn request_terms_generation_and_expiry_revoke_prepared_authority() {
             3 => wallet.ordinals_verified_generation = None,
             4 => {
                 wallet.sale_reviews.values_mut().next().unwrap().observed_at =
-                    wasm_now_secs() - 121;
+                    wasm_now_secs() - crate::review_authority::DAPP_REVIEW_TTL_SECONDS - 1;
             }
             _ => {
                 req.entries[0]

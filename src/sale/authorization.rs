@@ -284,8 +284,9 @@ impl ZincWallet {
         };
         let key = format!("authorization:{}", request_hash(request)?);
         let ticket = bitcoin::hashes::sha256::Hash::hash(&rand::random::<[u8; 32]>()).to_string();
-        self.generic_review_captures
-            .retain(|_, (_, at)| wasm_now_secs().saturating_sub(*at) <= 120);
+        self.generic_review_captures.retain(|_, (_, at)| {
+            crate::review_authority::review_evidence_is_fresh(*at, wasm_now_secs())
+        });
         if self.generic_review_captures.len() >= 16
             && !self.generic_review_captures.contains_key(&key)
         {
@@ -2315,7 +2316,10 @@ mod tests {
             prepare(&mut wallet, &request, assets).unwrap();
             match mutation {
                 0 => {
-                    wallet.chain_observed_at_unix = Some(wasm_now_secs().saturating_sub(121));
+                    wallet.chain_observed_at_unix = Some(
+                        wasm_now_secs()
+                            .saturating_sub(crate::review_authority::DAPP_REVIEW_TTL_SECONDS + 1),
+                    );
                     assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
                 }
                 1 => assert!(wallet

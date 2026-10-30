@@ -55,9 +55,9 @@ impl ZincWallet {
         // Device signing and arbitrary scripts need separate qualification.
         if !matches!(self.kind, crate::WalletKind::Seed { .. })
             || !self.asset_state_is_current()
-            || self
-                .chain_observed_at_unix
-                .is_none_or(|at| at > wasm_now_secs() || wasm_now_secs().saturating_sub(at) > 120)
+            || self.chain_observed_at_unix.is_none_or(|at| {
+                !crate::review_authority::review_evidence_is_fresh(at, wasm_now_secs())
+            })
             || scope.is_empty()
             || psbt.inputs.len() > 256
             || psbt.inputs.len() != psbt.unsigned_tx.input.len()

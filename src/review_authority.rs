@@ -3,6 +3,33 @@
 use crate::builder::{DerivationMode, WalletKind, ZincWallet};
 use bdk_wallet::KeychainKind;
 
+/// Maximum age of evidence bound to an interactive dApp transaction review.
+/// State, account, request and source-generation checks still revoke it sooner.
+pub(crate) const DAPP_REVIEW_TTL_SECONDS: u64 = 300;
+
+pub(crate) fn review_evidence_is_fresh(observed_at: u64, now: u64) -> bool {
+    observed_at <= now && now - observed_at <= DAPP_REVIEW_TTL_SECONDS
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+
+    #[test]
+    fn review_evidence_lasts_five_minutes_and_rejects_future_timestamps() {
+        let observed = 1_000;
+        for age in [0, 120, 121, 299, 300] {
+            assert!(
+                review_evidence_is_fresh(observed, observed + age),
+                "age {age}"
+            );
+        }
+        assert!(!review_evidence_is_fresh(observed, observed + 301));
+        assert!(!review_evidence_is_fresh(observed + 1, observed));
+        assert!(!review_evidence_is_fresh(u64::MAX, 0));
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ReviewAuthority {
     external: bool,

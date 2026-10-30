@@ -173,7 +173,7 @@ The resolver authenticates full foreign parents, values, scripts, confirmed
 block membership, unspent status and indexed assets. It checks network genesis,
 the captured local chain tip and a stable backend height/hash across the lookup.
 A sealed review binds original PSBT bytes, per-entry controls, profile, network,
-source URLs, wallet/read/chain/asset generations and a 120 second expiry. Generic
+source URLs, wallet/read/chain/asset generations and a five-minute expiry. Generic
 proof IDs also enter the batch state binding: refreshing identical entry bytes
 retires an earlier approved plan. Final signing and external-return verification
 revalidate the proof and original approved plan. Stale or contradictory evidence

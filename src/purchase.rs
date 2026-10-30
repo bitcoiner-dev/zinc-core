@@ -6,7 +6,7 @@ use crate::ordinals::shield::{
     analyze_psbt_with_context, AnalysisResult, KnownRareSats, KnownRunes, ShieldContext,
 };
 use crate::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
-use crate::review_authority::ReviewAuthority;
+use crate::review_authority::{review_evidence_is_fresh, ReviewAuthority};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::{OutPoint, Psbt, Transaction, Txid};
@@ -165,7 +165,7 @@ fn fresh(wallet: &ZincWallet) -> bool {
             wallet.ordinals_observed_at_unix,
         ]
         .iter()
-        .all(|at| at.is_some_and(|at| at <= now && now - at <= 120))
+        .all(|at| at.is_some_and(|at| review_evidence_is_fresh(at, now)))
 }
 fn context_current(wallet: &ZincWallet, context: &PurchaseContext) -> bool {
     fresh(wallet)
@@ -526,8 +526,7 @@ impl ZincWallet {
     ) -> Result<PurchaseReviewV1, String> {
         let capture = resolved.capture;
         if !context_current(self, &capture.context)
-            || resolved.observed_at > wasm_now_secs()
-            || wasm_now_secs() - resolved.observed_at > 120
+            || !review_evidence_is_fresh(resolved.observed_at, wasm_now_secs())
         {
             return Err(crate::review_facts::blocked("review_stale", None, false));
         }
@@ -871,7 +870,7 @@ fn sources_hash(ord_url: &str, esplora_url: &str) -> String {
     sha256::Hash::hash(&bytes).to_string()
 }
 fn context_current_fields(proof: &VerifiedPurchaseReview, now: u64) -> bool {
-    proof.observed_at <= now && now - proof.observed_at <= 120
+    review_evidence_is_fresh(proof.observed_at, now)
 }
 impl PurchaseReviewCapture {
     fn blocked(&self, code: &'static str, outpoint: Option<&OutPoint>) -> String {
@@ -1230,15 +1229,14 @@ impl ZincWallet {
             .iter()
             .filter(|(_, proof)| {
                 context_current(self, &proof.context)
-                    && proof.observed_at <= now
-                    && now - proof.observed_at <= 120
+                    && review_evidence_is_fresh(proof.observed_at, now)
             })
             .map(|(id, _)| id.clone())
             .collect();
         self.generic_reviews
             .retain(|id, proof| proof.request_hash != hash && live.contains(id));
         self.generic_review_captures
-            .retain(|_, (_, at)| *at <= now && now - *at <= 120);
+            .retain(|_, (_, at)| review_evidence_is_fresh(*at, now));
         if !self.generic_review_captures.contains_key(&hash)
             && self.generic_review_captures.len() >= 16
         {
@@ -1271,8 +1269,7 @@ impl ZincWallet {
             return Err("generic.invalid_request".into());
         }
         if !context_current(self, &capture.context)
-            || resolved.observed_at > wasm_now_secs()
-            || wasm_now_secs() - resolved.observed_at > 120
+            || !review_evidence_is_fresh(resolved.observed_at, wasm_now_secs())
         {
             return Err(crate::review_facts::blocked("review_stale", None, false));
         }
@@ -1424,9 +1421,8 @@ impl ZincWallet {
                 .collect(),
             analysis,
         };
-        self.generic_reviews.retain(|_, proof| {
-            proof.observed_at <= wasm_now_secs() && wasm_now_secs() - proof.observed_at <= 120
-        });
+        self.generic_reviews
+            .retain(|_, proof| review_evidence_is_fresh(proof.observed_at, wasm_now_secs()));
         if self.generic_reviews.len() >= 16 {
             return Err("generic.review_capacity".into());
         }
@@ -1537,8 +1533,7 @@ impl ZincWallet {
             return Ok(false);
         };
         if !context_current(self, &proof.context)
-            || proof.observed_at > wasm_now_secs()
-            || wasm_now_secs() - proof.observed_at > 120
+            || !review_evidence_is_fresh(proof.observed_at, wasm_now_secs())
         {
             return Err(crate::review_facts::blocked("review_stale", None, false));
         }
@@ -1656,8 +1651,7 @@ impl ZincWallet {
             .find(|proof| proof.request_hash == hash)
             .ok_or("generic.review_required")?;
         if !context_current(self, &proof.context)
-            || proof.observed_at > wasm_now_secs()
-            || wasm_now_secs() - proof.observed_at > 120
+            || !review_evidence_is_fresh(proof.observed_at, wasm_now_secs())
         {
             return Err(crate::review_facts::blocked("review_stale", None, false));
         }
@@ -1736,8 +1730,7 @@ impl ZincWallet {
             .filter(|proof| {
                 proof.entry_psbt == encoded
                     && context_current(self, &proof.context)
-                    && proof.observed_at <= wasm_now_secs()
-                    && wasm_now_secs() - proof.observed_at <= 120
+                    && review_evidence_is_fresh(proof.observed_at, wasm_now_secs())
             })
             .flat_map(|proof| {
                 proof
@@ -2096,6 +2089,35 @@ mod tests {
         assert!(wallet
             .apply_wallet_bounded_review(limited_resolved(capture), &[])
             .is_err());
+    }
+
+    #[test]
+    fn bounded_review_remains_authorized_after_two_minutes_but_not_five() {
+        for age in [121, 299, 301] {
+            let (mut wallet, entry) = limited_fixture(
+                AddressScheme::Dual,
+                crate::builder::PaymentAddressType::NativeSegwit,
+            );
+            let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+            wallet
+                .apply_generic_psbt_review(limited_resolved(capture))
+                .unwrap();
+            let observed = wasm_now_secs() - age;
+            wallet.chain_observed_at_unix = Some(observed);
+            wallet.ordinals_observed_at_unix = Some(observed);
+            let proof = wallet.generic_reviews.values_mut().next().unwrap();
+            proof.observed_at = observed;
+            proof.context.observed_chain = Some(observed);
+            proof.context.observed_assets = Some(observed);
+            assert_eq!(wallet.require_generic_review(&entry).is_ok(), age < 300);
+            let original = decode(&entry.psbt);
+            let authorization = wallet.authorize_wallet_bounded_review(&original, Some(&[1, 2]));
+            assert_eq!(
+                authorization.is_ok(),
+                age < 300,
+                "age {age}: {authorization:?}"
+            );
+        }
     }
 
     fn fixture(scheme: AddressScheme, count: u32) -> (ZincWallet, PsbtSigningEntryV1, Transaction) {
