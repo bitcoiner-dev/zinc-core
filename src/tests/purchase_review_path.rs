@@ -231,9 +231,12 @@ async fn run_case(case: &str) {
         assert_eq!(
             reason.code.upstream_code(),
             if case == "unconfirmed" {
-                "REVIEW_PARENT_UNCONFIRMED"
+                // This fixture supplies no ancestry for the pending parent.
+                "REVIEW_BACKEND_UNAVAILABLE"
             } else {
-                "REVIEW_PARENT_UNAVAILABLE"
+                // Its status claims confirmation while its body returns 404.
+                // Contradictory evidence must not enter the bounded-spend path.
+                "REVIEW_EVIDENCE_INCONSISTENT"
             },
             "{case}"
         );
@@ -331,12 +334,12 @@ async fn buy_path_diagnostic_exact_carrier_known_modes() {
 }
 
 #[tokio::test]
-async fn buy_path_diagnostic_missing_parent() {
+async fn buy_path_confirmed_parent_missing_body_is_inconsistent() {
     run_case("raw-missing").await;
 }
 
 #[tokio::test]
-async fn buy_path_diagnostic_unconfirmed_parent() {
+async fn buy_path_unconfirmed_parent_requires_ancestor_evidence() {
     run_case("unconfirmed").await;
 }
 
@@ -346,6 +349,6 @@ async fn buy_path_diagnostic_wrong_selector() {
 }
 
 #[tokio::test]
-async fn buy_path_diagnostic_masked_wrong_selector() {
+async fn buy_path_inconsistent_parent_is_rejected_before_foreign_selector() {
     run_case("raw-missing-wrong-selector").await;
 }
