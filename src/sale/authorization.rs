@@ -163,6 +163,22 @@ impl ZincWallet {
             .iter()
             .any(|i| cached || request.entries[*i].sale.is_none()))
     }
+    // Match ordinary signing's default scope. Custom scripts still need an
+    // explicit selection and the existing key/script ownership proofs.
+    fn authorization_input_indices(
+        &self,
+        entry: &PsbtSigningEntryV1,
+        psbt: &Psbt,
+    ) -> Result<Vec<usize>, String> {
+        Ok(entry.effective_options()?.sign_inputs.unwrap_or_else(|| {
+            (0..psbt.inputs.len())
+                .filter(|i| {
+                    psbt.spend_utxo(*i)
+                        .is_ok_and(|p| self.owns_output_script(&p.script_pubkey))
+                })
+                .collect()
+        }))
+    }
     fn authorization_candidates(
         &self,
         request: &PsbtBatchRequestV1,
@@ -180,14 +196,7 @@ impl ZincWallet {
             }
             let mut psbt = decode(entry)?;
             self.enrich_and_validate_prevouts(&mut psbt)?;
-            let indices = entry.effective_options()?.sign_inputs.unwrap_or_else(|| {
-                (0..psbt.inputs.len())
-                    .filter(|i| {
-                        psbt.spend_utxo(*i)
-                            .is_ok_and(|p| self.owns_output_script(&p.script_pubkey))
-                    })
-                    .collect()
-            });
+            let indices = self.authorization_input_indices(entry, &psbt)?;
             for index in indices {
                 let source = psbt
                     .unsigned_tx
@@ -774,10 +783,7 @@ impl ZincWallet {
         if psbt.unsigned_tx.version.0 == 3 {
             return Err("signing.authorization_transaction_version_unqualified".into());
         }
-        let indices = entry
-            .effective_options()?
-            .sign_inputs
-            .ok_or("authorization.explicit_selection_required")?;
+        let indices = self.authorization_input_indices(entry, psbt)?;
         if indices.is_empty() {
             return Err("authorization.invalid_selection".into());
         }
@@ -1507,10 +1513,45 @@ mod tests {
         wallet.apply_signature_authorization_review(proof)
     }
     #[test]
+    fn implicit_authorization_selects_only_the_same_owned_descriptor_inputs() {
+        let (mut wallet, mut explicit, assets) = fixture(true);
+        explicit.entries.truncate(1);
+        prepare(&mut wallet, &explicit, assets.clone()).unwrap();
+        let expected = wallet.preflight_psbt_batch_plan(&explicit).unwrap();
+        let mut implicit = explicit.clone();
+        implicit.entries[0].options.sign_inputs = None;
+        let original = serde_json::to_value(&implicit).unwrap();
+        prepare(&mut wallet, &implicit, assets).unwrap();
+        let actual = wallet.preflight_psbt_batch_plan(&implicit).unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual.entries[0].operations).unwrap(),
+            serde_json::to_value(&expected.entries[0].operations).unwrap()
+        );
+        assert_eq!(serde_json::to_value(&implicit).unwrap(), original);
+    }
+
+    #[test]
+    fn implicit_authorization_does_not_discover_custom_script_keys() {
+        let (mut wallet, mut request, assets) = fixture(true);
+        request.entries = vec![request.entries.remove(1)];
+        request.entries[0].options.sign_inputs = None;
+        let psbt = decode(&request.entries[0]).unwrap();
+        assert!((0..psbt.inputs.len())
+            .all(|i| !wallet.owns_output_script(&psbt.spend_utxo(i).unwrap().script_pubkey)));
+        assert!(!wallet.signature_authorization_required(&request).unwrap());
+        assert!(prepare(&mut wallet, &request, assets).is_err());
+        assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+        assert!(wallet.sign_psbt_batch(&request).is_err());
+    }
+
+    #[test]
     fn exact_authorization_reports_authenticated_burn_in_each_batch_position() {
-        for burn_first in [true, false] {
+        for (burn_first, implicit) in [(true, false), (false, false), (true, true), (false, true)] {
             let (mut wallet, mut request, assets) = fixture(true);
             request.entries.truncate(1);
+            if implicit {
+                request.entries[0].options.sign_inputs = None;
+            }
             let baseline = prepare(&mut wallet, &request, assets.clone()).unwrap();
             let mut uncertain = baseline.entries[0].analysis.clone();
             uncertain.inscriptions_burned = assets.iter().map(|asset| asset.id.clone()).collect();
