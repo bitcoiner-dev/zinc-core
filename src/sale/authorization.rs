@@ -111,6 +111,22 @@ fn decode(entry: &PsbtSigningEntryV1) -> Result<Psbt, String> {
     )
     .map_err(|_| "authorization.invalid_request".into())
 }
+// A specific burn claim requires reliable, authenticated sat flow. Unknown
+// flow remains a generic refusal; neither case creates signing authority.
+fn require_authorization_asset_flow(analysis: &AnalysisResult) -> Result<(), String> {
+    if !analysis.sat_flow_reliable {
+        return Err("authorization.asset_flow_unverified".into());
+    }
+    if !analysis.inscriptions_burned.is_empty() {
+        return Err(crate::review_facts::blocked(
+            "inscription_burn",
+            None,
+            false,
+        ));
+    }
+    Ok(())
+}
+
 impl AuthorizationReviewCapture {
     pub async fn resolve(
         self,
@@ -554,11 +570,8 @@ impl ZincWallet {
                         uncertain.insert(id);
                     }
                     let analysis = self.authorization_analysis(parent, &known, &known_runes)?;
-                    if !analysis.sat_flow_reliable
-                        || !analysis.inscriptions_burned.is_empty()
-                        || analysis.rune_actions.is_some()
-                        || !analysis.new_inscriptions.is_empty()
-                    {
+                    require_authorization_asset_flow(&analysis)?;
+                    if analysis.rune_actions.is_some() || !analysis.new_inscriptions.is_empty() {
                         return Err("authorization.asset_flow_unverified".into());
                     }
                     for (asset, destination) in analysis.inscription_destinations {
@@ -1101,9 +1114,7 @@ impl ZincWallet {
             if inputs.checked_sub(outputs) != Some(analysis.fee_sats) {
                 return Err("authorization.invalid_fee".into());
             }
-            if !analysis.sat_flow_reliable || !analysis.inscriptions_burned.is_empty() {
-                return Err("authorization.asset_flow_unverified".into());
-            }
+            require_authorization_asset_flow(&analysis)?;
             // Preserve the entire source sat interval, not just an output of
             // the same size. Extra funding must not conceal split postage.
             for fact in &facts {
@@ -1495,6 +1506,39 @@ mod tests {
         }
         wallet.apply_signature_authorization_review(proof)
     }
+    #[test]
+    fn exact_authorization_reports_authenticated_burn_in_each_batch_position() {
+        for burn_first in [true, false] {
+            let (mut wallet, mut request, assets) = fixture(true);
+            request.entries.truncate(1);
+            let baseline = prepare(&mut wallet, &request, assets.clone()).unwrap();
+            let mut uncertain = baseline.entries[0].analysis.clone();
+            uncertain.inscriptions_burned = assets.iter().map(|asset| asset.id.clone()).collect();
+            uncertain.sat_flow_reliable = false;
+            assert_eq!(
+                require_authorization_asset_flow(&uncertain).unwrap_err(),
+                "authorization.asset_flow_unverified"
+            );
+            let safe = request.entries[0].clone();
+            let mut burn = safe.clone();
+            burn.id = "burn".into();
+            let mut psbt = decode(&burn).unwrap();
+            psbt.unsigned_tx.output[0].value = bitcoin::Amount::ZERO;
+            burn.psbt = ZincWallet::encode_psbt_base64(&psbt);
+            request.entries = if burn_first {
+                vec![burn, safe]
+            } else {
+                vec![safe, burn]
+            };
+            assert!(wallet.signature_authorization_required(&request).unwrap());
+            let error = prepare(&mut wallet, &request, assets).unwrap_err();
+            let expected = crate::review_facts::blocked("inscription_burn", None, false);
+            assert_eq!(error, expected);
+            assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+            assert!(wallet.sign_psbt_batch(&request).is_err());
+        }
+    }
+
     #[test]
     fn all_acp_multi_output_authorization_binds_payment_and_exact_assets_without_delivery_claims() {
         for runes in [false, true] {
