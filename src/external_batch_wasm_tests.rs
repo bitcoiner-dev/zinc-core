@@ -376,6 +376,17 @@ impl FetchFixture {
             .unwrap();
         let mut routes: BTreeMap<String, JsValue> = BTreeMap::new();
         for(path,body)in [("/blocks/tip/height".into(),"100".into()),("/blockheight".into(),if lag{"99".into()}else{"100".into()}),(format!("/tx/{}/status",point.txid),json!({"confirmed":true,"block_height":100,"block_hash":"00".repeat(32),"block_time":1000}).to_string()),(format!("/tx/{}/outspend/0",point.txid),json!({"spent":false}).to_string()),("/outputs".into(),json!([{"indexed":true,"outpoint":point.to_string(),"transaction":point.txid.to_string(),"value":20000,"sat_ranges":[[10,20010]],"address":bitcoin::Address::from_script(&foreign.output[0].script_pubkey,Network::Bitcoin).unwrap().to_string(),"inscriptions":ids,"runes":{}}]).to_string())]{routes.insert(path,string(body));}
+        // The resolver authenticates both network identity and the observed
+        // confirmation block. These are source responses, not trusted captions.
+        routes.insert(
+            "/block-height/0".into(),
+            string(
+                bitcoin::blockdata::constants::genesis_block(Network::Bitcoin)
+                    .block_hash()
+                    .to_string(),
+            ),
+        );
+        routes.insert("/block-height/100".into(), string("00".repeat(32)));
         routes.insert(
             format!("/tx/{}/raw", point.txid),
             Uint8Array::from(bitcoin::consensus::serialize(&foreign).as_slice()).into(),
@@ -516,6 +527,9 @@ async fn wasm_external_purchase_actual_js_promises_use_sources_and_cancel_on_loc
         .unwrap();
         verify_results(&case, verified);
         assert!(fixture.calls.borrow().iter().any(|p| p == "/outputs"));
+        for expected in ["/block-height/0", "/block-height/100"] {
+            assert!(fixture.calls.borrow().iter().any(|path| path == expected));
+        }
         call(&js, "lockPrivateMaterial", &[]).unwrap();
         drop(fixture);
     }
