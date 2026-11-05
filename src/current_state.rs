@@ -458,6 +458,143 @@ pub async fn fetch_esplora_with_known_activity(
     .await
 }
 
+// Bound the extra snapshot retained on behalf of BDK. The raw byte budget
+// alone misses decoded input prevouts, witness allocations and outspend maps.
+// Count ceilings bound map overhead and keep large mobile wallets on a finite
+// snapshot; exceeding capacity uses the existing streaming/legacy transport.
+#[derive(Clone, Copy)]
+struct FundingSnapshotLimits {
+    transactions: usize,
+    outputs: usize,
+    serialized_bytes: usize,
+    retained_bytes: usize,
+}
+
+impl FundingSnapshotLimits {
+    const DEFAULT: Self = Self {
+        transactions: 512,
+        outputs: 16_384,
+        serialized_bytes: 16 * 1024 * 1024,
+        retained_bytes: 32 * 1024 * 1024,
+    };
+}
+
+fn funding_tx_retained_bytes(tx: &esplora_client::Tx) -> Option<usize> {
+    use std::mem::{size_of, size_of_val};
+    let mut bytes = size_of_val(tx)
+        .checked_add(
+            tx.vin
+                .capacity()
+                .checked_mul(size_of::<esplora_client::Vin>())?,
+        )?
+        .checked_add(
+            tx.vout
+                .capacity()
+                .checked_mul(size_of::<esplora_client::Vout>())?,
+        )?;
+    for input in &tx.vin {
+        bytes = bytes
+            .checked_add(input.scriptsig.len())?
+            .checked_add(input.witness.capacity().checked_mul(size_of::<Vec<u8>>())?)?;
+        if let Some(prevout) = &input.prevout {
+            bytes = bytes.checked_add(prevout.scriptpubkey.len())?;
+        }
+        for witness in &input.witness {
+            bytes = bytes.checked_add(witness.capacity())?;
+        }
+    }
+    for output in &tx.vout {
+        bytes = bytes.checked_add(output.scriptpubkey.len())?;
+    }
+    Some(bytes)
+}
+
+async fn funding_snapshot(
+    client: &esplora_client::AsyncClient<SyncSleeper>,
+    outputs: &BTreeMap<OutPoint, TxOut>,
+    parallel_requests: usize,
+    limits: FundingSnapshotLimits,
+) -> Result<Option<esplora_client::AsyncClient<SyncSleeper>>, CurrentStateError> {
+    let txids = outputs.keys().map(|op| op.txid).collect::<BTreeSet<_>>();
+    if txids.is_empty() || txids.len() > limits.transactions || outputs.len() > limits.outputs {
+        return Ok(None);
+    }
+    let mut txs = HashMap::new();
+    let mut serialized_bytes = 0usize;
+    let mut retained_bytes = 0usize;
+    let mut output_count = 0usize;
+    let results = stream::iter(txids.iter().copied())
+        .map(|id| async move {
+            let tx = client
+                .get_tx_info(&id)
+                .await?
+                .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;
+            let transaction = tx.to_tx();
+            if tx.txid != id || transaction.compute_txid() != id {
+                return Err(CurrentStateError::Invalid(
+                    "funding transaction identity mismatch",
+                ));
+            }
+            for (outpoint, expected) in
+                outputs.range(OutPoint::new(id, 0)..=OutPoint::new(id, u32::MAX))
+            {
+                if transaction.output.get(outpoint.vout as usize) != Some(expected) {
+                    return Err(CurrentStateError::Invalid("funding output mismatch"));
+                }
+            }
+            Ok::<_, CurrentStateError>((id, tx, transaction.total_size()))
+        })
+        .buffer_unordered(parallel_requests);
+    futures_util::pin_mut!(results);
+    while let Some((id, tx, size)) = results.try_next().await? {
+        let capacity = serialized_bytes
+            .checked_add(size)
+            .zip(funding_tx_retained_bytes(&tx).and_then(|size| retained_bytes.checked_add(size)))
+            .zip(output_count.checked_add(tx.vout.len()));
+        let Some(((next_serialized, next_retained), next_outputs)) = capacity else {
+            return Ok(None);
+        };
+        if next_serialized > limits.serialized_bytes
+            || next_retained > limits.retained_bytes
+            || next_outputs > limits.outputs
+        {
+            // Returning drops the partial map AND every in-flight future before
+            // the caller starts legacy reads. Backend/validation errors above
+            // remain errors and never trigger this capacity-only fallback.
+            return Ok(None);
+        }
+        serialized_bytes = next_serialized;
+        retained_bytes = next_retained;
+        output_count = next_outputs;
+        txs.insert(id, tx);
+    }
+    let ids = txids.iter().copied().collect::<Vec<_>>();
+    let mut statuses = HashMap::new();
+    // Keep the qualified eight-ID request width and 1MiB response bound. A
+    // wider public URL needs independent edge/provider qualification.
+    for ids in ids.chunks(8) {
+        let batch = client.get_outspends_batch(ids).await?;
+        for (id, statuses_for_tx) in ids.iter().zip(batch) {
+            let tx = txs
+                .get(id)
+                .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;
+            if statuses_for_tx.len() != tx.vout.len() {
+                return Err(CurrentStateError::Invalid("incomplete outspend coverage"));
+            }
+            for (index, status) in statuses_for_tx.into_iter().enumerate() {
+                if status.spent != status.txid.is_some()
+                    || status.spent != status.vin.is_some()
+                    || status.spent != status.status.is_some()
+                {
+                    return Err(CurrentStateError::Invalid("inconsistent outspend status"));
+                }
+                statuses.insert((*id, index as u64), status);
+            }
+        }
+    }
+    Ok(Some(client.with_read_snapshot(txs, statuses)))
+}
+
 /// Current-state read policy for an explicitly qualified batch provider.
 /// The flag changes transport only, never address coverage or signing authority.
 pub async fn fetch_esplora_with_policy(
@@ -467,6 +604,27 @@ pub async fn fetch_esplora_with_policy(
     stop_gap: usize,
     parallel_requests: usize,
     batch_outspends: bool,
+) -> Result<CurrentStateUpdate, CurrentStateError> {
+    fetch_esplora_with_snapshot_limits(
+        client,
+        request,
+        known_active_scripts,
+        stop_gap,
+        parallel_requests,
+        batch_outspends,
+        FundingSnapshotLimits::DEFAULT,
+    )
+    .await
+}
+
+async fn fetch_esplora_with_snapshot_limits(
+    client: &esplora_client::AsyncClient<SyncSleeper>,
+    request: SyncRequestType,
+    known_active_scripts: &BTreeSet<ScriptBuf>,
+    stop_gap: usize,
+    parallel_requests: usize,
+    batch_outspends: bool,
+    limits: FundingSnapshotLimits,
 ) -> Result<CurrentStateUpdate, CurrentStateError> {
     if stop_gap == 0 || parallel_requests == 0 {
         return Err(CurrentStateError::Invalid("zero scan bound"));
@@ -576,73 +734,14 @@ pub async fn fetch_esplora_with_policy(
     }
     let funding_timing =
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::Funding);
-    let snapshot_client;
-    // A strict, per-operation snapshot feeds the existing BDK graph/anchor
-    // implementation. No mutable evidence survives this call. Large collections
-    // use the legacy path before any speculative reads, bounding extra memory.
-    let txids = outputs.keys().map(|op| op.txid).collect::<BTreeSet<_>>();
-    let funding_client = if batch_outspends && !txids.is_empty() && txids.len() <= 64 {
-        let mut txs = HashMap::new();
-        let mut bytes = 0usize;
-        let results = stream::iter(txids.iter().copied())
-            .map(|id| async move {
-                let tx = client
-                    .get_tx_info(&id)
-                    .await?
-                    .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;
-                if tx.txid != id || tx.to_tx().compute_txid() != id {
-                    return Err(CurrentStateError::Invalid(
-                        "funding transaction identity mismatch",
-                    ));
-                }
-                Ok::<_, CurrentStateError>((id, tx))
-            })
-            .buffer_unordered(parallel_requests);
-        futures_util::pin_mut!(results);
-        while let Some((id, tx)) = results.try_next().await? {
-            bytes = bytes
-                .checked_add(tx.to_tx().total_size())
-                .ok_or(CurrentStateError::Invalid("funding snapshot too large"))?;
-            if bytes > 16 * 1024 * 1024 {
-                return Err(CurrentStateError::Invalid("funding snapshot too large"));
-            }
-            txs.insert(id, tx);
-        }
-        for (outpoint, expected) in &outputs {
-            let tx = txs
-                .get(&outpoint.txid)
-                .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;
-            if tx.to_tx().output.get(outpoint.vout as usize) != Some(expected) {
-                return Err(CurrentStateError::Invalid("funding output mismatch"));
-            }
-        }
-        let ids = txids.iter().copied().collect::<Vec<_>>();
-        let mut statuses = HashMap::new();
-        for ids in ids.chunks(8) {
-            let batch = client.get_outspends_batch(ids).await?;
-            for (id, statuses_for_tx) in ids.iter().zip(batch) {
-                let tx = txs
-                    .get(id)
-                    .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;
-                if statuses_for_tx.len() != tx.vout.len() {
-                    return Err(CurrentStateError::Invalid("incomplete outspend coverage"));
-                }
-                for (index, status) in statuses_for_tx.into_iter().enumerate() {
-                    if status.spent != status.txid.is_some()
-                        || status.spent != status.vin.is_some()
-                        || status.spent != status.status.is_some()
-                    {
-                        return Err(CurrentStateError::Invalid("inconsistent outspend status"));
-                    }
-                    statuses.insert((*id, index as u64), status);
-                }
-            }
-        }
-        snapshot_client = client.with_read_snapshot(txs, statuses);
-        &snapshot_client
+    // This per-operation snapshot feeds the existing BDK graph/anchor logic.
+    // No mutable evidence survives the call or a capacity fallback.
+    let snapshot_client = if batch_outspends {
+        funding_snapshot(client, &outputs, parallel_requests, limits).await?
     } else {
-        client
+        None
     };
+    let funding_client = snapshot_client.as_ref().unwrap_or(client);
     let response = funding_client
         .sync(funding.build(), parallel_requests)
         .await

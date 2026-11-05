@@ -1483,3 +1483,241 @@ async fn primary_address_scope_scan_reads_only_child_zero_of_each_branch() {
         mock.assert_async().await;
     }
 }
+
+// Exercise the transport policy against the same independently constructed
+// funding outputs. Larger collections must not silently lose the batch path.
+#[tokio::test]
+async fn large_funding_collections_batch_with_identical_legacy_state() {
+    for count in [64, 65, 300] {
+        let batched = funding_collection(count, true, None).await;
+        let legacy = funding_collection(count, false, None).await;
+        assert_eq!(batched.outputs, legacy.outputs);
+        assert_eq!(batched.active_scripts, legacy.active_scripts);
+        let mut batch_wallet = wallet();
+        batch_wallet.apply_current_state(batched, None).unwrap();
+        let mut legacy_wallet = wallet();
+        legacy_wallet.apply_current_state(legacy, None).unwrap();
+        assert_eq!(
+            batch_wallet
+                .list_utxos()
+                .iter()
+                .map(|u| serde_json::to_string(u).unwrap())
+                .collect::<BTreeSet<_>>(),
+            legacy_wallet
+                .list_utxos()
+                .iter()
+                .map(|u| serde_json::to_string(u).unwrap())
+                .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(
+            batch_wallet.get_raw_balance(),
+            legacy_wallet.get_raw_balance()
+        );
+        assert_eq!(
+            batch_wallet.get_raw_balance().total().to_sat(),
+            count as u64 * 50_000
+        );
+        assert!(!batch_wallet.asset_state_is_current());
+    }
+}
+
+async fn funding_collection(
+    count: usize,
+    batch_enabled: bool,
+    limits: Option<crate::current_state::FundingSnapshotLimits>,
+) -> CurrentStateUpdate {
+    use crate::builder::{SyncRequestType, SyncSleeper};
+    use bitcoin::hashes::sha256;
+    use serde_json::json;
+    let wallet = wallet();
+    let mut transactions = (0..count)
+        .map(|index| {
+            let mut tx = funding(&wallet);
+            tx.input[0].previous_output.vout = index as u32;
+            tx
+        })
+        .collect::<Vec<_>>();
+    transactions.sort_by_key(Transaction::compute_txid);
+    let script = transactions[0].output[0].script_pubkey.clone();
+    let path = format!("/scripthash/{}", sha256::Hash::hash(script.as_bytes()));
+    let use_batch = batch_enabled && limits.is_none();
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    let mut mocks = vec![
+        server.mock("GET", "/blocks/tip/hash").with_body("07".repeat(32)).expect(2).create_async().await,
+        server.mock("GET", path.as_str()).with_body(json!({
+            "chain_stats":{"tx_count":count,"funded_txo_count":count * 2,"funded_txo_sum":count * 950_000,
+                "spent_txo_count":count,"spent_txo_sum":count * 900_000},
+            "mempool_stats":{"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,"spent_txo_count":0,"spent_txo_sum":0}
+        }).to_string()).expect(1).create_async().await,
+        server.mock("GET", format!("{path}/utxo").as_str()).with_body(json!(transactions.iter().map(|tx|
+            json!({"txid":tx.compute_txid(),"vout":0,"value":50000,"status":{"confirmed":false}})
+        ).collect::<Vec<_>>()).to_string()).expect(1).create_async().await,
+        server.mock("GET", mockito::Matcher::Regex("/scripthash/.*/txs.*".into())).expect(0).create_async().await,
+    ];
+    for tx in &transactions {
+        mocks.push(server.mock("GET", format!("/tx/{}", tx.compute_txid()).as_str()).with_body(json!({
+            "txid":tx.compute_txid(),"version":2,"locktime":0,
+            "vin":[{"txid":tx.input[0].previous_output.txid,"vout":tx.input[0].previous_output.vout,
+                "prevout":{"scriptpubkey":"","value":951_000},"scriptsig":"",
+                "sequence":tx.input[0].sequence.to_consensus_u32(),"is_coinbase":false}],
+            "vout":tx.output.iter().map(|out|json!({"scriptpubkey":out.script_pubkey.to_hex_string(),"value":out.value.to_sat()})).collect::<Vec<_>>(),
+            "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,"status":{"confirmed":false}
+        }).to_string()).expect_at_least(1).expect_at_most(if limits.is_some() {2} else {1}).create_async().await);
+        mocks.push(
+            server
+                .mock(
+                    "GET",
+                    format!("/tx/{}/outspend/0", tx.compute_txid()).as_str(),
+                )
+                .with_body(r#"{"spent":false}"#)
+                .expect(usize::from(!use_batch))
+                .create_async()
+                .await,
+        );
+    }
+    for group in transactions.chunks(8) {
+        let ids = group
+            .iter()
+            .map(|tx| tx.compute_txid().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        mocks.push(
+            server
+                .mock("GET", "/txs/outspends")
+                .match_query(mockito::Matcher::UrlEncoded("txids".into(), ids))
+                .with_body(
+                    json!(group
+                        .iter()
+                        .map(|_| json!([{"spent":false},{"spent":false}]))
+                        .collect::<Vec<_>>())
+                    .to_string(),
+                )
+                .expect(usize::from(use_batch))
+                .create_async()
+                .await,
+        );
+    }
+    let client = esplora_client::Builder::new(&server.url())
+        .max_retries(0)
+        .build_async_with_sleeper::<SyncSleeper>()
+        .unwrap();
+    let request = bdk_chain::spk_client::SyncRequest::builder_at(1000)
+        .spks_with_indexes([((KeychainKind::External, 0), script)])
+        .build();
+    let result = if let Some(limits) = limits {
+        crate::current_state::fetch_esplora_with_snapshot_limits(
+            &client,
+            SyncRequestType::Incremental(request),
+            &BTreeSet::new(),
+            5,
+            5,
+            batch_enabled,
+            limits,
+        )
+        .await
+    } else {
+        crate::current_state::fetch_esplora_with_policy(
+            &client,
+            SyncRequestType::Incremental(request),
+            &BTreeSet::new(),
+            5,
+            5,
+            batch_enabled,
+        )
+        .await
+    }
+    .unwrap();
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+    result
+}
+
+#[tokio::test]
+async fn funding_snapshot_capacity_falls_back_without_failing_wallet_sync() {
+    use crate::current_state::FundingSnapshotLimits;
+    for limits in [
+        FundingSnapshotLimits {
+            transactions: 1,
+            ..FundingSnapshotLimits::DEFAULT
+        },
+        FundingSnapshotLimits {
+            outputs: 1,
+            ..FundingSnapshotLimits::DEFAULT
+        },
+        // Two current outputs fit, but their two funding transactions have
+        // four total outputs; include spent siblings in the retention bound.
+        FundingSnapshotLimits {
+            outputs: 3,
+            ..FundingSnapshotLimits::DEFAULT
+        },
+        FundingSnapshotLimits {
+            serialized_bytes: 1,
+            ..FundingSnapshotLimits::DEFAULT
+        },
+        FundingSnapshotLimits {
+            retained_bytes: 1,
+            ..FundingSnapshotLimits::DEFAULT
+        },
+    ] {
+        let result = funding_collection(2, true, Some(limits)).await;
+        assert_eq!(result.outputs.len(), 2);
+        let mut wallet = wallet();
+        wallet.apply_current_state(result, None).unwrap();
+        assert_eq!(wallet.get_raw_balance().total().to_sat(), 100_000);
+        assert!(!wallet.asset_state_is_current());
+    }
+}
+
+#[tokio::test]
+async fn funding_capacity_fallback_never_hides_invalid_transaction_evidence() {
+    use crate::builder::SyncSleeper;
+    use crate::current_state::{funding_snapshot, FundingSnapshotLimits};
+    use serde_json::json;
+    let tx = funding(&wallet());
+    let id = tx.compute_txid();
+    for corrupt_identity in [false, true] {
+        let mut expected = tx.output[0].clone();
+        if !corrupt_identity {
+            expected.value = Amount::from_sat(50_001);
+        }
+        let outputs = BTreeMap::from([(OutPoint::new(id, 0), expected)]);
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let funding = server.mock("GET", format!("/tx/{id}").as_str()).with_body(json!({
+            "txid":id,"version":if corrupt_identity {3} else {2},"locktime":0,
+            "vin":[{"txid":tx.input[0].previous_output.txid,"vout":0,
+                "prevout":{"scriptpubkey":"","value":951_000},"scriptsig":"",
+                "sequence":tx.input[0].sequence.to_consensus_u32(),"is_coinbase":false}],
+            "vout":tx.output.iter().map(|out|json!({"scriptpubkey":out.script_pubkey.to_hex_string(),"value":out.value.to_sat()})).collect::<Vec<_>>(),
+            "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,"status":{"confirmed":false}
+        }).to_string()).expect(1).create_async().await;
+        let no_replay = server
+            .mock("GET", mockito::Matcher::Regex("outspend".into()))
+            .expect(0)
+            .create_async()
+            .await;
+        let client = esplora_client::Builder::new(&server.url())
+            .max_retries(0)
+            .build_async_with_sleeper::<SyncSleeper>()
+            .unwrap();
+        let error = funding_snapshot(
+            &client,
+            &outputs,
+            1,
+            FundingSnapshotLimits {
+                serialized_bytes: 1,
+                ..FundingSnapshotLimits::DEFAULT
+            },
+        )
+        .await
+        .unwrap_err();
+        let expected_error = if corrupt_identity {
+            "funding transaction identity mismatch"
+        } else {
+            "funding output mismatch"
+        };
+        assert!(error.to_string().contains(expected_error), "{error}");
+        funding.assert_async().await;
+        no_replay.assert_async().await;
+    }
+}
