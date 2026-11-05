@@ -117,6 +117,24 @@ pub struct RuneBalance {
     pub id: Option<String>,
 }
 
+/// Display-only holding metadata. An omitted `parent` is unknown; JSON null
+/// means a resolved rune has no parent inscription. This view never supplies
+/// mintability or outpoint classification to signing/protection logic.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuneBalanceDisplay {
+    /// The authoritative holding amount and identity.
+    #[serde(flatten)]
+    pub balance: RuneBalance,
+    /// Immutable parent icon metadata, when the wallet has resolved this rune.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Option<String>>,
+    /// Distinguish resolved absence from legacy display snapshots that used
+    /// null for unknown metadata as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_resolved: Option<bool>,
+}
+
 /// Rune metadata resolved from ord-compatible `/rune/<id-or-name>` responses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

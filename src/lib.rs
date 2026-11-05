@@ -2352,7 +2352,13 @@ impl ZincWasmWallet {
     pub fn get_rune_balances(&self) -> Result<JsValue, JsValue> {
         self.check_vitality()?;
         match self.inner.try_borrow() {
-            Ok(inner) => serde_wasm_bindgen::to_value(inner.rune_balances())
+            Ok(inner) => inner
+                .rune_balances_for_display()
+                .serialize(
+                    &serde_wasm_bindgen::Serializer::new()
+                        .serialize_maps_as_objects(true)
+                        .serialize_missing_as_null(true),
+                )
                 .map_err(|e| JsValue::from_str(&format!("Failed to serialize rune balances: {e}"))),
             Err(e) => Err(JsValue::from_str(&format!(
                 "Wallet busy (get_rune_balances): {e}"
@@ -5290,6 +5296,7 @@ pub mod tests;
 #[cfg(all(test, target_arch = "wasm32"))]
 pub mod tests {
     pub mod policy_refusals;
+    pub mod rune_display_wasm;
     pub mod rune_transfer;
     pub mod scoped_signing;
     pub mod v3_funding;

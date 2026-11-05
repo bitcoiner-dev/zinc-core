@@ -2315,6 +2315,31 @@ impl ZincWallet {
         &self.rune_balances
     }
 
+    /// Join immutable icon metadata onto the display holdings without another
+    /// backend read. Dynamic rune facts are still fetched by every Ord scan.
+    #[must_use]
+    pub fn rune_balances_for_display(&self) -> Vec<crate::ordinals::types::RuneBalanceDisplay> {
+        self.rune_balances
+            .iter()
+            .map(|balance| {
+                let info = match &balance.id {
+                    Some(id) => self.rune_info_cache.get(id),
+                    None => self.rune_info_cache.values().find(|info| {
+                        info.spaced_rune
+                            .chars()
+                            .filter(|c| *c != '•')
+                            .eq(balance.rune.chars().filter(|c| *c != '•'))
+                    }),
+                };
+                crate::ordinals::types::RuneBalanceDisplay {
+                    balance: balance.clone(),
+                    parent: info.map(|info| info.parent.clone()),
+                    parent_resolved: info.map(|_| true),
+                }
+            })
+            .collect()
+    }
+
     /// Return the current account generation counter.
     #[must_use]
     pub fn account_generation(&self) -> u64 {
