@@ -512,6 +512,7 @@ fn funding_tx_retained_bytes(tx: &esplora_client::Tx) -> Option<usize> {
 async fn funding_snapshot(
     client: &esplora_client::AsyncClient<SyncSleeper>,
     outputs: &BTreeMap<OutPoint, TxOut>,
+    funding_statuses: &HashMap<bitcoin::Txid, esplora_client::TxStatus>,
     parallel_requests: usize,
     limits: FundingSnapshotLimits,
 ) -> Result<Option<esplora_client::AsyncClient<SyncSleeper>>, CurrentStateError> {
@@ -519,30 +520,38 @@ async fn funding_snapshot(
     if txids.is_empty() || txids.len() > limits.transactions || outputs.len() > limits.outputs {
         return Ok(None);
     }
+    let body_client = client.for_funding_bodies();
     let mut txs = HashMap::new();
     let mut serialized_bytes = 0usize;
     let mut retained_bytes = 0usize;
     let mut output_count = 0usize;
     let results = stream::iter(txids.iter().copied())
-        .map(|id| async move {
-            let tx = client
-                .get_tx_info(&id)
-                .await?
-                .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;
-            let transaction = tx.to_tx();
-            if tx.txid != id || transaction.compute_txid() != id {
-                return Err(CurrentStateError::Invalid(
-                    "funding transaction identity mismatch",
-                ));
-            }
-            for (outpoint, expected) in
-                outputs.range(OutPoint::new(id, 0)..=OutPoint::new(id, u32::MAX))
-            {
-                if transaction.output.get(outpoint.vout as usize) != Some(expected) {
-                    return Err(CurrentStateError::Invalid("funding output mismatch"));
+        .map(|id| {
+            let body_client = &body_client;
+            async move {
+                let mut tx = body_client
+                    .get_tx_info(&id)
+                    .await?
+                    .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;
+                let transaction = tx.to_tx();
+                if tx.txid != id || transaction.compute_txid() != id {
+                    return Err(CurrentStateError::Invalid(
+                        "funding transaction identity mismatch",
+                    ));
                 }
+                for (outpoint, expected) in
+                    outputs.range(OutPoint::new(id, 0)..=OutPoint::new(id, u32::MAX))
+                {
+                    if transaction.output.get(outpoint.vout as usize) != Some(expected) {
+                        return Err(CurrentStateError::Invalid("funding output mismatch"));
+                    }
+                }
+                tx.status = funding_statuses
+                    .get(&id)
+                    .ok_or(CurrentStateError::Invalid("missing funding status"))?
+                    .clone();
+                Ok::<_, CurrentStateError>((id, tx, transaction.total_size()))
             }
-            Ok::<_, CurrentStateError>((id, tx, transaction.total_size()))
         })
         .buffer_unordered(parallel_requests);
     futures_util::pin_mut!(results);
@@ -701,6 +710,7 @@ async fn fetch_esplora_with_snapshot_limits(
     }
     coverage_timing.finish();
     let mut outputs = BTreeMap::new();
+    let mut funding_statuses = HashMap::new();
     let mut active_scripts = BTreeSet::new();
     for read in reads {
         if read.active {
@@ -708,6 +718,25 @@ async fn fetch_esplora_with_snapshot_limits(
         }
         let mut script_outpoints = BTreeSet::new();
         for output in read.outputs {
+            // Unlike transaction bytes, confirmation state is mutable. Capture
+            // it from this operation's fresh UTXO read, never cached /tx JSON.
+            let status = esplora_client::TxStatus {
+                confirmed: output.status.confirmed,
+                block_height: output.status.block_height,
+                block_hash: output.status.block_hash,
+                block_time: output.status.block_time,
+            };
+            if status.confirmed != status.block_height.is_some()
+                || status.confirmed != status.block_hash.is_some()
+                || status.confirmed != status.block_time.is_some()
+            {
+                return Err(CurrentStateError::Invalid("incomplete funding status"));
+            }
+            if let Some(previous) = funding_statuses.insert(output.txid, status.clone()) {
+                if previous != status {
+                    return Err(CurrentStateError::Invalid("conflicting funding status"));
+                }
+            }
             let outpoint = OutPoint::new(output.txid, output.vout);
             if !script_outpoints.insert(outpoint) {
                 return Err(CurrentStateError::Invalid("duplicate outpoint"));
@@ -737,7 +766,14 @@ async fn fetch_esplora_with_snapshot_limits(
     // This per-operation snapshot feeds the existing BDK graph/anchor logic.
     // No mutable evidence survives the call or a capacity fallback.
     let snapshot_client = if batch_outspends {
-        funding_snapshot(client, &outputs, parallel_requests, limits).await?
+        funding_snapshot(
+            client,
+            &outputs,
+            &funding_statuses,
+            parallel_requests,
+            limits,
+        )
+        .await?
     } else {
         None
     };

@@ -883,6 +883,215 @@ async fn bounded_outspend_batches_preserve_funding_and_reject_incomplete_evidenc
 }
 
 #[tokio::test]
+async fn cached_funding_body_uses_fresh_utxo_confirmation_evidence() {
+    use crate::builder::SyncRequestType;
+    use bitcoin::hashes::sha256;
+    use serde_json::json;
+    let pending = json!({"confirmed":false});
+    let old =
+        json!({"confirmed":true,"block_height":100,"block_hash":"01".repeat(32),"block_time":1000});
+    let new =
+        json!({"confirmed":true,"block_height":200,"block_hash":"02".repeat(32),"block_time":2000});
+    // Confirmation, a deep reorg to a different anchor, and removal from the
+    // confirmed chain must all override even a long-lived HTTP-cache response.
+    for (cached, fresh, wrong_body, wrong_id) in [
+        (&pending, &new, false, false),
+        (&old, &new, false, false),
+        (&old, &pending, false, false),
+        (&old, &new, true, false),
+        (&old, &new, false, true),
+    ] {
+        let wallet = wallet();
+        let tx = funding(&wallet);
+        let invalid = wrong_body || wrong_id;
+        let mut encoded_outputs = tx.output.iter().map(|o|json!({"scriptpubkey":o.script_pubkey.to_hex_string(),"value":o.value.to_sat()})).collect::<Vec<_>>();
+        if wrong_body {
+            encoded_outputs[0]["value"] = json!(1);
+        }
+        let reported_id = if wrong_id {
+            bitcoin::Txid::from_byte_array([99; 32])
+        } else {
+            tx.compute_txid()
+        };
+        let script = tx.output[0].script_pubkey.clone();
+        let path = format!("/scripthash/{}", sha256::Hash::hash(script.as_bytes()));
+        let mut server = mockito::Server::new_async().await;
+        let mocks = vec![
+            server.mock("GET", "/blocks/tip/hash")
+                .match_header("cache-control", "no-cache")
+                .with_body("07".repeat(32)).expect(if invalid {1} else {2}).create_async().await,
+            server.mock("GET", path.as_str())
+                .match_header("cache-control", "no-cache, no-store")
+                .with_body(json!({
+                    "chain_stats":{"tx_count":1,"funded_txo_count":2,"funded_txo_sum":950000,"spent_txo_count":1,"spent_txo_sum":900000},
+                    "mempool_stats":{"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,"spent_txo_count":0,"spent_txo_sum":0}
+                }).to_string()).expect(1).create_async().await,
+            server.mock("GET", format!("{path}/utxo").as_str())
+                .match_header("cache-control", "no-cache")
+                .with_body(json!([{"txid":tx.compute_txid(),"vout":0,"value":50000,"status":fresh}]).to_string())
+                .expect(1).create_async().await,
+            server.mock("GET", format!("/tx/{}",tx.compute_txid()).as_str())
+                .match_header("cache-control", mockito::Matcher::Missing)
+                .with_header("cache-control", "public, max-age=157784630")
+                .with_body(json!({
+                    "txid":reported_id,"version":2,"locktime":0,
+                    "vin":[{"txid":tx.input[0].previous_output.txid,"vout":0,"prevout":{"scriptpubkey":"","value":951000},
+                        "scriptsig":"","sequence":tx.input[0].sequence.to_consensus_u32(),"is_coinbase":false}],
+                    "vout":encoded_outputs,
+                    "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,"status":cached
+                }).to_string()).expect(1).create_async().await,
+            server.mock("GET", "/txs/outspends")
+                .match_query(mockito::Matcher::UrlEncoded("txids".into(), tx.compute_txid().to_string()))
+                .match_header("cache-control", "no-cache, no-store")
+                .with_body(r#"[[{"spent":false},{"spent":false}]]"#).expect(usize::from(!invalid)).create_async().await,
+            // Cached status must not cause an extra per-transaction status read.
+            server.mock("GET", format!("/tx/{}/status",tx.compute_txid()).as_str())
+                .expect(0).create_async().await,
+        ];
+        let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
+        let request = bdk_chain::spk_client::SyncRequest::builder_at(3000)
+            .spks_with_indexes([((KeychainKind::External, 0), script)])
+            .build();
+        let result = crate::current_state::fetch_esplora_with_policy(
+            &client,
+            SyncRequestType::Incremental(request),
+            &BTreeSet::new(),
+            5,
+            5,
+            true,
+        )
+        .await;
+        if invalid {
+            assert!(matches!(
+                result,
+                Err(crate::current_state::CurrentStateError::Invalid(
+                    "funding transaction identity mismatch"
+                ))
+            ));
+            for mock in mocks {
+                mock.assert_async().await;
+            }
+            continue;
+        }
+        let result = result.unwrap();
+        assert_eq!(result.outputs.len(), 1);
+        let anchors = &result.update.tx_update.anchors;
+        if fresh["confirmed"] == true {
+            assert_eq!(anchors.len(), 1);
+            let (anchor, id) = anchors.first().unwrap();
+            assert_eq!(*id, tx.compute_txid());
+            assert_eq!(anchor.block_id.height, 200);
+            assert_eq!(anchor.block_id.hash, BlockHash::from_byte_array([2; 32]));
+            assert_eq!(anchor.confirmation_time, 2000);
+        } else {
+            assert!(anchors.is_empty());
+            assert!(result
+                .update
+                .tx_update
+                .seen_ats
+                .contains(&(tx.compute_txid(), 3000)));
+        }
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn funding_body_cache_preserves_proxy_auth_and_opaque_transport() {
+    use crate::builder::SyncSleeper;
+    use serde_json::json;
+    let tx = funding(&wallet());
+    let body = json!({
+        "txid":tx.compute_txid(),"version":2,"locktime":0,
+        "vin":[{"txid":tx.input[0].previous_output.txid,"vout":0,
+            "prevout":{"scriptpubkey":"","value":951000},"scriptsig":"",
+            "sequence":tx.input[0].sequence.to_consensus_u32(),"is_coinbase":false}],
+        "vout":tx.output.iter().map(|o|json!({"scriptpubkey":o.script_pubkey.to_hex_string(),"value":o.value.to_sat()})).collect::<Vec<_>>(),
+        "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,"status":{"confirmed":false}
+    }).to_string();
+    let mut proxy = mockito::Server::new_async().await;
+    let request = proxy
+        .mock("GET", mockito::Matcher::Any)
+        .match_header("authorization", "Bearer disposable-test-credential")
+        .match_header("cache-control", mockito::Matcher::Missing)
+        .with_body(&body)
+        .expect(1)
+        .create_async()
+        .await;
+    // This origin cannot resolve. Success therefore proves that the explicit
+    // proxy, not a newly invented direct connection, handled the funding read.
+    let client = esplora_client::Builder::new("http://zinc-funding.invalid")
+        .proxy(&proxy.url())
+        .header("authorization", "Bearer disposable-test-credential")
+        .header("Cache-Control", "no-cache")
+        .timeout(2)
+        .max_retries(6)
+        .build_async_with_sleeper::<SyncSleeper>()
+        .unwrap();
+    let loaded = client
+        .for_funding_bodies()
+        .get_tx_info(&tx.compute_txid())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.to_tx(), tx);
+    request.assert_async().await;
+
+    let mut server = mockito::Server::new_async().await;
+    let request = server
+        .mock("GET", format!("/tx/{}", tx.compute_txid()).as_str())
+        .match_header("authorization", "Bearer disposable-test-credential")
+        .match_header("cache-control", "no-cache")
+        .with_body(&body)
+        .expect(1)
+        .create_async()
+        .await;
+    let no_store = server
+        .mock("GET", format!("/tx/{}", tx.compute_txid()).as_str())
+        .match_header("cache-control", "no-store")
+        .with_body(&body)
+        .expect(1)
+        .create_async()
+        .await;
+    let client = esplora_client::Builder::new(&server.url())
+        .header("cache-control", "no-store")
+        .build_async_with_sleeper::<SyncSleeper>()
+        .unwrap();
+    client
+        .for_funding_bodies()
+        .get_tx_info(&tx.compute_txid())
+        .await
+        .unwrap()
+        .unwrap();
+    no_store.assert_async().await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        "Bearer disposable-test-credential".parse().unwrap(),
+    );
+    headers.insert("cache-control", "no-cache".parse().unwrap());
+    let opaque = esplora_client::AsyncClient::<SyncSleeper>::from_client(
+        server.url(),
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(
+        opaque
+            .for_funding_bodies()
+            .get_tx_info(&tx.compute_txid())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_tx(),
+        tx
+    );
+    request.assert_async().await;
+}
+
+#[tokio::test]
 async fn unknown_script_negative_proof_requires_complete_fresh_statistics() {
     use crate::builder::{SyncRequestType, SyncSleeper};
     use bitcoin::hashes::sha256;
@@ -1703,6 +1912,7 @@ async fn funding_capacity_fallback_never_hides_invalid_transaction_evidence() {
         let error = funding_snapshot(
             &client,
             &outputs,
+            &std::collections::HashMap::new(),
             1,
             FundingSnapshotLimits {
                 serialized_bytes: 1,

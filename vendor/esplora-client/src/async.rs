@@ -44,6 +44,9 @@ pub struct AsyncClient<S = DefaultSleeper> {
     url: String,
     /// The inner [`reqwest::Client`] to make HTTP requests.
     client: Client,
+    // Built from the same transport policy, differing only in Cache-Control.
+    // Opaque from_client transports deliberately have no cacheable companion.
+    funding_body_client: Option<Client>,
     /// Number of times to retry a request
     max_retries: usize,
     // Read evidence is owned by one current-state operation, never a durable cache.
@@ -55,33 +58,41 @@ pub struct AsyncClient<S = DefaultSleeper> {
 impl<S: Sleeper> AsyncClient<S> {
     /// Build an [`AsyncClient`] from a [`Builder`].
     pub fn from_builder(builder: Builder) -> Result<Self, Error> {
-        let mut client_builder = Client::builder();
-
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(proxy) = &builder.proxy {
-            client_builder = client_builder.proxy(reqwest::Proxy::all(proxy)?);
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(timeout) = builder.timeout {
-            client_builder = client_builder.timeout(core::time::Duration::from_secs(timeout));
-        }
-
-        if !builder.headers.is_empty() {
+        let build_client = |cacheable_body: bool| -> Result<Client, Error> {
+            let mut client_builder = Client::builder();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(proxy) = &builder.proxy {
+                client_builder = client_builder.proxy(reqwest::Proxy::all(proxy)?);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(timeout) = builder.timeout {
+                client_builder = client_builder.timeout(core::time::Duration::from_secs(timeout));
+            }
             let mut headers = header::HeaderMap::new();
-            for (k, v) in builder.headers {
+            for (k, v) in &builder.headers {
+                if cacheable_body
+                    && k.eq_ignore_ascii_case("cache-control")
+                    && v.trim().eq_ignore_ascii_case("no-cache")
+                {
+                    continue;
+                }
                 let header_name = header::HeaderName::from_lowercase(k.to_lowercase().as_bytes())
-                    .map_err(|_| Error::InvalidHttpHeaderName(k))?;
-                let header_value = header::HeaderValue::from_str(&v)
-                    .map_err(|_| Error::InvalidHttpHeaderValue(v))?;
+                    .map_err(|_| Error::InvalidHttpHeaderName(k.clone()))?;
+                let header_value = header::HeaderValue::from_str(v)
+                    .map_err(|_| Error::InvalidHttpHeaderValue(v.clone()))?;
                 headers.insert(header_name, header_value);
             }
-            client_builder = client_builder.default_headers(headers);
-        }
-
+            client_builder
+                .default_headers(headers)
+                .build()
+                .map_err(Error::Reqwest)
+        };
+        let client = build_client(false)?;
+        let funding_body_client = Some(build_client(true)?);
         Ok(AsyncClient {
             url: builder.base_url,
-            client: client_builder.build()?,
+            client,
+            funding_body_client,
             max_retries: builder.max_retries,
             read_snapshot: None,
             marker: PhantomData,
@@ -93,6 +104,7 @@ impl<S: Sleeper> AsyncClient<S> {
         AsyncClient {
             url,
             client,
+            funding_body_client: None,
             max_retries: crate::DEFAULT_MAX_RETRIES,
             read_snapshot: None,
             marker: PhantomData,
@@ -408,6 +420,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let once = Self {
             url: self.url.clone(),
             client: self.client.clone(),
+            funding_body_client: self.funding_body_client.clone(),
             max_retries: 0,
             read_snapshot: None,
             marker: PhantomData,
@@ -441,6 +454,24 @@ impl<S: Sleeper> AsyncClient<S> {
             return Err(Error::InvalidResponse);
         }
         Ok(result)
+    }
+
+    /// A single-attempt companion for immutable funding transaction bodies only.
+    /// Keeps proxy, timeout and authentication settings. If constructed from an
+    /// opaque Reqwest client, preserve it unchanged instead of guessing its
+    /// transport policy. Mutable routes must use the original client.
+    pub fn for_funding_bodies(&self) -> Self
+    where
+        S: Clone,
+    {
+        let mut companion = self.clone();
+        companion.client = self
+            .funding_body_client
+            .clone()
+            .unwrap_or_else(|| self.client.clone());
+        companion.max_retries = 0;
+        companion.read_snapshot = None;
+        companion
     }
 
     /// Supply fresh read evidence to BDK for this operation alone. This clone
