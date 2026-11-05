@@ -97,6 +97,8 @@ pub mod ordinals;
 pub mod psbt_batch;
 mod public_account_keys;
 pub mod purchase;
+/// Restore-only group activity lookup, separate from every other chain read.
+pub mod restore_batch;
 mod review_authority;
 pub mod review_facts;
 pub mod sale;
@@ -3305,6 +3307,169 @@ impl ZincWasmWallet {
                 version: ACCOUNT_DISCOVERY_SCHEMA_V1,
                 active_accounts,
                 scanned_accounts,
+                complete,
+                stop_reason,
+            })
+            .map_err(|e| JsValue::from(e.to_string()))
+        }))
+    }
+
+    /// Restore-only batched scan for the wallet search. It shares no state with
+    /// `discoverImportPath`, keeps that method's response and progress contract,
+    /// and answers each account with one group lookup instead of per-address
+    /// stats, so address history length cannot slow or stall the search.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = discoverRestorePathBatched)]
+    pub fn discover_restore_path_batched(
+        &self,
+        branch_str: &str,
+        esplora_url: String,
+        account_gap_limit: u32,
+        address_scan_depth: u32,
+        timeout_ms: u32,
+        scope_str: &str,
+        on_progress: Option<js_sys::Function>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        if !restore_batch::restore_batch_lookup_supported(&esplora_url) {
+            return Err(JsValue::from_str(
+                "Batched restore lookup is not available for this backend",
+            ));
+        }
+        let branch = match branch_str {
+            "both" => ImportDiscoveryBranch::Both,
+            "taproot" => ImportDiscoveryBranch::Taproot,
+            "payment" => ImportDiscoveryBranch::Payment,
+            _ => return Err(JsValue::from_str("Invalid import discovery branch")),
+        };
+        let scope = restore_batch::RestoreActivityScope::parse(scope_str)
+            .ok_or_else(|| JsValue::from_str("Invalid restore lookup scope"))?;
+        let mnemonic = crate::keys::ZincMnemonic::parse(self.seed_phrase()?)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let seed = crate::builder::Seed64::from_array(*mnemonic.to_seed(""));
+        let state = self.state_snapshot();
+        let network = state.network;
+        let wallet_scheme = state.scheme;
+        let derivation_mode = state.derivation_mode;
+        let payment_address_type = state.payment_address_type;
+        const MAX_ACCOUNTS: u32 = 100;
+        const MAX_GAP_LIMIT: u32 = 100;
+        const MAX_ADDRESS_SCAN_DEPTH: u32 = 150;
+        const MAX_TIMEOUT_MS: u32 = 300_000;
+        let account_gap_limit = account_gap_limit.clamp(1, MAX_GAP_LIMIT);
+        let scan_depth = if derivation_mode == DerivationMode::Index {
+            1
+        } else {
+            address_scan_depth.clamp(1, MAX_ADDRESS_SCAN_DEPTH)
+        };
+        let deadline_ms = js_sys::Date::now() + f64::from(timeout_ms.clamp(1, MAX_TIMEOUT_MS));
+        let inner = self.inner.clone();
+        let generation = inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (discoverRestorePathBatched)"))?
+            .account_generation();
+
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let client = reqwest::Client::new();
+            let mut active_accounts = Vec::new();
+            let mut current_gap = 0;
+            let mut account_index: u32 = 0;
+            let mut stop_reason = ImportPathDiscoveryStopReasonV1::MaxAccounts;
+            let publish = |event: serde_json::Value| -> Result<(), JsValue> {
+                if inner
+                    .try_borrow()
+                    .map_err(|_| JsValue::from_str("Recovery wallet busy"))?
+                    .account_generation()
+                    != generation
+                {
+                    return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                }
+                if let Some(callback) = &on_progress {
+                    callback.call1(&JsValue::NULL, &serde_wasm_bindgen::to_value(&event)?)?;
+                }
+                Ok(())
+            };
+            while account_index < MAX_ACCOUNTS {
+                if current_gap >= account_gap_limit {
+                    stop_reason = ImportPathDiscoveryStopReasonV1::GapLimit;
+                    break;
+                }
+                let remaining_ms = deadline_ms - js_sys::Date::now();
+                if remaining_ms <= 0.0 {
+                    stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
+                    break;
+                }
+                let wallet = WalletBuilder::from_seed(network, seed.clone())
+                    .with_scheme(wallet_scheme)
+                    .with_derivation_mode(derivation_mode)
+                    .with_payment_address_type(payment_address_type)
+                    .with_account_index(account_index)
+                    .build()
+                    .map_err(|e| JsValue::from_str(&e))?;
+                let ordinals_address = wallet.peek_taproot_address(0).to_string();
+                let payment_address = wallet
+                    .peek_payment_address(0)
+                    .map(|address| address.to_string())
+                    .unwrap_or_else(|| ordinals_address.clone());
+                publish(serde_json::json!({
+                    "version": 1, "kind": "identity", "index": account_index,
+                    "paymentAddress": payment_address, "ordinalsAddress": ordinals_address,
+                }))?;
+                let mut addresses = Vec::new();
+                for address_index in 0..scan_depth {
+                    if matches!(
+                        branch,
+                        ImportDiscoveryBranch::Taproot | ImportDiscoveryBranch::Both
+                    ) {
+                        addresses.push(wallet.peek_taproot_address(address_index).to_string());
+                    }
+                    if matches!(
+                        branch,
+                        ImportDiscoveryBranch::Payment | ImportDiscoveryBranch::Both
+                    ) && wallet_scheme == AddressScheme::Dual
+                    {
+                        if let Some(address) = wallet.peek_payment_address(address_index) {
+                            addresses.push(address.to_string());
+                        }
+                    }
+                }
+                let timeout = restore_batch::RESTORE_BATCH_REQUEST_TIMEOUT
+                    .min(web_time::Duration::from_millis(remaining_ms.ceil() as u64));
+                let active = restore_batch::restore_group_has_activity(
+                    &client,
+                    &esplora_url,
+                    &addresses,
+                    scope,
+                    timeout,
+                )
+                .await
+                .map_err(|failure| backend_failure_to_js(&failure))?;
+                if active {
+                    // A group answer does not identify the address, and the
+                    // search only needs to know that the account was used.
+                    active_accounts.push(ImportPathAccountHit {
+                        index: account_index,
+                        first_active_address_index: 0,
+                    });
+                    current_gap = 0;
+                } else {
+                    current_gap += 1;
+                }
+                publish(serde_json::json!({
+                    "version": 1, "kind": "coverage", "scannedThrough": account_index,
+                    "trailingInactive": current_gap, "requiredGap": account_gap_limit,
+                    "complete": current_gap >= account_gap_limit,
+                }))?;
+                account_index += 1;
+            }
+            if current_gap >= account_gap_limit {
+                stop_reason = ImportPathDiscoveryStopReasonV1::GapLimit;
+            }
+            let complete = matches!(stop_reason, ImportPathDiscoveryStopReasonV1::GapLimit);
+            serde_wasm_bindgen::to_value(&ImportPathDiscoveryResponse {
+                version: ACCOUNT_DISCOVERY_SCHEMA_V1,
+                active_accounts,
+                scanned_accounts: account_index,
                 complete,
                 stop_reason,
             })

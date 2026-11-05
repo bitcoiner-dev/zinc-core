@@ -6,6 +6,9 @@
   bounded reads, authenticated roots and conservative witness/rune restrictions.
   Remove the host-authored clean-anchor range API; see `CPFP.md`.
 - Make proof-model witness alternatives and mutation controls affect pass/fail.
+- Add a separate restore-only `discoverRestorePathBatched` WASM export and
+  `restore_batch` group lookup for reviewed hosted `mempool/electrs` backends.
+  `discoverImportPath`, pacing and other chain reads are unchanged.
 
 All notable changes to this project will be documented in this file.
 
