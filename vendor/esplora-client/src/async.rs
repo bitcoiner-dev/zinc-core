@@ -47,6 +47,10 @@ pub struct AsyncClient<S = DefaultSleeper> {
     // Built from the same transport policy, differing only in Cache-Control.
     // Opaque from_client transports deliberately have no cacheable companion.
     funding_body_client: Option<Client>,
+    // Provenance, not URL inference: rebuilding requests is forbidden for
+    // opaque/custom proxy/auth/cache transports. Only ordinary URL clients
+    // can participate in the optional periodic display probe.
+    default_transport: bool,
     /// Number of times to retry a request
     max_retries: usize,
     // Read evidence is owned by one current-state operation, never a durable cache.
@@ -87,12 +91,21 @@ impl<S: Sleeper> AsyncClient<S> {
                 .build()
                 .map_err(Error::Reqwest)
         };
+        let default_transport = builder.proxy.is_none()
+            && builder.timeout.is_none_or(|timeout| timeout == 20)
+            && builder.headers.iter().all(|(key, value)| {
+                key.eq_ignore_ascii_case("cache-control")
+                    && value.trim().eq_ignore_ascii_case("no-cache")
+            })
+            && reqwest::Url::parse(&builder.base_url)
+                .is_ok_and(|url| url.username().is_empty() && url.password().is_none());
         let client = build_client(false)?;
         let funding_body_client = Some(build_client(true)?);
         Ok(AsyncClient {
             url: builder.base_url,
             client,
             funding_body_client,
+            default_transport,
             max_retries: builder.max_retries,
             read_snapshot: None,
             marker: PhantomData,
@@ -105,6 +118,7 @@ impl<S: Sleeper> AsyncClient<S> {
             url,
             client,
             funding_body_client: None,
+            default_transport: false,
             max_retries: crate::DEFAULT_MAX_RETRIES,
             read_snapshot: None,
             marker: PhantomData,
@@ -421,6 +435,7 @@ impl<S: Sleeper> AsyncClient<S> {
             url: self.url.clone(),
             client: self.client.clone(),
             funding_body_client: self.funding_body_client.clone(),
+            default_transport: self.default_transport,
             max_retries: 0,
             read_snapshot: None,
             marker: PhantomData,
@@ -454,6 +469,13 @@ impl<S: Sleeper> AsyncClient<S> {
             return Err(Error::InvalidResponse);
         }
         Ok(result)
+    }
+
+    /// Whether this client's builder provenance permits the optional probe to
+    /// recreate ordinary URL transport. False for opaque clients or custom
+    /// proxy, authentication, cache, header or timeout policy.
+    pub fn supports_default_transport(&self) -> bool {
+        self.default_transport
     }
 
     /// A single-attempt companion for immutable funding transaction bodies only.

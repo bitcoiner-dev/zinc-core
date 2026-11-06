@@ -51,6 +51,7 @@ fn update(wallet: &ZincWallet, tx: &Transaction, include: &[u32]) -> CurrentStat
         },
     );
     CurrentStateUpdate {
+        esplora_provider: None,
         update: bdk_wallet::Update {
             chain: Some(wallet.vault_wallet.latest_checkpoint().insert(block)),
             tx_update: graph.into(),

@@ -27,6 +27,9 @@ pub struct CurrentStateSnapshot {
 }
 
 impl CurrentStateSnapshot {
+    pub(crate) fn outputs(&self) -> &BTreeMap<OutPoint, TxOut> {
+        &self.outputs
+    }
     pub(crate) fn active_scripts(&self) -> &BTreeSet<ScriptBuf> {
         &self.active_scripts
     }
@@ -146,6 +149,13 @@ impl ZincWallet {
                 return Err("Wallet roles were read at different chain tips".into());
             }
         }
+        // Provider provenance only controls optimization eligibility. Existing
+        // coherent full reads from different/custom role transports remain valid.
+        let provider = vault.esplora_provider.clone().filter(|provider| {
+            payment
+                .as_ref()
+                .is_none_or(|payment| payment.esplora_provider.as_ref() == Some(provider))
+        });
         let mut outputs = vault.outputs;
         let mut active_scripts = self
             .current_state
@@ -232,6 +242,7 @@ impl ZincWallet {
             return Err("Current outputs disagree with canonical wallet state".into());
         }
         self.mark_current_scripts_used();
+        self.idle_refresh.base_applied(provider);
         timing.finish();
         Ok(events)
     }
@@ -240,6 +251,7 @@ impl ZincWallet {
 /// A complete keychain read. Transport adapters must finish the entire request
 /// before constructing this; failed/partial reads must not become empty sets.
 pub struct CurrentStateUpdate {
+    pub(crate) esplora_provider: Option<String>,
     pub(crate) update: bdk_wallet::Update,
     pub(crate) outputs: BTreeMap<OutPoint, TxOut>,
     pub(crate) active_scripts: BTreeSet<ScriptBuf>,
@@ -266,6 +278,7 @@ impl CurrentStateUpdate {
             }
         }
         Ok(Self {
+            esplora_provider: None,
             update,
             outputs,
             active_scripts,
@@ -813,6 +826,9 @@ async fn fetch_esplora_with_snapshot_limits(
     let mut update: bdk_wallet::Update = response.into();
     update.last_active_indices = last_active_indices;
     Ok(CurrentStateUpdate {
+        esplora_provider: client
+            .supports_default_transport()
+            .then(|| client.url().trim_end_matches('/').to_owned()),
         update,
         outputs,
         active_scripts,

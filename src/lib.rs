@@ -70,6 +70,8 @@ pub mod external_signing;
 pub mod generic_offer;
 /// Transaction history models and wallet history helpers.
 pub mod history;
+/// Conservative session-only periodic refresh observations.
+pub mod idle_refresh;
 pub mod keys;
 /// Derivation-layout descriptions for multi-layout discovery.
 pub mod layout;
@@ -1462,6 +1464,60 @@ pub struct ZincWasmWallet {
 
 #[wasm_bindgen]
 impl ZincWasmWallet {
+    /// Probe only an eligible periodic display refresh; uncertainty requires the existing full path.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = probeIdleRefresh)]
+    pub fn probe_idle_refresh_for_host(
+        &self,
+        esplora_url: String,
+        ord_url: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let capture = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy preparing idle refresh"))?
+            .capture_idle_refresh(&esplora_url, &ord_url);
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let Some(capture) = capture else {
+                return Ok(JsValue::FALSE);
+            };
+            let observed = match reads.run(capture.fetch()).await {
+                Ok(observed) => observed,
+                Err(_) => return Ok(JsValue::FALSE),
+            };
+            let unchanged = inner
+                .try_borrow_mut()
+                .map(|mut wallet| wallet.apply_idle_refresh_observation(observed))
+                .unwrap_or(false);
+            Ok(JsValue::from_bool(unchanged))
+        }))
+    }
+
+    /// Finalize a private pre-sync candidate only after sealed successful base and Ord applies.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = finishIdleRefresh)]
+    pub fn finish_idle_refresh_for_host(&self) -> Result<bool, JsValue> {
+        self.check_vitality()?;
+        self.inner
+            .try_borrow_mut()
+            .map(|mut wallet| wallet.finish_idle_refresh())
+            .map_err(|_| JsValue::from_str("Wallet busy finishing idle refresh"))
+    }
+
+    /// Retire periodic optimization evidence, without changing data or signing authority.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = clearIdleRefresh)]
+    pub fn clear_idle_refresh_for_host(&self) -> Result<(), JsValue> {
+        self.check_vitality()?;
+        self.inner
+            .try_borrow_mut()
+            .map(|mut wallet| wallet.clear_idle_refresh())
+            .map_err(|_| JsValue::from_str("Wallet busy clearing idle refresh"))
+    }
+
     /// Snapshot the chain generation before a trusted asynchronous transaction build.
     #[wasm_bindgen(js_name = chainStateGeneration)]
     pub fn chain_state_generation_for_host(&self) -> Result<String, JsValue> {

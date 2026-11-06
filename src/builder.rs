@@ -1326,6 +1326,7 @@ pub struct ZincWallet {
     pub(crate) activity_first_page: Option<crate::history::TransactionPage>,
     pub(crate) activity_pages: std::collections::BTreeMap<String, crate::history::TransactionPage>,
     pub(crate) current_state: Option<crate::current_state::CurrentStateSnapshot>,
+    pub(crate) idle_refresh: crate::idle_refresh::IdleRefreshState,
     pub(crate) dapp_read_generation: u64,
     pub(crate) authorization_reviews:
         std::collections::BTreeMap<String, crate::sale::authorization::VerifiedAuthorizationBatch>,
@@ -2766,12 +2767,16 @@ impl ZincWallet {
     /// children. Only for profiles that never rotate addresses: Zinc-created
     /// seeds and named single-address providers. Explicit rescans stay full.
     pub fn set_primary_address_scope(&mut self, enabled: bool) {
+        if self.primary_address_scope != enabled {
+            self.idle_refresh.clear();
+        }
         self.primary_address_scope = enabled;
     }
 
     /// Request that the next `prepare_requests` performs a full gap-limit scan (it then reverts to
     /// incremental). Use for an explicit "rescan" to discover funds beyond the revealed frontier.
     pub fn request_full_rescan(&mut self) {
+        self.idle_refresh.clear();
         self.force_next_full = true;
     }
 
@@ -9702,6 +9707,7 @@ impl WalletBuilder {
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            idle_refresh: Default::default(),
             sale_reviews: Default::default(),
             authorization_reviews: Default::default(),
             purchase_reviews: Default::default(),
@@ -9867,6 +9873,7 @@ impl WalletBuilder {
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            idle_refresh: Default::default(),
             sale_reviews: Default::default(),
             authorization_reviews: Default::default(),
             purchase_reviews: Default::default(),

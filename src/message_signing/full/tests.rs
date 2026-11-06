@@ -69,6 +69,7 @@ fn funds_fixture() -> (ZincWallet, FullMessageRequestV1) {
             },
         );
         crate::current_state::CurrentStateUpdate {
+            esplora_provider: None,
             update: bdk_wallet::Update {
                 chain: Some(branch.latest_checkpoint().insert(block)),
                 tx_update: graph.into(),

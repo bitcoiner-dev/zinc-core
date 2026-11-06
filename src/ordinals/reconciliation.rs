@@ -23,6 +23,7 @@ pub struct OrdChainContext {
 
 /// Complete classification bound to the chain context that requested it.
 pub struct ReconciledOrdHoldings {
+    provider: String,
     context: OrdChainContext,
     assets: ResolvedAssets,
     classified: HashSet<OutPoint>,
@@ -102,8 +103,9 @@ impl ZincWallet {
         {
             return Err("Stale Ord reconciliation result".into());
         }
+        let provider = result.provider;
         let assets = result.assets;
-        self.apply_complete_verified_ordinals_update_with_rare_sats(
+        let count = self.apply_complete_verified_ordinals_update_with_rare_sats(
             assets.inscriptions,
             assets.protected_outpoints,
             assets.rune_balances,
@@ -112,7 +114,9 @@ impl ZincWallet {
             assets.rune_infos,
             result.classified,
             context.chain_generation,
-        )
+        )?;
+        self.idle_refresh.ord_applied(provider);
+        Ok(count)
     }
 }
 
@@ -161,6 +165,7 @@ impl OrdClient {
             .await?;
         assets.protected_outpoints.extend(pending);
         Ok(ReconciledOrdHoldings {
+            provider: self.configured_base_url().to_owned(),
             context,
             assets,
             classified,
