@@ -84,6 +84,19 @@ fn apply_base(
             outputs.insert(OutPoint::new(tx.compute_txid(), 0), tx.output[0].clone());
         }
     }
+    let payment = wallet
+        .payment_wallet
+        .as_ref()
+        .map(|branch| CurrentStateUpdate {
+            esplora_provider: provider.map(str::to_owned),
+            update: bdk_wallet::Update {
+                chain: Some(branch.latest_checkpoint().insert(block)),
+                last_active_indices: BTreeMap::from([(KeychainKind::External, 0)]),
+                ..Default::default()
+            },
+            outputs: BTreeMap::new(),
+            active_scripts: BTreeSet::new(),
+        });
     wallet
         .apply_current_state(
             CurrentStateUpdate {
@@ -96,7 +109,7 @@ fn apply_base(
                 outputs,
                 active_scripts: BTreeSet::new(),
             },
-            None,
+            payment,
         )
         .unwrap();
 }
@@ -156,6 +169,17 @@ async fn apply_ord(wallet: &mut ZincWallet, server: &mut mockito::Server, asset:
 async fn prepared(asset: &str) -> (ZincWallet, TestServer, Option<Transaction>) {
     let mut server = TestServer::new().await;
     let mut wallet = wallet();
+    let tx = (asset != "empty").then(|| funding(&wallet));
+    apply_base(&mut wallet, Some(&server.url()), tx.as_ref(), true);
+    apply_ord(&mut wallet, &mut server, asset).await;
+    (wallet, server, tx)
+}
+async fn prepared_dual(asset: &str) -> (ZincWallet, TestServer, Option<Transaction>) {
+    let mut server = TestServer::new().await;
+    let mut wallet = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([37; 64]))
+        .with_scheme(crate::builder::AddressScheme::Dual)
+        .build()
+        .unwrap();
     let tx = (asset != "empty").then(|| funding(&wallet));
     apply_base(&mut wallet, Some(&server.url()), tx.as_ref(), true);
     apply_ord(&mut wallet, &mut server, asset).await;
@@ -260,6 +284,210 @@ async fn establish(
     apply_base(wallet, Some(&server.url()), tx, true);
     apply_ord(wallet, server, asset).await;
     assert!(wallet.finish_idle_refresh());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultTarget {
+    OpeningTip,
+    OrdHash,
+    Script(usize),
+    ClosingTip,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProbeFault {
+    Http(usize),
+    Malformed,
+    Oversized,
+    Disconnect,
+    Timeout,
+}
+
+// Fail a particular observation while keeping every other endpoint real HTTP
+// and healthy. In particular a failure of one script cannot be hidden by the
+// other role, an Ord success, or the first successful chain-tip observation.
+async fn faulted_probe(
+    wallet: &mut ZincWallet,
+    server: &mut mockito::Server,
+    faults: &[(FaultTarget, ProbeFault)],
+) -> (bool, Vec<usize>) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let capture = wallet
+        .capture_idle_refresh(&server.url(), &server.url())
+        .unwrap();
+    let context = &capture.context;
+    assert!(context.binding.scripts.len() >= 2);
+    let find = |target| faults.iter().find(|(t, _)| *t == target).map(|(_, f)| *f);
+    let mut responses = vec![
+        (
+            "/blocks/tip/hash".to_owned(),
+            tip().to_string().into_bytes(),
+            128,
+            vec![find(FaultTarget::OpeningTip), find(FaultTarget::ClosingTip)],
+        ),
+        (
+            "/blockhash".to_owned(),
+            tip().to_string().into_bytes(),
+            128,
+            vec![find(FaultTarget::OrdHash)],
+        ),
+    ];
+    for (index, script) in context.binding.scripts.iter().enumerate() {
+        let (count, sum) = context.totals[script];
+        let body = json!({"chain_stats":{"tx_count":u32::from(count>0),"funded_txo_count":count,
+            "funded_txo_sum":sum,"spent_txo_count":0,"spent_txo_sum":0},
+            "mempool_stats":{"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,"spent_txo_count":0,"spent_txo_sum":0}});
+        responses.push((
+            format!("/scripthash/{}", sha256::Hash::hash(script.as_bytes())),
+            body.to_string().into_bytes(),
+            4_096,
+            vec![find(FaultTarget::Script(index))],
+        ));
+    }
+    let mut mocks = Vec::new();
+    let mut requests = Vec::new();
+    for (path, body, limit, failures) in responses {
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let body_calls = Arc::new(AtomicUsize::new(0));
+        requests.push(status_calls.clone());
+        let status_failures = failures.clone();
+        mocks.push(
+            server
+                .mock("GET", path.as_str())
+                .match_header("cache-control", "no-cache")
+                .with_header("retry-after", "0")
+                .with_status_code_from_request(move |_| {
+                    let index = status_calls.fetch_add(1, Ordering::SeqCst);
+                    match status_failures.get(index).copied().flatten() {
+                        Some(ProbeFault::Http(code)) => code,
+                        _ => 200,
+                    }
+                })
+                .with_chunked_body(move |writer| {
+                    let index = body_calls.fetch_add(1, Ordering::SeqCst);
+                    match failures.get(index).copied().flatten() {
+                        Some(ProbeFault::Malformed) => writer.write_all(b"broken"),
+                        Some(ProbeFault::Oversized) => writer.write_all(&vec![b'x'; limit + 1]),
+                        Some(ProbeFault::Disconnect) => {
+                            writer.write_all(b"{")?;
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "fixture disconnect",
+                            ))
+                        }
+                        Some(ProbeFault::Timeout) => {
+                            std::thread::sleep(Duration::from_secs(PROBE_TIMEOUT + 1));
+                            writer.write_all(&body)
+                        }
+                        _ => writer.write_all(&body),
+                    }
+                })
+                .expect_at_most(2)
+                .create_async()
+                .await,
+        );
+    }
+    let observed = capture.fetch().await;
+    let skip = wallet.apply_idle_refresh_observation(observed);
+    let hits = requests.iter().map(|n| n.load(Ordering::SeqCst)).collect();
+    for mock in mocks {
+        mock.remove_async().await;
+    }
+    (skip, hits)
+}
+
+#[tokio::test]
+async fn individual_probe_endpoint_failures_preserve_assets_and_require_sealed_recovery() {
+    for target in [
+        FaultTarget::OpeningTip,
+        FaultTarget::OrdHash,
+        FaultTarget::Script(0),
+        FaultTarget::ClosingTip,
+    ] {
+        for fault in [
+            ProbeFault::Http(500),
+            ProbeFault::Http(429),
+            ProbeFault::Http(503),
+            ProbeFault::Malformed,
+            ProbeFault::Oversized,
+            ProbeFault::Disconnect,
+            ProbeFault::Timeout,
+        ] {
+            let (mut wallet, mut server, tx) = prepared_dual("mixed").await;
+            establish(&mut wallet, &mut server, tx.as_ref(), "mixed").await;
+            let before = (
+                wallet.chain_observed_at_unix,
+                wallet.ordinals_observed_at_unix,
+                wallet.chain_state_generation(),
+                wallet.wallet_data_generation(),
+                wallet.asset_data_generation(),
+                wallet.inscribed_utxos.clone(),
+                wallet.inscriptions.clone(),
+                wallet.rune_balances.clone(),
+                wallet.rare_sat_outpoints.clone(),
+            );
+            let (skip, hits) = faulted_probe(&mut wallet, &mut server, &[(target, fault)]).await;
+            assert!(!skip, "{target:?} {fault:?}: {hits:?}");
+            assert!(
+                !wallet.finish_idle_refresh(),
+                "failed observations cannot seal a baseline"
+            );
+            assert_eq!(
+                before,
+                (
+                    wallet.chain_observed_at_unix,
+                    wallet.ordinals_observed_at_unix,
+                    wallet.chain_state_generation(),
+                    wallet.wallet_data_generation(),
+                    wallet.asset_data_generation(),
+                    wallet.inscribed_utxos.clone(),
+                    wallet.inscriptions.clone(),
+                    wallet.rune_balances.clone(),
+                    wallet.rare_sat_outpoints.clone()
+                ),
+                "{target:?} {fault:?}"
+            );
+            assert!(
+                !probe(&mut wallet, &mut server, "").await,
+                "healthy probe alone cannot replace full reconciliation after {target:?} {fault:?}"
+            );
+            assert!(!wallet.finish_idle_refresh());
+            establish(&mut wallet, &mut server, tx.as_ref(), "mixed").await;
+            assert!(
+                probe(&mut wallet, &mut server, "").await,
+                "fresh sealed base and Ord reads restore optimization after {target:?} {fault:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn multiple_faulty_script_roles_fail_closed_and_recover_only_after_full_reads() {
+    let (mut wallet, mut server, tx) = prepared_dual("mixed").await;
+    establish(&mut wallet, &mut server, tx.as_ref(), "mixed").await;
+    let (skip, hits) = faulted_probe(
+        &mut wallet,
+        &mut server,
+        &[
+            (FaultTarget::Script(0), ProbeFault::Malformed),
+            (FaultTarget::Script(1), ProbeFault::Http(503)),
+        ],
+    )
+    .await;
+    assert!(!skip);
+    // The stream is deliberately fail-fast: an error may cancel the other
+    // request before it reaches the server. Both roles are configured faulty;
+    // do not require consuming every bad response before refusing to skip.
+    assert!(
+        hits[2] + hits[3] >= 1,
+        "A failed role must actually be observed: {hits:?}"
+    );
+    assert!(!wallet.finish_idle_refresh());
+    establish(&mut wallet, &mut server, tx.as_ref(), "mixed").await;
+    assert!(probe(&mut wallet, &mut server, "").await);
 }
 
 #[tokio::test]
