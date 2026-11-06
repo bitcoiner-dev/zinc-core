@@ -163,12 +163,75 @@ impl Registry {
 }
 
 fn origin(url: &str) -> Arc<Origin> {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    if let Some(origin) = test_scope::get(url) {
+        return origin;
+    }
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
     REGISTRY
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(url)
+}
+
+// Socket fixtures own transient origins. Keep their complete production pacing
+// state separate from unrelated negative-response fixtures after the bounded
+// process registry fills. No override exists in release or WASM builds.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod test_scope {
+    use super::*;
+
+    fn registry() -> &'static Mutex<HashMap<String, Arc<Origin>>> {
+        static SCOPES: OnceLock<Mutex<HashMap<String, Arc<Origin>>>> = OnceLock::new();
+        SCOPES.get_or_init(Mutex::default)
+    }
+
+    pub(crate) struct Guard {
+        key: String,
+        origin: Arc<Origin>,
+    }
+
+    pub(crate) fn isolate(url: &str) -> Guard {
+        let url = reqwest::Url::parse(url).expect("fixture URL");
+        let host = url.host_str().unwrap_or_default();
+        let allowed = host == "localhost"
+            || host.ends_with(".invalid")
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        assert!(allowed, "test pacing scopes require a fixture origin");
+        let key = url.origin().ascii_serialization();
+        let origin = Arc::new(Origin::default());
+        let mut scopes = registry().lock().unwrap();
+        assert!(!scopes.contains_key(&key), "fixture origin already owned");
+        scopes.insert(key.clone(), origin.clone());
+        Guard { key, origin }
+    }
+
+    pub(super) fn get(url: &str) -> Option<Arc<Origin>> {
+        let key = reqwest::Url::parse(url)
+            .ok()?
+            .origin()
+            .ascii_serialization();
+        registry().lock().unwrap().get(&key).cloned()
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut scopes = registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if scopes
+                .get(&self.key)
+                .is_some_and(|origin| Arc::ptr_eq(origin, &self.origin))
+            {
+                scopes.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl Origin {
@@ -374,6 +437,27 @@ async fn send_with_priority(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fixture_scope_shares_real_pacing_and_restores_normal_origin_on_drop() {
+        let url = "http://pacing-scope-owned.invalid";
+        let normal = origin(url);
+        let guard = test_scope::isolate(url);
+        let scoped = origin(url);
+        assert!(!Arc::ptr_eq(&normal, &scoped));
+        assert!(Arc::ptr_eq(&scoped, &origin(&format!("{url}/other/path"))));
+        assert!(test_scope::get("http://pacing-scope-unowned.invalid").is_none());
+        after_response(url, 503, Some("12"));
+        let foreground = backend_request_begin_foreground(url);
+        assert!(backend_request_poll(url, foreground) > 0);
+        assert_eq!(scoped.schedule.lock().unwrap().startup_remaining, 0);
+        assert!(scoped.schedule.lock().unwrap().wait(Instant::now()) > Duration::from_secs(11));
+        backend_request_cancel(url, foreground);
+        drop(guard);
+        assert!(test_scope::get(url).is_none());
+        assert!(Arc::ptr_eq(&normal, &origin(url)));
+    }
 
     #[test]
     fn shell_foreground_passes_background_fifo_but_preserves_its_fourth_turn() {

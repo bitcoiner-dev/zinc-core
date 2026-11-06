@@ -9,6 +9,34 @@ use bdk_wallet::KeychainKind;
 use bitcoin::{Amount, Network, OutPoint, Transaction, TxIn, TxOut};
 use serde_json::json;
 
+// Each fixture keeps the real shared-origin pacing rules without sharing the
+// process registry overflow with unrelated negative HTTP fixtures.
+struct TestServer {
+    _pacing: crate::backend_pacing::test_scope::Guard,
+    server: mockito::Server,
+}
+impl TestServer {
+    async fn new() -> Self {
+        let server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let pacing = crate::backend_pacing::test_scope::isolate(&server.url());
+        Self {
+            _pacing: pacing,
+            server,
+        }
+    }
+}
+impl std::ops::Deref for TestServer {
+    type Target = mockito::Server;
+    fn deref(&self) -> &Self::Target {
+        &self.server
+    }
+}
+impl std::ops::DerefMut for TestServer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.server
+    }
+}
+
 fn tip() -> BlockHash {
     BlockHash::from_byte_array([7; 32])
 }
@@ -125,8 +153,8 @@ async fn apply_ord(wallet: &mut ZincWallet, server: &mut mockito::Server, asset:
         detail.remove_async().await;
     }
 }
-async fn prepared(asset: &str) -> (ZincWallet, mockito::Server, Option<Transaction>) {
-    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+async fn prepared(asset: &str) -> (ZincWallet, TestServer, Option<Transaction>) {
+    let mut server = TestServer::new().await;
     let mut wallet = wallet();
     let tx = (asset != "empty").then(|| funding(&wallet));
     apply_base(&mut wallet, Some(&server.url()), tx.as_ref(), true);
@@ -328,7 +356,7 @@ async fn baseline_requires_new_sealed_base_and_ord_successes_on_exact_providers(
             apply_ord(&mut wallet, &mut server, "empty").await;
         }
         if stage == "different-ord" {
-            let mut other = mockito::Server::new_with_opts_async(Default::default()).await;
+            let mut other = TestServer::new().await;
             apply_ord(&mut wallet, &mut other, "empty").await;
         }
         assert_eq!(wallet.finish_idle_refresh(), stage == "both", "{stage}");
@@ -441,7 +469,7 @@ async fn identical_recreated_wallet_cannot_consume_another_instances_observation
 
 #[tokio::test]
 async fn every_revealed_external_and_internal_script_of_both_roles_is_covered() {
-    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    let mut server = TestServer::new().await;
     let mut wallet = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([37; 64]))
         .with_scheme(crate::builder::AddressScheme::Dual)
         .build()
@@ -565,7 +593,7 @@ async fn non_http_or_unmatched_providers_are_ineligible_before_any_probe_read() 
             .is_none());
     }
     let (mut wallet, server, _) = prepared("empty").await;
-    let mut different_ord = mockito::Server::new_with_opts_async(Default::default()).await;
+    let mut different_ord = TestServer::new().await;
     apply_ord(&mut wallet, &mut different_ord, "empty").await;
     assert!(wallet
         .capture_idle_refresh(&server.url(), &server.url())
@@ -577,7 +605,7 @@ async fn custom_transport_provenance_never_seals_a_direct_probe_provider() {
     for policy in [
         "normal", "proxy", "auth", "opaque", "no-store", "header", "timeout", "url-auth",
     ] {
-        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let mut server = TestServer::new().await;
         let mut wallet = wallet();
         // A complete empty read through each actual transport. The proxy case
         // uses an unresolvable origin, proving the caller's route is retained.
@@ -604,6 +632,8 @@ async fn custom_transport_provenance_never_seals_a_direct_probe_provider() {
             "timeout" => builder.timeout(2),
             _ => builder,
         };
+        let _proxy_pacing =
+            (policy == "proxy").then(|| crate::backend_pacing::test_scope::isolate(&origin));
         let client = if policy == "opaque" {
             esplora_client::AsyncClient::<SyncSleeper>::from_client(
                 origin.clone(),
@@ -677,7 +707,7 @@ async fn identical_activity_page_publication_conservatively_forces_a_full_refres
 #[tokio::test]
 async fn coherent_dual_role_reads_from_different_transports_still_apply_but_cannot_skip() {
     for transport in ["different-http", "one-custom", "both-non-http"] {
-        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let mut server = TestServer::new().await;
         let mut wallet = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([37; 64]))
             .with_scheme(crate::builder::AddressScheme::Dual)
             .build()

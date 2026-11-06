@@ -1886,6 +1886,7 @@ mod tests {
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let _pacing = crate::backend_pacing::test_scope::isolate(&url);
         listener.set_nonblocking(true).unwrap();
         let arrivals = Arc::new((Mutex::new(0usize), Condvar::new()));
         let shared = arrivals.clone();
@@ -1948,6 +1949,7 @@ mod tests {
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let _pacing = crate::backend_pacing::test_scope::isolate(&url);
         listener.set_nonblocking(true).unwrap();
         // (active, maximum, fifth-started): the first request waits for the fifth.
         // A chunk barrier or ordered buffer would fail instead of progressing.
