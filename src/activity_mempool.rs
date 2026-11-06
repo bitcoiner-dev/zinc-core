@@ -87,27 +87,28 @@ impl ActivityMempoolCapture {
     pub async fn fetch(self) -> ActivityMempoolObservation {
         let read = async {
             let client = configured_esplora_client(&self.provider).map_err(|_| ())?;
-            let lists: Vec<Vec<String>> = stream::iter(self.scope.hashes().iter())
-                .map(|hash| {
-                    let client = &client;
-                    async move {
-                        // Electrum stores reversed SHA256; Esplora uses forward SHA256.
-                        let digest = hex::decode(hash).map_err(|_| ())?;
-                        let hash = hex::encode(digest.into_iter().rev().collect::<Vec<_>>());
-                        let bytes = client
-                            .get_bounded_bytes(
-                                &format!("/scripthash/{hash}/txs/mempool"),
-                                MAX_RESPONSE,
-                            )
-                            .await
-                            .map_err(|_| ())?
-                            .ok_or(())?;
-                        parse(&bytes)
-                    }
-                })
-                .buffer_unordered(4)
-                .try_collect()
-                .await?;
+            let lists: Vec<Vec<String>> =
+                stream::iter(self.scope.hashes().iter().cloned().collect::<Vec<_>>())
+                    .map(|hash| {
+                        let client = client.clone();
+                        async move {
+                            // Electrum stores reversed SHA256; Esplora uses forward SHA256.
+                            let digest = hex::decode(&hash).map_err(|_| ())?;
+                            let hash = hex::encode(digest.into_iter().rev().collect::<Vec<_>>());
+                            let bytes = client
+                                .get_bounded_bytes(
+                                    &format!("/scripthash/{hash}/txs/mempool"),
+                                    MAX_RESPONSE,
+                                )
+                                .await
+                                .map_err(|_| ())?
+                                .ok_or(())?;
+                            parse(&bytes)
+                        }
+                    })
+                    .buffer_unordered(4)
+                    .try_collect()
+                    .await?;
             Ok::<_, ()>(
                 lists
                     .into_iter()
@@ -142,6 +143,16 @@ mod tests {
             .with_scheme(AddressScheme::Dual)
             .build()
             .unwrap()
+    }
+    #[test]
+    fn owned_capture_future_is_send_for_native_hosts() {
+        fn requires_send<T: Send>(_: T) {}
+        requires_send(
+            wallet()
+                .capture_activity_mempool("http://localhost:1")
+                .unwrap()
+                .fetch(),
+        );
     }
     #[test]
     fn response_validation_and_cap_never_turn_uncertainty_into_empty() {
