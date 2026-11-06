@@ -1467,6 +1467,24 @@ pub struct ZincWasmWallet {
     vitality: u32,
 }
 
+// Release a sync latch on every exit, including cancellation before apply.
+// A retired operation must never clear a newer account generation's latch.
+#[cfg(any(target_arch = "wasm32", test))]
+struct SyncLatchGuard {
+    inner: Rc<RefCell<ZincWallet>>,
+    generation: u64,
+}
+#[cfg(any(target_arch = "wasm32", test))]
+impl Drop for SyncLatchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut wallet) = self.inner.try_borrow_mut() {
+            if wallet.account_generation() == self.generation {
+                wallet.is_syncing = false;
+            }
+        }
+    }
+}
+
 #[wasm_bindgen]
 impl ZincWasmWallet {
     /// Probe only an eligible periodic display refresh; uncertainty requires the existing full path.
@@ -2791,6 +2809,7 @@ impl ZincWasmWallet {
                 }
             };
 
+            let _sync_latch = SyncLatchGuard { inner: inner_rc.clone(), generation: sync_generation };
             let client = match configured_esplora_client(&esplora_url) {
                 Ok(c) => c,
                 Err(e) => {
@@ -3633,6 +3652,7 @@ impl ZincWasmWallet {
                 }
                 (inner.ord_chain_context(), inner.account_generation())
             };
+            let _sync_latch = SyncLatchGuard { inner: inner_rc.clone(), generation: sync_generation };
             let client = crate::ordinals::OrdClient::new(ord_url.clone());
             let client = if bulk_inscriptions == Some(true) {
                 client.with_bulk_inscriptions()
@@ -5382,4 +5402,36 @@ pub mod tests {
     pub mod rune_transfer;
     pub mod scoped_signing;
     pub mod v3_funding;
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod sync_latch_guard_tests {
+    use super::*;
+    use std::{future::Future, task::{Context, Poll}};
+    fn wallet() -> Rc<RefCell<ZincWallet>> {
+        Rc::new(RefCell::new(WalletBuilder::from_seed(Network::Regtest, crate::builder::Seed64::from_array([0;64])).build().unwrap()))
+    }
+    #[test]
+    fn cancelled_read_releases_current_latch_without_waiting_for_stale_timeout() {
+        let wallet=wallet();
+        assert!(wallet.borrow_mut().try_begin_sync(0.0));
+        let guard=SyncLatchGuard{generation:wallet.borrow().account_generation(),inner:wallet.clone()};
+        let owner=sync_read_cancellation::SyncReadCancellation::default();
+        let read=owner.run(async move { let _guard=guard; std::future::pending::<()>().await; });
+        futures_util::pin_mut!(read);
+        let mut cx=Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        owner.cancel();
+        assert!(matches!(read.as_mut().poll(&mut cx),Poll::Ready(Err(_))));
+        assert!(wallet.borrow_mut().try_begin_sync(1.0));
+    }
+    #[test]
+    fn old_completion_cannot_release_a_replacement_generation_latch() {
+        let wallet=wallet();assert!(wallet.borrow_mut().try_begin_sync(0.0));
+        let guard=SyncLatchGuard{generation:wallet.borrow().account_generation(),inner:wallet.clone()};
+        wallet.borrow_mut().retire_inflight_sync();
+        assert!(wallet.borrow_mut().try_begin_sync(1.0));
+        drop(guard);
+        assert!(!wallet.borrow_mut().try_begin_sync(2.0));
+    }
 }
