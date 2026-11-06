@@ -5,10 +5,10 @@ use futures_util::future::{AbortHandle, Abortable, Aborted};
 use std::{cell::RefCell, future::Future, rc::Rc};
 
 #[derive(Clone, Default)]
-pub(crate) struct SyncReadCancellation(Rc<RefCell<Option<Rc<AbortHandle>>>>);
+struct ReadCancellationSlot(Rc<RefCell<Option<Rc<AbortHandle>>>>);
 
 struct CurrentRead {
-    owner: SyncReadCancellation,
+    owner: ReadCancellationSlot,
     handle: Rc<AbortHandle>,
 }
 
@@ -24,7 +24,7 @@ impl Drop for CurrentRead {
     }
 }
 
-impl SyncReadCancellation {
+impl ReadCancellationSlot {
     pub(crate) fn cancel(&self) {
         if let Some(handle) = self.0.borrow_mut().take() {
             handle.abort();
@@ -41,6 +41,26 @@ impl SyncReadCancellation {
             handle,
         };
         Abortable::new(future, registration).await
+    }
+}
+
+/// Display hints replace only older display hints. Context retirement cancels
+/// both slots; a display probe never aborts a sync or approval read.
+#[derive(Clone, Default)]
+pub(crate) struct SyncReadCancellation {
+    authoritative: ReadCancellationSlot,
+    display: ReadCancellationSlot,
+}
+impl SyncReadCancellation {
+    pub(crate) fn cancel(&self) {
+        self.authoritative.cancel();
+        self.display.cancel();
+    }
+    pub(crate) async fn run<F: Future>(&self, future: F) -> Result<F::Output, Aborted> {
+        self.authoritative.run(future).await
+    }
+    pub(crate) async fn run_display<F: Future>(&self, future: F) -> Result<F::Output, Aborted> {
+        self.display.run(future).await
     }
 }
 
@@ -103,7 +123,7 @@ mod tests {
         gate.cancel();
         assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
         assert!(dropped.get());
-        assert!(gate.0.borrow().is_none());
+        assert!(gate.authoritative.0.borrow().is_none());
     }
 
     #[test]
@@ -116,7 +136,7 @@ mod tests {
         assert!(old.as_mut().poll(&mut cx).is_pending());
         assert!(next.as_mut().poll(&mut cx).is_pending());
         assert!(matches!(old.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
-        assert!(gate.0.borrow().is_some());
+        assert!(gate.authoritative.0.borrow().is_some());
         gate.cancel();
         assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
     }
@@ -131,9 +151,27 @@ mod tests {
             first.as_mut().poll(&mut cx),
             Poll::Ready(Ok(Err("failure")))
         );
-        assert!(gate.0.borrow().is_none());
+        assert!(gate.authoritative.0.borrow().is_none());
         let next = gate.run(std::future::ready(42));
         futures_util::pin_mut!(next);
         assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(Ok(42)));
     }
+    #[test]
+    fn display_replacement_preserves_sync_and_context_retirement_cancels_both() {
+        let owner=SyncReadCancellation::default();
+        let sync=owner.run(std::future::pending::<()>());
+        let old=owner.run_display(std::future::pending::<()>());
+        let next=owner.run_display(std::future::pending::<()>());
+        futures_util::pin_mut!(sync,old,next);
+        let mut cx=std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(sync.as_mut().poll(&mut cx).is_pending());
+        assert!(old.as_mut().poll(&mut cx).is_pending());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(old.as_mut().poll(&mut cx),Poll::Ready(Err(_))));
+        assert!(sync.as_mut().poll(&mut cx).is_pending());
+        owner.cancel();
+        assert!(matches!(sync.as_mut().poll(&mut cx),Poll::Ready(Err(_))));
+        assert!(matches!(next.as_mut().poll(&mut cx),Poll::Ready(Err(_))));
+    }
+
 }

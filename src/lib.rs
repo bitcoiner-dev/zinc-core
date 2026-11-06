@@ -1531,7 +1531,7 @@ impl ZincWasmWallet {
         let reads = self.sync_reads.clone();
         Ok(wasm_bindgen_futures::future_to_promise(async move {
             let Some(capture) = capture else { return Ok(JsValue::NULL); };
-            let observed = match reads.run(capture.fetch()).await {
+            let observed = match reads.run_display(capture.fetch()).await {
                 Ok(value) => value,
                 Err(_) => return Ok(JsValue::NULL),
             };
