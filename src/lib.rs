@@ -56,6 +56,9 @@ mod device_psbt_v2;
 #[cfg(any(target_arch = "wasm32", test))]
 mod discovery_activity_memo;
 pub mod error;
+/// Native, read-only Electrum notification ownership; never signing authority.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod electrum_notifications;
 pub mod external_batch;
 mod external_batch_transport;
 #[cfg(all(test, target_arch = "wasm32"))]
