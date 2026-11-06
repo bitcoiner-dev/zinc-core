@@ -85,6 +85,86 @@ pub struct IdleRefreshObservation {
     fingerprint: Option<Fingerprint>,
 }
 
+/// Native transport optimization capture. Not serializable, clonable or a
+/// signing receipt; only real base and Ord applies can complete this capture.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct NotificationReconciliationCapture {
+    instance: Instance,
+    identity: String,
+    account_generation: u64,
+    invalidation_epoch: u64,
+    base_serial: u64,
+    ord_serial: u64,
+    esplora: String,
+    ord: String,
+    scope: crate::electrum_notifications::WatchScope,
+}
+
+/// Session-only state known after a coherent display refresh. It expires on
+/// any wallet/context/data mutation and says nothing about unseen network work.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct NotificationReconciliationCheckpoint(Context);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ZincWallet {
+    pub fn capture_notification_reconciliation(
+        &self,
+        esplora: &str,
+        ord: &str,
+    ) -> Option<NotificationReconciliationCapture> {
+        if esplora.is_empty() || ord.is_empty() {
+            return None;
+        }
+        Some(NotificationReconciliationCapture {
+            instance: Instance(self.idle_refresh.instance.clone()),
+            identity: self.current_state_identity(),
+            account_generation: self.account_generation(),
+            invalidation_epoch: self.idle_refresh.invalidation_epoch,
+            base_serial: self.idle_refresh.base_serial,
+            ord_serial: self.idle_refresh.ord_serial,
+            esplora: esplora.trim_end_matches('/').to_owned(),
+            ord: ord.trim_end_matches('/').to_owned(),
+            scope: crate::electrum_notifications::WatchScope::from_wallet(self, 0).ok()?,
+        })
+    }
+
+    /// A notification cannot complete this operation. Both fresh backend apply
+    /// serials must advance on this exact wallet/context, followed by the same
+    /// conservative eligibility checks as the HTTP idle-refresh path.
+    pub fn finish_notification_reconciliation(
+        &self,
+        capture: NotificationReconciliationCapture,
+    ) -> Option<NotificationReconciliationCheckpoint> {
+        let current = self.idle_context(&capture.esplora, &capture.ord)?;
+        if current.binding.instance != capture.instance
+            || current.binding.identity != capture.identity
+            || current.binding.account_generation != capture.account_generation
+            || current.invalidation_epoch != capture.invalidation_epoch
+            || current.base_serial <= capture.base_serial
+            || current.ord_serial <= capture.ord_serial
+            || crate::electrum_notifications::WatchScope::from_wallet(self, 0)
+                .ok()
+                .as_ref()
+                != Some(&capture.scope)
+        {
+            return None;
+        }
+        Some(NotificationReconciliationCheckpoint(current))
+    }
+
+    /// The host must additionally require a healthy, completely subscribed
+    /// owner, an unchanged pre-read notification token, and its heartbeat age.
+    pub fn notification_checkpoint_is_current(
+        &self,
+        checkpoint: &NotificationReconciliationCheckpoint,
+    ) -> bool {
+        let context = &checkpoint.0;
+        self.idle_context(&context.binding.esplora, &context.binding.ord)
+            .as_ref()
+            == Some(context)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct IdleRefreshState {
     instance: std::sync::Arc<()>,

@@ -5,6 +5,9 @@ mod owner;
 mod protocol;
 mod scope;
 
+pub use crate::idle_refresh::{
+    NotificationReconciliationCapture, NotificationReconciliationCheckpoint,
+};
 pub use owner::{
     NotificationEndpoint, NotificationOwner, NotificationReadToken, NotificationState,
     NotificationStatus, WatchRequest,

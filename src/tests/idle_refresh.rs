@@ -998,3 +998,118 @@ async fn authenticated_ord_urls_keep_full_reconciliation_but_never_capture_idle_
         .capture_idle_refresh(&server.url(), &authenticated)
         .is_none());
 }
+
+#[tokio::test]
+async fn notification_checkpoint_requires_new_base_and_ord_applies_for_every_asset_family() {
+    for asset in ["empty", "bitcoin", "inscription", "rune", "mixed", "rare"] {
+        for advances in ["neither", "base", "ord", "both"] {
+            let (mut wallet, mut server, tx) = prepared_dual(asset).await;
+            let capture = wallet
+                .capture_notification_reconciliation(&server.url(), &server.url())
+                .unwrap();
+            if matches!(advances, "base" | "both") {
+                apply_base(&mut wallet, Some(&server.url()), tx.as_ref(), true);
+            }
+            if matches!(advances, "ord" | "both") {
+                apply_ord(&mut wallet, &mut server, asset).await;
+            }
+            let checkpoint = wallet.finish_notification_reconciliation(capture);
+            assert_eq!(
+                checkpoint.is_some(),
+                advances == "both",
+                "{asset}/{advances}"
+            );
+            if let Some(checkpoint) = checkpoint {
+                assert!(wallet.notification_checkpoint_is_current(&checkpoint));
+                wallet.clear_idle_refresh();
+                assert!(!wallet.notification_checkpoint_is_current(&checkpoint));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn notification_capture_rejects_context_provider_and_scope_changes() {
+    for change in [
+        "instance",
+        "account",
+        "scope",
+        "clear",
+        "provider",
+        "ord-provider",
+    ] {
+        let (mut wallet, mut server, tx) = prepared_dual("mixed").await;
+        let capture = wallet
+            .capture_notification_reconciliation(&server.url(), &server.url())
+            .unwrap();
+        match change {
+            "instance" => {
+                wallet = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([37; 64]))
+                    .with_scheme(crate::builder::AddressScheme::Dual)
+                    .build()
+                    .unwrap();
+            }
+            "account" => {
+                wallet.account_generation += 1;
+            }
+            "scope" => {
+                wallet.next_taproot_address().unwrap();
+                wallet.next_taproot_address().unwrap();
+            }
+            "clear" => wallet.clear_idle_refresh(),
+            _ => {}
+        }
+        let provider = server.url();
+        apply_base(
+            &mut wallet,
+            Some(if change == "provider" {
+                "https://other.example"
+            } else {
+                &provider
+            }),
+            tx.as_ref(),
+            true,
+        );
+        apply_ord(&mut wallet, &mut server, "mixed").await;
+        if change == "ord-provider" {
+            wallet.idle_refresh.ord_provider = Some("https://other.example".to_owned());
+        }
+        assert!(
+            wallet.finish_notification_reconciliation(capture).is_none(),
+            "{change}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn notification_checkpoint_is_retired_by_later_data_or_incomplete_asset_state() {
+    for change in [
+        "base",
+        "ord",
+        "unverified",
+        "full-scan",
+        "account",
+        "provider",
+    ] {
+        let (mut wallet, mut server, tx) = prepared("mixed").await;
+        let capture = wallet
+            .capture_notification_reconciliation(&server.url(), &server.url())
+            .unwrap();
+        apply_base(&mut wallet, Some(&server.url()), tx.as_ref(), true);
+        apply_ord(&mut wallet, &mut server, "mixed").await;
+        let checkpoint = wallet.finish_notification_reconciliation(capture).unwrap();
+        match change {
+            "base" => apply_base(&mut wallet, Some(&server.url()), tx.as_ref(), true),
+            "ord" => apply_ord(&mut wallet, &mut server, "mixed").await,
+            "unverified" => wallet.ordinals_verified = false,
+            "full-scan" => wallet.force_next_full = true,
+            "account" => wallet.account_generation += 1,
+            "provider" => wallet.idle_refresh.base_provider = None,
+            _ => unreachable!(),
+        }
+        assert!(
+            !wallet.notification_checkpoint_is_current(&checkpoint),
+            "{change}"
+        );
+    }
+}
