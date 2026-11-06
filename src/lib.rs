@@ -75,6 +75,8 @@ pub mod generic_offer;
 pub mod history;
 /// Conservative session-only periodic refresh observations.
 pub mod idle_refresh;
+pub mod activity_mempool;
+mod wallet_watch_scope;
 pub mod keys;
 /// Derivation-layout descriptions for multi-layout discovery.
 pub mod layout;
@@ -1496,6 +1498,27 @@ impl ZincWasmWallet {
                 .map(|mut wallet| wallet.apply_idle_refresh_observation(observed))
                 .unwrap_or(false);
             Ok(JsValue::from_bool(unchanged))
+        }))
+    }
+
+    /// Read-only account-scoped mempool hint; null requires the normal fresh path.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = probeActivityMempool)]
+    pub fn probe_activity_mempool_for_host(&self, esplora_url: String) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let capture = self.inner.try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy preparing mempool read"))?
+            .capture_activity_mempool(&esplora_url);
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let Some(capture) = capture else { return Ok(JsValue::NULL); };
+            let observed = match reads.run(capture.fetch()).await {
+                Ok(value) => value,
+                Err(_) => return Ok(JsValue::NULL),
+            };
+            let txids = inner.try_borrow().ok().and_then(|wallet| wallet.activity_mempool_result(observed));
+            serde_wasm_bindgen::to_value(&txids).map_err(|_| JsValue::from_str("Invalid mempool hint"))
         }))
     }
 

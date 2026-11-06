@@ -179,6 +179,9 @@ pub(crate) struct IdleRefreshState {
     pending: Option<Candidate>,
 }
 impl IdleRefreshState {
+    pub(crate) fn read_identity(&self) -> (std::sync::Arc<()>, u64) {
+        (self.instance.clone(), self.invalidation_epoch)
+    }
     pub(crate) fn base_applied(&mut self, provider: Option<String>) {
         self.base_serial = self.base_serial.wrapping_add(1);
         self.base_provider = provider;
