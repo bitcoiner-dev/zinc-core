@@ -2119,6 +2119,75 @@ impl ZincWasmWallet {
         self.replace_wallet(next_wallet, next_state, "set_active_account")
     }
 
+    /// Restore an account's public snapshot using this handle's already-unlocked
+    /// seed owner. No secret material crosses the WASM boundary. The builder
+    /// checks descriptor identity and filters current-output snapshots by their
+    /// network/descriptors; restored data never restores chain/Ord authority.
+    /// Construction completes before replacement, so malformed snapshots leave
+    /// the source account intact. Replacement retires the old read generation.
+    /// Returns whether the target's descriptor-bound current state was restored.
+    pub fn set_active_account_with_persistence(
+        &self,
+        account_index: u32,
+        persistence_json: Option<String>,
+    ) -> Result<bool, JsValue> {
+        self.check_vitality()?;
+        let state = self.state_snapshot();
+        let WalletMaterial::MnemonicPhrase(phrase) = &self.material else {
+            return Err(JsValue::from_str(
+                "Account snapshot restore requires an unlocked seed wallet",
+            ));
+        };
+        if state.account_index == account_index {
+            return self
+                .inner
+                .try_borrow()
+                .map(|inner| inner.current_state.is_some())
+                .map_err(|e| JsValue::from_str(&format!("Wallet busy (account restore): {e}")));
+        }
+        let next_state = WalletState {
+            account_index,
+            ..state
+        };
+        if let Some(json) = persistence_json.as_deref() {
+            let snapshot: builder::ZincPersistence = serde_json::from_str(json)
+                .map_err(|_| JsValue::from_str("Invalid account snapshot"))?;
+            if snapshot
+                .taproot
+                .as_ref()
+                .and_then(|s| s.network)
+                .is_some_and(|n| n != next_state.network)
+                || snapshot
+                    .payment
+                    .as_ref()
+                    .and_then(|s| s.network)
+                    .is_some_and(|n| n != next_state.network)
+            {
+                return Err(JsValue::from_str("Account snapshot network mismatch"));
+            }
+        }
+        let next_wallet = Self::build_seed_wallet(
+            next_state.network,
+            phrase,
+            next_state.scheme,
+            next_state.derivation_mode,
+            next_state.payment_address_type,
+            next_state.account_index,
+            persistence_json.as_deref(),
+        )?;
+        if next_wallet.vault_wallet.network() != next_state.network
+            || next_wallet
+                .payment_wallet
+                .as_ref()
+                .is_some_and(|w| w.network() != next_state.network)
+        {
+            return Err(JsValue::from_str("Account snapshot network mismatch"));
+        }
+        let restored = next_wallet.current_state.is_some();
+        self.replace_wallet(next_wallet, next_state, "account restore")?;
+        Ok(restored)
+    }
+
     /// Change the network on the fly.
     pub fn set_network(&self, network_str: &str) -> Result<(), JsValue> {
         self.check_vitality()?;
@@ -5402,6 +5471,7 @@ pub mod tests {
     pub mod rune_transfer;
     pub mod scoped_signing;
     pub mod v3_funding;
+    pub mod wasm_wallet_state;
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

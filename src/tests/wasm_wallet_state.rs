@@ -24,6 +24,123 @@ mod tests {
         .expect("wallet should initialize")
     }
 
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn test_account_snapshot_restore_keeps_graph_and_retires_authority() {
+        let wallet = create_wallet();
+        let original_address = wallet.inner.borrow().peek_taproot_address(0);
+        {
+            let mut core = wallet.inner.borrow_mut();
+            core.vault_wallet
+                .reveal_addresses_to(bdk_wallet::KeychainKind::External, 7)
+                .for_each(drop);
+            core.current_state = Some(
+                serde_json::from_value(serde_json::json!({
+                    "identity": core.current_state_identity(), "outputs": {}, "active_scripts": []
+                }))
+                .expect("public snapshot"),
+            );
+            core.ordinals_verified = true;
+            core.ordinals_metadata_complete = true;
+        }
+        let persistence = wallet.export_changeset().expect("snapshot");
+        let old_generation = wallet.inner.borrow().account_generation();
+        assert!(!wallet
+            .set_active_account_with_persistence(1, None)
+            .expect("switch"));
+        assert_ne!(
+            wallet.inner.borrow().peek_taproot_address(0),
+            original_address
+        );
+        assert_eq!(
+            wallet.inner.borrow().account_generation(),
+            old_generation + 1
+        );
+        assert!(wallet
+            .set_active_account_with_persistence(0, Some(persistence))
+            .expect("restore"));
+        let core = wallet.inner.borrow();
+        assert_eq!(core.peek_taproot_address(0), original_address);
+        assert_eq!(
+            core.vault_wallet
+                .spk_index()
+                .last_revealed_index(bdk_wallet::KeychainKind::External),
+            Some(7)
+        );
+        assert_eq!(core.account_generation(), old_generation + 2);
+        assert!(!core.ordinals_verified);
+        assert!(!core.ordinals_metadata_complete);
+        assert!(core.chain_observed_at_unix.is_none());
+        assert!(core.ordinals_verified_generation.is_none());
+        assert!(core.classified_outpoints.is_empty());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn test_account_snapshot_restore_ignores_foreign_identity_and_noops_stably() {
+        let wallet = create_wallet();
+        {
+            let mut core = wallet.inner.borrow_mut();
+            core.current_state = Some(
+                serde_json::from_value(serde_json::json!({
+                    "identity": core.current_state_identity(), "outputs": {}, "active_scripts": []
+                }))
+                .expect("public snapshot"),
+            );
+        }
+        let foreign = wallet.export_changeset().expect("snapshot");
+        assert!(!wallet
+            .set_active_account_with_persistence(1, Some(foreign))
+            .expect("switch"));
+        assert!(wallet.inner.borrow().current_state.is_none());
+        let generation = wallet.inner.borrow().account_generation();
+        assert!(!wallet
+            .set_active_account_with_persistence(1, Some("invalid noop snapshot".into()))
+            .expect("noop"));
+        assert_eq!(wallet.inner.borrow().account_generation(), generation);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn test_account_snapshot_restore_errors_are_atomic_and_lock_is_final() {
+        let mut wallet = create_wallet();
+        let generation = wallet.inner.borrow().account_generation();
+        let address = wallet.inner.borrow().peek_taproot_address(0);
+        assert!(wallet
+            .set_active_account_with_persistence(1, Some("not json".into()))
+            .is_err());
+        assert_eq!(wallet.inner.borrow().account_generation(), generation);
+        assert_eq!(wallet.inner.borrow().peek_taproot_address(0), address);
+        let foreign_network = ZincWasmWallet::new(
+            "signet",
+            TEST_PHRASE,
+            Some("unified".into()),
+            None,
+            Some(1),
+            None,
+            None,
+        )
+        .expect("foreign network fixture");
+        assert!(wallet
+            .set_active_account_with_persistence(
+                1,
+                Some(foreign_network.export_changeset().expect("snapshot")),
+            )
+            .is_err());
+        assert_eq!(wallet.inner.borrow().account_generation(), generation);
+        {
+            let _borrow = wallet.inner.borrow_mut();
+            assert!(wallet.set_active_account_with_persistence(1, None).is_err());
+        }
+        let shared = std::rc::Rc::clone(&wallet.inner);
+        wallet
+            .set_active_account_with_persistence(1, None)
+            .expect("switch");
+        assert!(ZincWasmWallet::generation_mismatch_error(&shared, generation, "stale").is_some());
+        wallet.lock_private_material().expect("lock");
+        assert!(wallet.set_active_account_with_persistence(0, None).is_err());
+    }
+
     #[cfg(target_arch = "wasm32")]
     fn regtest_taproot_watch_address() -> String {
         let mnemonic = ZincMnemonic::parse(TEST_PHRASE).expect("mnemonic");
