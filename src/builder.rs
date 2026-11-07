@@ -3742,10 +3742,10 @@ impl ZincWallet {
                     .map_err(|_| "Invalid ownership address".to_string())?
                     .require_network(self.network())
                     .map_err(|_| "Ownership address network mismatch".to_string())?;
-                Ok(self
-                    .watched_address()
-                    .is_some_and(|watched| *watched == address)
-                    || self.owns_output_script(&address.script_pubkey()))
+                Ok(match self.watched_address() {
+                    Some(watched) => *watched == address,
+                    None => self.owns_output_script(&address.script_pubkey()),
+                })
             })
             .collect()
     }

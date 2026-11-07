@@ -386,4 +386,13 @@ fn display_ownership_works_for_watch_only_without_signer_material() {
         watch.indexed_address_ownership(&[address]).unwrap(),
         vec![true]
     );
+    let foreign = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([43; 64]))
+        .build()
+        .unwrap()
+        .peek_taproot_address(0)
+        .to_string();
+    assert_eq!(
+        watch.indexed_address_ownership(&[foreign]).unwrap(),
+        vec![false]
+    );
 }
