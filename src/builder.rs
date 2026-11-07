@@ -3724,6 +3724,29 @@ impl ZincWallet {
             .is_some_and(|address| self.owns_output_script(&address.script_pubkey()))
     }
 
+    /// Query only the active account's existing descriptor indexes, including spent
+    /// receive and change scripts. This display helper does not derive/reveal keys,
+    /// mutate persistence, perform network reads, or grant signing authority.
+    /// A false result means absent from the current index, not globally unowned.
+    pub fn indexed_address_ownership(&self, addresses: &[String]) -> Result<Vec<bool>, String> {
+        if addresses.len() > 256 {
+            return Err("Address ownership batch exceeds 256 entries".to_string());
+        }
+        addresses
+            .iter()
+            .map(|value| {
+                if value.len() > 128 {
+                    return Err("Invalid ownership address".to_string());
+                }
+                let address = Address::<NetworkUnchecked>::from_str(value)
+                    .map_err(|_| "Invalid ownership address".to_string())?
+                    .require_network(self.network())
+                    .map_err(|_| "Ownership address network mismatch".to_string())?;
+                Ok(self.owns_output_script(&address.script_pubkey()))
+            })
+            .collect()
+    }
+
     /// Return address-level candidates for dApp payment/ordinals role selection.
     ///
     /// External receive addresses are scanned for unused ordinals slots; internal/change

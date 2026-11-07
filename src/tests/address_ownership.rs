@@ -295,3 +295,95 @@ fn unified_wallet_does_not_search_for_payment_only_scripts() {
     let address = unified.peek_taproot_address(0);
     assert_match(indexed(&unified, &address), 86, KeychainKind::External, 0);
 }
+
+#[test]
+fn display_ownership_includes_known_change_without_mutating_account_state() {
+    for mode in [DerivationMode::Account, DerivationMode::Index] {
+        let mut wallet = wallet(mode, 3, PaymentAddressType::NativeSegwit);
+        let mut addresses = Vec::new();
+        for payment in [false, true] {
+            for chain in [KeychainKind::External, KeychainKind::Internal] {
+                // These addresses have no current UTXOs: ownership must not depend
+                // on the receive address or the unspent-output candidate list.
+                addresses.push(reveal(&mut wallet, payment, chain, 37).to_string());
+            }
+        }
+        let foreign = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([43; 64]))
+            .build()
+            .unwrap();
+        addresses.push(foreign.peek_taproot_address(0).to_string());
+        let before = serde_json::to_value(wallet.export_changeset().unwrap()).unwrap();
+        assert_eq!(
+            wallet.indexed_address_ownership(&addresses).unwrap(),
+            vec![true, true, true, true, false]
+        );
+        assert_eq!(
+            serde_json::to_value(wallet.export_changeset().unwrap()).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+fn display_ownership_is_account_scoped_and_does_not_scan_unindexed_keys() {
+    let selected = wallet(DerivationMode::Account, 3, PaymentAddressType::NativeSegwit);
+    let sibling = wallet(DerivationMode::Account, 4, PaymentAddressType::NativeSegwit);
+    let distant = branch(&selected, false)
+        .peek_address(KeychainKind::Internal, 1205)
+        .address;
+    let before = serde_json::to_value(selected.export_changeset().unwrap()).unwrap();
+    assert_eq!(
+        selected
+            .indexed_address_ownership(&[
+                selected.peek_taproot_address(0).to_string(),
+                sibling.peek_taproot_address(0).to_string(),
+                distant.to_string(),
+            ])
+            .unwrap(),
+        vec![true, false, false]
+    );
+    assert!(branch(&selected, false)
+        .derivation_of_spk(distant.script_pubkey())
+        .is_none());
+    assert_eq!(
+        serde_json::to_value(selected.export_changeset().unwrap()).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn display_ownership_rejects_invalid_networks_and_oversized_batches() {
+    let wallet = wallet(DerivationMode::Account, 3, PaymentAddressType::NativeSegwit);
+    let address = wallet.peek_taproot_address(0);
+    let wrong_network = Address::from_script(&address.script_pubkey(), Network::Bitcoin).unwrap();
+    for values in [
+        vec!["invalid".to_string()],
+        vec![wrong_network.to_string()],
+        vec!["x".repeat(129)],
+        vec![address.to_string(); 257],
+    ] {
+        assert!(wallet.indexed_address_ownership(&values).is_err());
+    }
+    assert!(wallet.indexed_address_ownership(&[]).unwrap().is_empty());
+    assert_eq!(
+        wallet
+            .indexed_address_ownership(&vec![address.to_string(); 256])
+            .unwrap(),
+        vec![true; 256]
+    );
+}
+
+#[test]
+fn display_ownership_works_for_watch_only_without_signer_material() {
+    let source = wallet(DerivationMode::Account, 3, PaymentAddressType::NativeSegwit);
+    let address = source.peek_taproot_address(0).to_string();
+    let watch = WalletBuilder::from_watch_only(Network::Regtest)
+        .with_watch_address(&address)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        watch.indexed_address_ownership(&[address]).unwrap(),
+        vec![true]
+    );
+}

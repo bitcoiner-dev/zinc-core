@@ -44,6 +44,7 @@ pub mod backend_pacing;
 pub mod backend_receipt;
 mod bounded_review;
 pub use bounded_review::WalletBoundV1;
+pub mod activity_mempool;
 pub mod builder;
 pub mod cancellation;
 /// Authenticated provenance for clean pending CPFP outputs.
@@ -55,10 +56,10 @@ pub mod dapp_utxos;
 mod device_psbt_v2;
 #[cfg(any(target_arch = "wasm32", test))]
 mod discovery_activity_memo;
-pub mod error;
 /// Native, read-only Electrum notification ownership; never signing authority.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod electrum_notifications;
+pub mod error;
 pub mod external_batch;
 mod external_batch_transport;
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -75,8 +76,6 @@ pub mod generic_offer;
 pub mod history;
 /// Conservative session-only periodic refresh observations.
 pub mod idle_refresh;
-pub mod activity_mempool;
-mod wallet_watch_scope;
 pub mod keys;
 /// Derivation-layout descriptions for multi-layout discovery.
 pub mod layout;
@@ -118,6 +117,7 @@ mod startup_diagnostics;
 pub mod sync_pair;
 #[cfg(any(target_arch = "wasm32", test))]
 mod sync_read_cancellation;
+mod wallet_watch_scope;
 pub mod work_admission;
 
 // Re-exports for convenience
@@ -1522,21 +1522,32 @@ impl ZincWasmWallet {
     /// Read-only account-scoped mempool hint; null requires the normal fresh path.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = probeActivityMempool)]
-    pub fn probe_activity_mempool_for_host(&self, esplora_url: String) -> Result<js_sys::Promise, JsValue> {
+    pub fn probe_activity_mempool_for_host(
+        &self,
+        esplora_url: String,
+    ) -> Result<js_sys::Promise, JsValue> {
         self.check_vitality()?;
-        let capture = self.inner.try_borrow()
+        let capture = self
+            .inner
+            .try_borrow()
             .map_err(|_| JsValue::from_str("Wallet busy preparing mempool read"))?
             .capture_activity_mempool(&esplora_url);
         let inner = self.inner.clone();
         let reads = self.sync_reads.clone();
         Ok(wasm_bindgen_futures::future_to_promise(async move {
-            let Some(capture) = capture else { return Ok(JsValue::NULL); };
+            let Some(capture) = capture else {
+                return Ok(JsValue::NULL);
+            };
             let observed = match reads.run_display(capture.fetch()).await {
                 Ok(value) => value,
                 Err(_) => return Ok(JsValue::NULL),
             };
-            let txids = inner.try_borrow().ok().and_then(|wallet| wallet.activity_mempool_result(observed));
-            serde_wasm_bindgen::to_value(&txids).map_err(|_| JsValue::from_str("Invalid mempool hint"))
+            let txids = inner
+                .try_borrow()
+                .ok()
+                .and_then(|wallet| wallet.activity_mempool_result(observed));
+            serde_wasm_bindgen::to_value(&txids)
+                .map_err(|_| JsValue::from_str("Invalid mempool hint"))
         }))
     }
 
@@ -2482,6 +2493,23 @@ impl ZincWasmWallet {
         }
     }
 
+    /// Bounded read-only ownership queries against the active account index.
+    #[wasm_bindgen(js_name = getIndexedAddressOwnership)]
+    pub fn get_indexed_address_ownership(&self, addresses: JsValue) -> Result<JsValue, JsValue> {
+        self.check_vitality()?;
+        let addresses: Vec<String> = serde_wasm_bindgen::from_value(addresses)
+            .map_err(|_| JsValue::from_str("Invalid ownership address batch"))?;
+        let inner = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (get_indexed_address_ownership)"))?;
+        let owned = inner
+            .indexed_address_ownership(&addresses)
+            .map_err(|error| JsValue::from_str(&error))?;
+        serde_wasm_bindgen::to_value(&owned)
+            .map_err(|_| JsValue::from_str("Failed to serialize address ownership"))
+    }
+
     /// Return address-level candidates for dApp payment/ordinals role selection.
     #[wasm_bindgen(js_name = getDappAddressCandidates)]
     pub fn get_dapp_address_candidates(&self, scan_depth: Option<u32>) -> Result<JsValue, JsValue> {
@@ -2878,7 +2906,10 @@ impl ZincWasmWallet {
                 }
             };
 
-            let _sync_latch = SyncLatchGuard { inner: inner_rc.clone(), generation: sync_generation };
+            let _sync_latch = SyncLatchGuard {
+                inner: inner_rc.clone(),
+                generation: sync_generation,
+            };
             let client = match configured_esplora_client(&esplora_url) {
                 Ok(c) => c,
                 Err(e) => {
@@ -3721,7 +3752,10 @@ impl ZincWasmWallet {
                 }
                 (inner.ord_chain_context(), inner.account_generation())
             };
-            let _sync_latch = SyncLatchGuard { inner: inner_rc.clone(), generation: sync_generation };
+            let _sync_latch = SyncLatchGuard {
+                inner: inner_rc.clone(),
+                generation: sync_generation,
+            };
             let client = crate::ordinals::OrdClient::new(ord_url.clone());
             let client = if bulk_inscriptions == Some(true) {
                 client.with_bulk_inscriptions()
@@ -5477,28 +5511,48 @@ pub mod tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sync_latch_guard_tests {
     use super::*;
-    use std::{future::Future, task::{Context, Poll}};
+    use std::{
+        future::Future,
+        task::{Context, Poll},
+    };
     fn wallet() -> Rc<RefCell<ZincWallet>> {
-        Rc::new(RefCell::new(WalletBuilder::from_seed(Network::Regtest, crate::builder::Seed64::from_array([0;64])).build().unwrap()))
+        Rc::new(RefCell::new(
+            WalletBuilder::from_seed(
+                Network::Regtest,
+                crate::builder::Seed64::from_array([0; 64]),
+            )
+            .build()
+            .unwrap(),
+        ))
     }
     #[test]
     fn cancelled_read_releases_current_latch_without_waiting_for_stale_timeout() {
-        let wallet=wallet();
+        let wallet = wallet();
         assert!(wallet.borrow_mut().try_begin_sync(0.0));
-        let guard=SyncLatchGuard{generation:wallet.borrow().account_generation(),inner:wallet.clone()};
-        let owner=sync_read_cancellation::SyncReadCancellation::default();
-        let read=owner.run(async move { let _guard=guard; std::future::pending::<()>().await; });
+        let guard = SyncLatchGuard {
+            generation: wallet.borrow().account_generation(),
+            inner: wallet.clone(),
+        };
+        let owner = sync_read_cancellation::SyncReadCancellation::default();
+        let read = owner.run(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
         futures_util::pin_mut!(read);
-        let mut cx=Context::from_waker(futures_util::task::noop_waker_ref());
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
         assert!(read.as_mut().poll(&mut cx).is_pending());
         owner.cancel();
-        assert!(matches!(read.as_mut().poll(&mut cx),Poll::Ready(Err(_))));
+        assert!(matches!(read.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
         assert!(wallet.borrow_mut().try_begin_sync(1.0));
     }
     #[test]
     fn old_completion_cannot_release_a_replacement_generation_latch() {
-        let wallet=wallet();assert!(wallet.borrow_mut().try_begin_sync(0.0));
-        let guard=SyncLatchGuard{generation:wallet.borrow().account_generation(),inner:wallet.clone()};
+        let wallet = wallet();
+        assert!(wallet.borrow_mut().try_begin_sync(0.0));
+        let guard = SyncLatchGuard {
+            generation: wallet.borrow().account_generation(),
+            inner: wallet.clone(),
+        };
         wallet.borrow_mut().retire_inflight_sync();
         assert!(wallet.borrow_mut().try_begin_sync(1.0));
         drop(guard);

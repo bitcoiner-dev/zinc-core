@@ -158,20 +158,19 @@ mod tests {
     }
     #[test]
     fn display_replacement_preserves_sync_and_context_retirement_cancels_both() {
-        let owner=SyncReadCancellation::default();
-        let sync=owner.run(std::future::pending::<()>());
-        let old=owner.run_display(std::future::pending::<()>());
-        let next=owner.run_display(std::future::pending::<()>());
-        futures_util::pin_mut!(sync,old,next);
-        let mut cx=std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        let owner = SyncReadCancellation::default();
+        let sync = owner.run(std::future::pending::<()>());
+        let old = owner.run_display(std::future::pending::<()>());
+        let next = owner.run_display(std::future::pending::<()>());
+        futures_util::pin_mut!(sync, old, next);
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
         assert!(sync.as_mut().poll(&mut cx).is_pending());
         assert!(old.as_mut().poll(&mut cx).is_pending());
         assert!(next.as_mut().poll(&mut cx).is_pending());
-        assert!(matches!(old.as_mut().poll(&mut cx),Poll::Ready(Err(_))));
+        assert!(matches!(old.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
         assert!(sync.as_mut().poll(&mut cx).is_pending());
         owner.cancel();
-        assert!(matches!(sync.as_mut().poll(&mut cx),Poll::Ready(Err(_))));
-        assert!(matches!(next.as_mut().poll(&mut cx),Poll::Ready(Err(_))));
+        assert!(matches!(sync.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
     }
-
 }
