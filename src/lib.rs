@@ -178,7 +178,7 @@ pub use listing_relay::{
 };
 pub use offer::OfferEnvelopeV1;
 pub use offer_accept::{prepare_offer_acceptance, OfferAcceptancePlanV1};
-pub use offer_create::{CreateOfferRequest, OfferCreateResultV1};
+pub use offer_create::{CreateOfferRequest, OfferBuildResultV1, OfferCreateResultV1};
 pub use offer_nostr::{NostrOfferEvent, OFFER_EVENT_KIND};
 #[cfg(not(target_arch = "wasm32"))]
 pub use offer_relay::{NostrRelayClient, RelayPublishResult, RelayQueryOptions};

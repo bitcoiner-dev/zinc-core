@@ -6496,6 +6496,15 @@ impl ZincWallet {
         Ok(())
     }
 
+    /// Build an ord-compatible buyer offer PSBT without signing it, so it can
+    /// be reviewed and approved before any signature exists.
+    pub fn build_offer_psbt(
+        &mut self,
+        request: &crate::offer_create::CreateOfferRequest,
+    ) -> Result<crate::offer_create::OfferBuildResultV1, ZincError> {
+        crate::offer_create::build_offer_psbt(self, request)
+    }
+
     /// Create an ord-compatible buyer offer PSBT and envelope.
     pub fn create_offer(
         &mut self,

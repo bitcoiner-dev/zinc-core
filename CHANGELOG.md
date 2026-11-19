@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `build_offer_psbt` (and `ZincWallet::build_offer_psbt`), which builds the
+  buyer offer transaction without signing it, so a host can review it and
+  obtain approval before any signature exists. `create_offer` is unchanged and
+  now builds through the same code.
 - Resolve pending CPFP provenance inside Core with sealed context-bound proofs,
   bounded reads, authenticated roots and conservative witness/rune restrictions.
   Remove the host-authored clean-anchor range API; see `CPFP.md`.
