@@ -307,6 +307,26 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
     Ok(())
 }
 
+/// One inscription-reveal leaf the wallet may sign on one input: it pushes the
+/// active reveal key, the control block commits it to the prevout's output
+/// key, and the prevout is a wallet UTXO or the leaf carries an ord envelope.
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovedRevealLeaf {
+    pub input_index: usize,
+    pub pubkey: bitcoin::secp256k1::XOnlyPublicKey,
+    pub script: bitcoin::ScriptBuf,
+    pub leaf_version: bitcoin::taproot::LeafVersion,
+    pub control_block: bitcoin::taproot::ControlBlock,
+}
+
+/// A batch input resolved to one approved reveal leaf and the wallet key path
+/// that signs it.
+#[derive(Debug, Clone)]
+pub(crate) struct BatchRevealInput {
+    pub leaf: ApprovedRevealLeaf,
+    pub derivation_path: String,
+}
+
 /// Optional controls for PSBT signing behavior.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -7420,7 +7440,7 @@ impl ZincWallet {
                 &indices,
             )?;
         }
-        self.sign_inscription_script_paths(&mut psbt, false, Some(&indices))?;
+        self.sign_inscription_script_paths(&mut psbt, Some(&indices))?;
         for &index in &indices {
             let before = &original.inputs[index];
             let after = &psbt.inputs[index];
@@ -7436,6 +7456,7 @@ impl ZincWallet {
         }
         if options.as_ref().is_some_and(|options| options.finalize) {
             self.finalize_selected_inputs(&mut psbt, &indices)?;
+            self.finalize_inscription_script_paths(&mut psbt, &indices)?;
         }
         for (index, input) in psbt.inputs.iter_mut().enumerate() {
             if !indices.contains(&index) {
@@ -7488,11 +7509,19 @@ impl ZincWallet {
                 continue;
             }
             self.require_purchase_review(entry)?;
-            self.require_generic_review_if_foreign(entry)?;
+            if !self.in_batch_reveal(request, index)? {
+                self.require_generic_review_if_foreign(entry)?;
+            }
             let options = entry.effective_options()?;
             let (_, psbt, indices) =
                 self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
-            entry.verify_prepared_operations(&psbt, &indices, self.network())?;
+            let script_paths = self.batch_script_path_keys(&psbt, &indices, external)?;
+            entry.verify_prepared_operations_with_script_paths(
+                &psbt,
+                &indices,
+                self.network(),
+                &script_paths,
+            )?;
         }
         Ok(())
     }
@@ -7552,8 +7581,41 @@ impl ZincWallet {
             let options = entry.effective_options()?;
             let (_, psbt, indices) =
                 self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
+            let script_paths = self.batch_script_path_inputs(&psbt, &indices, external)?;
             let mut operations = Vec::with_capacity(indices.len());
             for index in indices {
+                if let Some(reveal) = script_paths.get(&index) {
+                    let prevout = psbt
+                        .spend_utxo(index)
+                        .map_err(|_| "Missing signing prevout")?;
+                    operations.push(ResolvedPsbtOperationV1 {
+                        input_index: index,
+                        public_key: reveal.leaf.pubkey.to_string(),
+                        derivation_path: reveal.derivation_path.clone(),
+                        address: bitcoin::Address::from_script(
+                            &prevout.script_pubkey,
+                            self.network(),
+                        )
+                        .map_err(|_| "Unsupported signing address")?
+                        .to_string(),
+                        outpoint: psbt.unsigned_tx.input[index].previous_output.to_string(),
+                        value_sats: prevout.value.to_sat(),
+                        kind: "p2tr-script-path".into(),
+                        sighash: psbt.inputs[index]
+                            .sighash_type
+                            .map_or(0, |value| value.to_u32() as u8),
+                        leaf_hash: Some(
+                            bitcoin::taproot::TapLeafHash::from_script(
+                                &reveal.leaf.script,
+                                reveal.leaf.leaf_version,
+                            )
+                            .to_string(),
+                        ),
+                        // The leaf pushes the reveal key itself, untweaked.
+                        key_form: Some("raw".into()),
+                    });
+                    continue;
+                }
                 let keys = input_key_sources(&psbt, index)?;
                 if keys.len() != 1 {
                     return Err("Ambiguous or unsupported signing key".into());
@@ -7587,7 +7649,17 @@ impl ZincWallet {
                     key_form: None,
                 });
             }
-            let analysis = self.review_analysis_for_entry(entry, &psbt)?;
+            let analysis = if self.in_batch_reveal(request, position)? {
+                // The reveal's only foreign inputs are outputs of a plain
+                // commit in this same batch, so the wallet's own classification
+                // of that commit's coins is the complete review: no backend
+                // can see a commit that has not been broadcast.
+                let mut analysis = self.analyze_psbt_with_wallet_context(&psbt)?;
+                crate::review_facts::apply_encoding_findings(&mut analysis, &entry.psbt)?;
+                analysis
+            } else {
+                self.review_analysis_for_entry(entry, &psbt)?
+            };
             let review_facts = crate::review_facts::derive_review_facts(
                 &psbt,
                 &analysis,
@@ -7635,6 +7707,200 @@ impl ZincWallet {
             return Err("Security Violation: Signing review is stale or changed".into());
         }
         Ok(plan)
+    }
+
+    /// Selected inputs the batch may sign through a script path: exactly one
+    /// approved inscription-reveal leaf (see [`Self::approved_inscription_leaves`])
+    /// and no other taproot signing data. Any other script-path input stays
+    /// refused by `verify_prepared_operations_with_script_paths`. Device
+    /// batches never sign script paths here.
+    pub(crate) fn batch_script_path_inputs(
+        &self,
+        psbt: &Psbt,
+        indices: &[usize],
+        external: bool,
+    ) -> Result<std::collections::BTreeMap<usize, BatchRevealInput>, String> {
+        let mut resolved = std::collections::BTreeMap::new();
+        if external || !matches!(self.kind, WalletKind::Seed { .. }) {
+            return Ok(resolved);
+        }
+        let approved = self.approved_inscription_leaves(psbt, Some(indices))?;
+        let account = self.active_derivation_account();
+        let index = self.key_index(0);
+        let signer_key = self.derive_public_key_for_chain_internal(86, account, 0, index)?;
+        let coin = u32::from(self.network() != Network::Bitcoin);
+        for &input_index in indices {
+            let input = &psbt.inputs[input_index];
+            let mut leaves = approved
+                .iter()
+                .filter(|leaf| leaf.input_index == input_index);
+            let (Some(leaf), None) = (leaves.next(), leaves.next()) else {
+                continue;
+            };
+            let prevout = psbt
+                .spend_utxo(input_index)
+                .map_err(|_| "Missing selected prevout")?;
+            if input.tap_scripts.len() != 1
+                || input.tap_key_origins.len() != 1
+                || !input.tap_script_sigs.is_empty()
+                || input.tap_key_sig.is_some()
+                || input.tap_merkle_root.is_some()
+                || input.witness_script.is_some()
+                || input.redeem_script.is_some()
+                || !input.partial_sigs.is_empty()
+                || !input.bip32_derivation.is_empty()
+                || input
+                    .tap_internal_key
+                    .is_some_and(|key| key != leaf.control_block.internal_key)
+                || !prevout.script_pubkey.is_p2tr()
+                || leaf.pubkey.to_string() != signer_key
+            {
+                continue;
+            }
+            resolved.insert(
+                input_index,
+                BatchRevealInput {
+                    leaf: leaf.clone(),
+                    derivation_path: format!("m/86'/{coin}'/{account}'/0/{index}"),
+                },
+            );
+        }
+        Ok(resolved)
+    }
+
+    fn batch_script_path_keys(
+        &self,
+        psbt: &Psbt,
+        indices: &[usize],
+        external: bool,
+    ) -> Result<std::collections::BTreeMap<usize, (String, String)>, String> {
+        Ok(self
+            .batch_script_path_inputs(psbt, indices, external)?
+            .into_iter()
+            .map(|(index, reveal)| {
+                (
+                    index,
+                    (reveal.leaf.pubkey.to_string(), reveal.derivation_path),
+                )
+            })
+            .collect())
+    }
+
+    /// A commit this batch may vouch for: every input is a classified,
+    /// currently unspent wallet coin that carries no inscription, rune or rare
+    /// sat, and the transaction has no runestone. Its outputs therefore hold
+    /// only common sats from this wallet, at values the unsigned transaction
+    /// states exactly.
+    fn batch_commit_is_plain(&self, psbt: &Psbt) -> bool {
+        if !self.asset_state_is_current()
+            || ordinals::Runestone::decipher(&psbt.unsigned_tx).is_some()
+        {
+            return false;
+        }
+        let unspent: std::collections::HashMap<_, _> = std::iter::once(&self.vault_wallet)
+            .chain(self.payment_wallet.iter())
+            .flat_map(|wallet| self.current_unspent(wallet))
+            .map(|utxo| (utxo.outpoint, utxo.txout))
+            .collect();
+        (0..psbt.inputs.len()).all(|index| {
+            let outpoint = psbt.unsigned_tx.input[index].previous_output;
+            psbt.spend_utxo(index).is_ok_and(|prevout| {
+                unspent.get(&outpoint) == Some(prevout)
+                    && self.owns_output_script(&prevout.script_pubkey)
+            }) && self.classified_outpoints.contains(&outpoint)
+                && !self.inscribed_utxos.contains(&outpoint)
+                && !self.rare_sat_outpoints.contains_key(&outpoint)
+                && !self.outpoint_runes.contains_key(&outpoint)
+        })
+    }
+
+    /// True when entry `position` is an inscription reveal whose every input
+    /// that is not a wallet script spends an output of a plain commit
+    /// ([`Self::batch_commit_is_plain`]) carried by another entry of this
+    /// batch, through an approved reveal leaf with an ord envelope. Such an
+    /// entry needs no backend review: the commit it spends is this wallet's
+    /// own, and need not be broadcast yet.
+    pub(crate) fn in_batch_reveal(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        position: usize,
+    ) -> Result<bool, String> {
+        use base64::Engine;
+        let decode = |entry: &crate::psbt_batch::PsbtSigningEntryV1| -> Option<Psbt> {
+            if entry.purchase.is_some() || entry.sale.is_some() || entry.parent_evidence.is_some() {
+                return None;
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&entry.psbt)
+                .ok()?;
+            let mut psbt = Psbt::deserialize(&bytes).ok()?;
+            self.enrich_and_validate_prevouts(&mut psbt).ok()?;
+            Some(psbt)
+        };
+        let Some(entry) = request.entries.get(position) else {
+            return Ok(false);
+        };
+        let Some(psbt) = decode(entry) else {
+            return Ok(false);
+        };
+        if ordinals::Runestone::decipher(&psbt.unsigned_tx).is_some() {
+            return Ok(false);
+        }
+        let Ok(indices) = self.selected_signing_inputs(&psbt, Some(&entry.effective_options()?))
+        else {
+            return Ok(false);
+        };
+        let reveals = self.batch_script_path_inputs(&psbt, &indices, false)?;
+        let mut foreign = 0usize;
+        for index in 0..psbt.inputs.len() {
+            let prevout = psbt
+                .spend_utxo(index)
+                .map_err(|_| "Missing selected prevout")?;
+            if self.owns_output_script(&prevout.script_pubkey) {
+                continue;
+            }
+            foreign += 1;
+            let Some(reveal) = reveals.get(&index) else {
+                return Ok(false);
+            };
+            if !Self::tapscript_has_ord_envelope(&reveal.leaf.script) {
+                return Ok(false);
+            }
+            let outpoint = psbt.unsigned_tx.input[index].previous_output;
+            let mut commits = request
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != position)
+                .filter_map(|(_, sibling)| decode(sibling))
+                .filter(|commit| commit.unsigned_tx.compute_txid() == outpoint.txid);
+            let (Some(commit), None) = (commits.next(), commits.next()) else {
+                return Ok(false);
+            };
+            if commit.unsigned_tx.output.get(outpoint.vout as usize) != Some(prevout)
+                || !self.batch_commit_is_plain(&commit)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(foreign > 0)
+    }
+
+    /// Entry ids [`Self::in_batch_reveal`] reviews locally. Hosts skip the
+    /// backend generic review for exactly these entries, and use the wallet's
+    /// own analysis for their display.
+    pub fn batch_reveal_entry_ids(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<Vec<String>, String> {
+        request.validate()?;
+        let mut ids = Vec::new();
+        for (position, entry) in request.entries.iter().enumerate() {
+            if self.in_batch_reveal(request, position)? {
+                ids.push(entry.id.clone());
+            }
+        }
+        Ok(ids)
     }
 
     /// Sign-only, synchronous and all-or-nothing at the result boundary. No
@@ -9060,19 +9326,26 @@ impl ZincWallet {
         bitcoin::secp256k1::XOnlyPublicKey::from_slice(&bytes[2..34]).ok()
     }
 
-    fn sign_inscription_script_paths(
+    /// The (input, key, leaf) triples the reveal signer may sign. Read-only:
+    /// the single-PSBT signer, the batch planner and the finalizer all use
+    /// this one decision, so none of them can approve a leaf the others would
+    /// refuse.
+    ///
+    /// SECURITY: an empty [0,0,0,0] origin fingerprint is chosen by whoever
+    /// authored the PSBT and our reveal pubkey is public, so neither proves
+    /// anything. Every leaf approved here must be cryptographically bound to
+    /// the prevout being spent, or the signer is a blind-signing oracle that
+    /// will sign an arbitrary tapscript against an arbitrary sighash.
+    pub(crate) fn approved_inscription_leaves(
         &self,
-        psbt: &mut Psbt,
-        finalize: bool,
+        psbt: &Psbt,
         indices: Option<&[usize]>,
-    ) -> Result<(), String> {
-        use bitcoin::secp256k1::{Message, Secp256k1};
-        use bitcoin::sighash::{Prevouts, SighashCache};
+    ) -> Result<Vec<ApprovedRevealLeaf>, String> {
+        use bitcoin::secp256k1::Secp256k1;
 
-        let secp = Secp256k1::new();
+        let secp = Secp256k1::verification_only();
         let network = self.vault_wallet.network();
 
-        // 1. Collect all prevouts for sighash calculation
         let mut prevouts = Vec::with_capacity(psbt.unsigned_tx.input.len());
         for (i, input) in psbt.inputs.iter().enumerate() {
             let utxo = input
@@ -9081,13 +9354,12 @@ impl ZincWallet {
                 .or_else(|| {
                     input.non_witness_utxo.as_ref().and_then(|tx| {
                         tx.output
-                            .get(psbt.unsigned_tx.input[i].previous_output.vout as usize)
+                            .get(psbt.unsigned_tx.input.get(i)?.previous_output.vout as usize)
                     })
                 })
                 .ok_or_else(|| format!("Missing witness_utxo for input #{i}"))?;
             prevouts.push(utxo.clone());
         }
-        let prevouts_all = Prevouts::All(&prevouts);
 
         // Outpoints the wallet can actually see as its own. An inscription
         // commit that has not been broadcast yet will NOT be in here, which is
@@ -9109,30 +9381,10 @@ impl ZincWallet {
         let derived_pubkey_hex =
             self.derive_public_key_internal(86, network, account, effective_index)?;
 
-        // 2. Decide which (input, key, leaf) triples we are allowed to sign.
-        //
-        // SECURITY: an empty [0,0,0,0] origin fingerprint is chosen by whoever
-        // authored the PSBT and our reveal pubkey is public, so neither proves
-        // anything. Every leaf we sign must be cryptographically bound to the
-        // prevout being spent, or this function is a blind-signing oracle that
-        // will sign an arbitrary tapscript against an arbitrary sighash.
-        struct ApprovedLeaf {
-            input_index: usize,
-            pubkey: bitcoin::secp256k1::XOnlyPublicKey,
-            script: bitcoin::ScriptBuf,
-            leaf_version: bitcoin::taproot::LeafVersion,
-        }
-        let mut approved: Vec<ApprovedLeaf> = Vec::new();
-
+        let mut approved = Vec::new();
         for (i, input) in psbt.inputs.iter().enumerate() {
-            if let Some(allowed) = indices {
-                if !allowed.contains(&i) {
-                    continue;
-                }
-            }
-
-            if input.tap_key_sig.is_some() || !input.tap_script_sigs.is_empty() {
-                continue; // Already signed
+            if indices.is_some_and(|allowed| !allowed.contains(&i)) {
+                continue;
             }
 
             // The prevout must be taproot, and its output key is the anchor
@@ -9196,25 +9448,55 @@ impl ZincWallet {
                         continue;
                     }
 
-                    approved.push(ApprovedLeaf {
+                    approved.push(ApprovedRevealLeaf {
                         input_index: i,
                         pubkey: *pubkey,
                         script: script.clone(),
                         leaf_version: *leaf_version,
+                        control_block: control_block.clone(),
                     });
                 }
             }
         }
+        Ok(approved)
+    }
 
+    fn sign_inscription_script_paths(
+        &self,
+        psbt: &mut Psbt,
+        indices: Option<&[usize]>,
+    ) -> Result<(), String> {
+        use bitcoin::secp256k1::{Message, Secp256k1};
+        use bitcoin::sighash::{Prevouts, SighashCache};
+
+        // Decide which (input, key, leaf) triples we are allowed to sign.
+        // An input that already carries a signature is left alone.
+        let approved: Vec<_> = self
+            .approved_inscription_leaves(psbt, indices)?
+            .into_iter()
+            .filter(|leaf| {
+                let input = &psbt.inputs[leaf.input_index];
+                input.tap_key_sig.is_none() && input.tap_script_sigs.is_empty()
+            })
+            .collect();
         if approved.is_empty() {
             return Ok(());
         }
 
-        // 3. Sign the approved leaves.
+        let secp = Secp256k1::new();
+        let prevouts: Vec<_> = (0..psbt.inputs.len())
+            .map(|i| {
+                Self::declared_prevout(psbt, i)
+                    .cloned()
+                    .ok_or_else(|| format!("Missing witness_utxo for input #{i}"))
+            })
+            .collect::<Result<_, _>>()?;
+        let prevouts_all = Prevouts::All(&prevouts);
+
+        // Sign the approved leaves.
         let priv_key = self.derive_private_key(86, 0, 0)?;
         let keypair = priv_key.keypair(&secp);
         let mut cache = SighashCache::new(&psbt.unsigned_tx);
-        let mut key_found = false;
 
         for leaf in &approved {
             let i = leaf.input_index;
@@ -9255,14 +9537,105 @@ impl ZincWallet {
             psbt.inputs[i]
                 .tap_script_sigs
                 .insert((leaf.pubkey, leaf_hash), tap_sig);
-            key_found = true;
         }
 
-        if key_found && finalize {
-            // Note: Full script-path finalization is complex (needs script + control block).
-            // We leave it to the dApp or BDK if possible, or implement minimal reveal finalizer here.
-        }
+        Ok(())
+    }
 
+    /// True when `script` is exactly `<key> OP_CHECKSIG` followed by one or
+    /// more ordinals envelopes (`OP_FALSE OP_IF <pushes> OP_ENDIF`). Our one
+    /// signature is then the whole witness stack; any other leaf may need
+    /// more than we know how to supply, so it is never finalized here.
+    fn is_single_key_reveal_leaf(
+        script: &bitcoin::Script,
+        key: bitcoin::secp256k1::XOnlyPublicKey,
+    ) -> bool {
+        use bitcoin::opcodes::all::{OP_CHECKSIG, OP_ENDIF, OP_IF};
+        use bitcoin::script::Instruction;
+        let Ok(instructions) = script.instructions().collect::<Result<Vec<_>, _>>() else {
+            return false;
+        };
+        let needle = key.serialize();
+        let [Instruction::PushBytes(first), Instruction::Op(checksig), rest @ ..] =
+            instructions.as_slice()
+        else {
+            return false;
+        };
+        if first.as_bytes() != needle || *checksig != OP_CHECKSIG || rest.is_empty() {
+            return false;
+        }
+        let mut cursor = rest;
+        while !cursor.is_empty() {
+            let [Instruction::PushBytes(empty), Instruction::Op(op_if), tail @ ..] = cursor else {
+                return false;
+            };
+            if !empty.is_empty() || *op_if != OP_IF {
+                return false;
+            }
+            let Some(end) = tail
+                .iter()
+                .position(|instruction| *instruction == Instruction::Op(OP_ENDIF))
+            else {
+                return false;
+            };
+            if !tail[..end].iter().all(|instruction| match instruction {
+                Instruction::PushBytes(_) => true,
+                Instruction::Op(op) => matches!(
+                    op.classify(bitcoin::opcodes::ClassifyContext::TapScript),
+                    bitcoin::opcodes::Class::PushNum(_)
+                ),
+            }) {
+                return false;
+            }
+            cursor = &tail[end + 1..];
+        }
+        true
+    }
+
+    /// Complete the witness of each selected reveal input this wallet signed:
+    /// `[signature, leaf script, control block]` (BIP 341 script path). Only
+    /// an approved single-key reveal leaf with exactly our one signature is
+    /// finalized; anything else is left as it was signed.
+    fn finalize_inscription_script_paths(
+        &self,
+        psbt: &mut Psbt,
+        indices: &[usize],
+    ) -> Result<(), String> {
+        for leaf in self.approved_inscription_leaves(psbt, Some(indices))? {
+            let input = &psbt.inputs[leaf.input_index];
+            let leaf_hash =
+                bitcoin::taproot::TapLeafHash::from_script(&leaf.script, leaf.leaf_version);
+            let Some(signature) = input.tap_script_sigs.get(&(leaf.pubkey, leaf_hash)) else {
+                continue;
+            };
+            if input.final_script_witness.is_some()
+                || input.final_script_sig.is_some()
+                || input.tap_scripts.len() != 1
+                || input.tap_script_sigs.len() != 1
+                || input.tap_key_sig.is_some()
+                || !input.partial_sigs.is_empty()
+                || leaf.leaf_version != bitcoin::taproot::LeafVersion::TapScript
+                || !Self::is_single_key_reveal_leaf(&leaf.script, leaf.pubkey)
+            {
+                continue;
+            }
+            let witness = bitcoin::Witness::from_slice(&[
+                signature.to_vec(),
+                leaf.script.to_bytes(),
+                leaf.control_block.serialize(),
+            ]);
+            let input = &mut psbt.inputs[leaf.input_index];
+            // BIP 174 finalizer: keep the UTXO and unknown records, drop the
+            // signing data the final witness now carries.
+            *input = bitcoin::psbt::Input {
+                non_witness_utxo: input.non_witness_utxo.take(),
+                witness_utxo: input.witness_utxo.take(),
+                final_script_witness: Some(witness),
+                unknown: std::mem::take(&mut input.unknown),
+                proprietary: std::mem::take(&mut input.proprietary),
+                ..Default::default()
+            };
+        }
         Ok(())
     }
 

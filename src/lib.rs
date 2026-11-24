@@ -4530,6 +4530,23 @@ impl ZincWasmWallet {
         serde_json::to_string(&plan).map_err(|_| JsValue::from_str("Plan serialization failed"))
     }
 
+    /// Ids of batch entries that reveal an inscription from a plain commit in
+    /// the same batch. Hosts skip the backend generic review for exactly these
+    /// entries; Core reviews them from the wallet's own classification.
+    #[wasm_bindgen(js_name = batchRevealEntryIds)]
+    pub fn batch_reveal_entry_ids(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let ids = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .batch_reveal_entry_ids(&request)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&ids).map_err(|_| JsValue::from_str("Id serialization failed"))
+    }
+
     /// Review-only external counterpart. A software review cannot be reused.
     #[wasm_bindgen(js_name = preflightExternalPsbtBatch)]
     pub fn preflight_external_psbt_batch(&self, request_json: &str) -> Result<String, JsValue> {

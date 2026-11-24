@@ -319,13 +319,35 @@ impl PsbtSigningEntryV1 {
         indices: &[usize],
         network: bitcoin::Network,
     ) -> Result<(), String> {
+        self.verify_prepared_operations_with_script_paths(
+            psbt,
+            indices,
+            network,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    /// `script_paths` holds the selected inputs the wallet resolved to one
+    /// approved inscription-reveal leaf, with that leaf's key and full path.
+    /// Every other script path stays refused.
+    pub(crate) fn verify_prepared_operations_with_script_paths(
+        &self,
+        psbt: &Psbt,
+        indices: &[usize],
+        network: bitcoin::Network,
+        script_paths: &std::collections::BTreeMap<usize, (String, String)>,
+    ) -> Result<(), String> {
         for &index in indices {
             let input = &psbt.inputs[index];
             let prevout = psbt
                 .spend_utxo(index)
                 .map_err(|_| "Missing selected prevout")?;
-            // This initial batch subset is descriptor key spends only. Arbitrary
-            // script paths and multiple selected keys/leaves belong to milestone 4.
+            if script_paths.contains_key(&index) {
+                continue;
+            }
+            // Batch signing covers descriptor key spends and, through
+            // `script_paths`, approved inscription-reveal leaves. Arbitrary
+            // script paths and multiple selected keys/leaves stay refused.
             if !input.tap_scripts.is_empty()
                 || !input.tap_script_sigs.is_empty()
                 || input.tap_merkle_root.is_some()
@@ -356,7 +378,10 @@ impl PsbtSigningEntryV1 {
                     return Err("Selected address does not match the wallet input".into());
                 }
             }
-            let keys = input_key_sources(psbt, operation.input_index)?;
+            let keys = match script_paths.get(&operation.input_index) {
+                Some(key) => vec![key.clone()],
+                None => input_key_sources(psbt, operation.input_index)?,
+            };
             if !keys.iter().any(|(key, path)| {
                 operation
                     .public_key

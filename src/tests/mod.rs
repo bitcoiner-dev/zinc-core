@@ -40,6 +40,7 @@ pub mod watch_and_xpub;
 
 pub mod index_account_scope;
 
+pub mod batch_reveal;
 pub mod scoped_signing;
 pub mod v3_funding;
 

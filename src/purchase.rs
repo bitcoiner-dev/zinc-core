@@ -295,9 +295,27 @@ impl ZincWallet {
         let options = capture.entry.effective_options()?;
         let (_, prepared, indices) =
             self.prepare_selected_psbt(&Self::encode_psbt_base64(&psbt), Some(&options), false)?;
-        capture
-            .entry
-            .verify_prepared_operations(&prepared, &indices, self.network())?;
+        // A generic review may cover an approved inscription reveal; a
+        // purchase or sale never signs a script path here.
+        let script_paths = if capture.entry.purchase.is_none() && capture.entry.sale.is_none() {
+            self.batch_script_path_inputs(&prepared, &indices, false)?
+                .into_iter()
+                .map(|(index, reveal)| {
+                    (
+                        index,
+                        (reveal.leaf.pubkey.to_string(), reveal.derivation_path),
+                    )
+                })
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        capture.entry.verify_prepared_operations_with_script_paths(
+            &prepared,
+            &indices,
+            self.network(),
+            &script_paths,
+        )?;
         let mut known = HashMap::<(Txid, u32), Vec<(String, u64)>>::new();
         for inscription in self
             .inscriptions
@@ -1704,7 +1722,9 @@ impl ZincWallet {
             .iter()
             .enumerate()
             .map(|(index, entry)| {
-                if self.signature_authorization_plan(request, index)?.is_some() {
+                if self.signature_authorization_plan(request, index)?.is_some()
+                    || self.in_batch_reveal(request, index)?
+                {
                     return Ok(None);
                 }
                 if entry.purchase.is_none()
