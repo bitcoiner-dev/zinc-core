@@ -153,7 +153,7 @@ fn prepare_offer_acceptance_returns_plan_for_valid_offer() {
 
     assert_eq!(plan.seller_input_index, 0);
     assert_eq!(plan.input_count, 2);
-    assert!(!plan.offer_id.is_empty());
+    assert_ne!(plan.offer_id.len(), 0);
 }
 
 #[test]

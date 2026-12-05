@@ -180,7 +180,7 @@ mod tests {
             .enumerate()
             .filter(|(vout, _)| *vout != recipient_vout)
             .collect();
-        assert!(!change_outputs.is_empty());
+        assert_ne!(change_outputs.len(), 0);
         for (_, output) in &change_outputs {
             let (keychain, _) = wallet
                 .vault_wallet

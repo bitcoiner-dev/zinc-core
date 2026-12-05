@@ -213,7 +213,7 @@ mod tests {
             .apply_sync(vault_update, Some(disconnected_payment_update))
             .expect_err("disconnected payment update must fail preflight");
 
-        assert!(!error.is_empty());
+        assert_ne!(error.len(), 0);
         assert_eq!(
             wallet.vault_wallet.latest_checkpoint().height(),
             vault_tip_before

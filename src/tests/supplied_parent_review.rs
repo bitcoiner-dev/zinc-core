@@ -346,7 +346,7 @@ async fn review_case(
     let review = review.unwrap_or_else(|err| panic!("{case}: apply {err}"));
     assert!(!review.assets_verified);
     assert!(review.sat_flow_reliable);
-    assert!(review.inscriptions_burned.is_empty());
+    assert_eq!(review.inscriptions_burned.len(), 0);
     let pending = review.unconfirmed_delivery.as_ref().unwrap();
     assert_eq!(pending.inscription_ids.len(), ids.len());
     assert!(pending.incomplete_output_classification);

@@ -61,16 +61,22 @@ fn locking_a_wallet_removes_live_signing_material() {
         old_signer_handle.ids().is_empty(),
         "an old BDK signer handle must not retain signing capability after lock"
     );
-    assert!(wallet
-        .vault_wallet
-        .get_signers(KeychainKind::External)
-        .ids()
-        .is_empty());
-    assert!(wallet
-        .vault_wallet
-        .get_signers(KeychainKind::Internal)
-        .ids()
-        .is_empty());
+    assert_eq!(
+        wallet
+            .vault_wallet
+            .get_signers(KeychainKind::External)
+            .ids()
+            .len(),
+        0
+    );
+    assert_eq!(
+        wallet
+            .vault_wallet
+            .get_signers(KeychainKind::Internal)
+            .ids()
+            .len(),
+        0
+    );
 }
 
 #[test]

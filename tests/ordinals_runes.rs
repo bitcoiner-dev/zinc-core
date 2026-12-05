@@ -141,13 +141,16 @@ fn rune_transfer_with_edict_annotates_outputs() {
     let actions = analysis.rune_actions.as_ref().expect("rune actions");
     assert!(actions.has_runestone);
     assert_eq!(actions.edict_count, 1);
-    assert!(actions.burned.is_empty());
+    assert_eq!(actions.burned, [] as [zinc_core::ordinals::RuneAmount; 0]);
     assert_eq!(analysis.inputs[0].runes.len(), 1);
     assert_eq!(analysis.inputs[0].runes[0].amount, "1200");
     assert_eq!(analysis.outputs[0].runes.len(), 1);
     assert_eq!(analysis.outputs[0].runes[0].rune_id, DOG);
     assert_eq!(analysis.outputs[0].runes[0].amount, "1200");
-    assert!(analysis.outputs[1].runes.is_empty());
+    assert_eq!(
+        analysis.outputs[1].runes,
+        [] as [zinc_core::ordinals::RuneAmount; 0]
+    );
     assert!(analysis.outputs[2].is_op_return);
     assert!(analysis.fee_rate_sat_vb.is_some());
 }
@@ -277,7 +280,10 @@ fn mint_without_terms_is_flagged_and_warns() {
     let actions = analysis.rune_actions.as_ref().expect("rune actions");
     assert!(actions.mint_amount_unknown);
     assert!(actions.mint.as_ref().unwrap().amount.is_none());
-    assert!(analysis.outputs[0].runes.is_empty());
+    assert_eq!(
+        analysis.outputs[0].runes,
+        [] as [zinc_core::ordinals::RuneAmount; 0]
+    );
 }
 
 #[test]
@@ -384,7 +390,10 @@ fn partial_scope_skips_rune_simulation_and_warns() {
     );
 
     assert!(analysis.rune_actions.is_none());
-    assert!(analysis.outputs[0].runes.is_empty());
+    assert_eq!(
+        analysis.outputs[0].runes,
+        [] as [zinc_core::ordinals::RuneAmount; 0]
+    );
     assert!(analysis
         .warnings
         .iter()

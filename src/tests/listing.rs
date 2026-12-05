@@ -893,12 +893,12 @@ fn wallet_create_listing_purchase_funds_and_signs_buyer_inputs_only() {
     );
     assert!(psbt.inputs[1].final_script_witness.is_none());
 
-    for index in 0..psbt.inputs.len() {
+    for (index, input) in psbt.inputs.iter().enumerate() {
         if index == 1 {
             continue;
         }
         assert!(
-            input_has_signature(&psbt.inputs[index]),
+            input_has_signature(input),
             "buyer input {index} must be signed"
         );
     }

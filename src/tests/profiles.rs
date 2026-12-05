@@ -226,5 +226,5 @@ fn test_seed_wallet_full_capability() {
     let sig = wallet_from_mnemonic
         .sign_message(&addr, "zinc seed capability")
         .expect("seed profile signs");
-    assert!(!sig.is_empty());
+    assert_ne!(sig.len(), 0);
 }

@@ -10,7 +10,7 @@ fn test_full_creation_flow() {
     let words = &wallet_res.words;
 
     assert_eq!(words.len(), 12);
-    assert!(!phrase.is_empty());
+    assert_ne!(phrase, "");
 
     // 2. Encrypt Wallet under a random keystore DEK.
     let key = generate_vault_key_internal();

@@ -1188,7 +1188,7 @@ mod tests {
                 .unwrap()
                 .default_transfer_without_runestone
         );
-        assert!(!burned.rune_actions.as_ref().unwrap().burned.is_empty());
+        assert_ne!(burned.rune_actions.as_ref().unwrap().burned.len(), 0);
         assert!(burned
             .findings
             .iter()

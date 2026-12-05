@@ -1055,11 +1055,10 @@ impl ZincWallet {
             for index in &owned_indices {
                 analysis.inputs[*index].is_mine = true;
             }
-            let input_value = money((0..psbt.inputs.len()).map(|i| {
-                psbt.spend_utxo(i)
-                    .map(|o| o.value.to_sat())
-                    .unwrap_or(u64::MAX)
-            }))?;
+            let input_value = money(
+                (0..psbt.inputs.len())
+                    .map(|i| psbt.spend_utxo(i).map_or(u64::MAX, |o| o.value.to_sat())),
+            )?;
             let output_value = money(psbt.unsigned_tx.output.iter().map(|o| o.value.to_sat()))?;
             let fee = input_value
                 .checked_sub(output_value)
@@ -1182,11 +1181,7 @@ impl ZincWallet {
                 owned_indices
                     .iter()
                     .filter(|i| !inscribed_inputs.contains(i))
-                    .map(|i| {
-                        psbt.spend_utxo(*i)
-                            .map(|o| o.value.to_sat())
-                            .unwrap_or(u64::MAX)
-                    }),
+                    .map(|i| psbt.spend_utxo(*i).map_or(u64::MAX, |o| o.value.to_sat())),
             )?;
             let cardinal_returns = money(
                 psbt.unsigned_tx

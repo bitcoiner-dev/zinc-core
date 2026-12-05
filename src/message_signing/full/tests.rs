@@ -123,7 +123,7 @@ fn four_owned_script_families_exact_bytes_and_time_metadata() {
                     let result = verify(&req, Network::Regtest, &proof).unwrap();
                     assert_eq!((result.lock_time, result.sequence), (lock, seq));
                     assert!(!result.current_unspent_established);
-                    assert!(result.selected_outputs.is_empty());
+                    assert_eq!(result.selected_outputs.len(), 0);
                     req.message.push('!');
                     assert!(verify(&req, Network::Regtest, &proof).is_err());
                 }

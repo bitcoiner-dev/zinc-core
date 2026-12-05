@@ -175,7 +175,7 @@ fn nonzero_op_return_burns_inscription() {
         result.inscription_destinations["preserved-inscription"].vout,
         Some(1)
     );
-    assert!(result.outputs[0].inscriptions.is_empty());
+    assert_eq!(result.outputs[0].inscriptions.len(), 0);
     assert!(result
         .warnings
         .iter()
@@ -202,7 +202,7 @@ fn test_survivor_boundary() {
     let result = analyze_psbt(&psbt, &known_inscriptions, bitcoin::Network::Regtest).unwrap();
 
     assert_eq!(result.warning_level, WarningLevel::Safe);
-    assert!(result.inscriptions_burned.is_empty());
+    assert_eq!(result.inscriptions_burned.len(), 0);
 }
 
 #[test]
@@ -367,7 +367,7 @@ fn test_split_transaction_safe() {
 
     assert_eq!(result.warning_level, WarningLevel::Safe);
     assert!(result.inscription_destinations.is_empty());
-    assert!(result.inscriptions_burned.is_empty());
+    assert_eq!(result.inscriptions_burned.len(), 0);
     assert_eq!(result.fee_sats, 1_000);
 }
 

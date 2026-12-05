@@ -258,7 +258,7 @@ fn a_reveal_alone_is_planned_as_a_script_path_after_its_review() {
     // A confirmed commit: the backend review authenticates the parent.
     reveal.inputs[0].non_witness_utxo = Some(commit.unsigned_tx.clone());
     let batch = request(vec![batch_entry("reveal", &reveal, 0, true)]);
-    assert!(wallet.batch_reveal_entry_ids(&batch).unwrap().is_empty());
+    assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
     assert!(wallet
         .preflight_psbt_batch_plan(&batch)
         .unwrap_err()
@@ -351,7 +351,7 @@ fn assert_refused(variant: impl Fn(&mut Case)) {
         mut reveal,
     } = case;
     let batch = commit_and_reveal(&commit, &reveal);
-    assert!(wallet.batch_reveal_entry_ids(&batch).unwrap().is_empty());
+    assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
     crate::purchase::prepare_generic_fixture_reviews(&mut wallet, &batch.entries[..1]).unwrap();
     assert!(review_and_sign(&mut wallet, batch).is_err());
 
@@ -464,7 +464,7 @@ fn a_commit_that_is_not_a_plain_wallet_spend_does_not_vouch_for_its_reveal() {
         .inscribed_utxos
         .insert(commit.unsigned_tx.input[0].previous_output);
     let batch = commit_and_reveal(&commit, &reveal);
-    assert!(wallet.batch_reveal_entry_ids(&batch).unwrap().is_empty());
+    assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
 
     // A reveal that misstates the commit output's value is not its child.
     let Case {
@@ -474,7 +474,7 @@ fn a_commit_that_is_not_a_plain_wallet_spend_does_not_vouch_for_its_reveal() {
     } = case();
     reveal.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(10_001);
     let batch = commit_and_reveal(&commit, &reveal);
-    assert!(wallet.batch_reveal_entry_ids(&batch).unwrap().is_empty());
+    assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
     assert!(wallet
         .preflight_psbt_batch_plan(&batch)
         .unwrap_err()
@@ -488,5 +488,5 @@ fn a_commit_that_is_not_a_plain_wallet_spend_does_not_vouch_for_its_reveal() {
     } = case();
     let mut batch = commit_and_reveal(&commit, &reveal);
     batch.entries.push(batch_entry("again", &commit, 0, true));
-    assert!(wallet.batch_reveal_entry_ids(&batch).unwrap().is_empty());
+    assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
 }

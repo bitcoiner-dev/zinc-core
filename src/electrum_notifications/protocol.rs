@@ -353,14 +353,14 @@ mod tests {
         for network in [Network::Bitcoin, Network::Testnet, Network::Signet] {
             let mut protocol = Protocol::new(&scope(1));
             protocol.start();
-            assert!(protocol.fill_window().is_empty());
+            assert_eq!(protocol.fill_window().len(), 0);
             reply(&mut protocol, 1, json!(["electrs", "1.4"])).unwrap();
-            assert!(protocol.fill_window().is_empty());
+            assert_eq!(protocol.fill_window().len(), 0);
             assert_eq!(
                 reply(&mut protocol, 2, header(network, 0)["hex"].clone()).err(),
                 Some(NotificationFailure::WrongNetwork)
             );
-            assert!(protocol.fill_window().is_empty());
+            assert_eq!(protocol.fill_window().len(), 0);
             assert!(protocol.scripts.is_empty());
         }
     }
@@ -370,7 +370,7 @@ mod tests {
         let mut protocol = verified(40);
         let mut requests = protocol.fill_window();
         assert_eq!(requests.len(), REQUEST_WINDOW);
-        assert!(protocol.fill_window().is_empty());
+        assert_eq!(protocol.fill_window().len(), 0);
         let mut saw_ready = false;
         while let Some(request) = requests.pop() {
             let value: Value = serde_json::from_slice(&request).unwrap();

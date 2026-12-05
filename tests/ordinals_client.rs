@@ -103,8 +103,8 @@ mod tests {
             .get_address_asset_snapshot(ADDR)
             .await
             .expect("404 is treated as an empty snapshot");
-        assert!(snap.inscription_ids.is_empty());
-        assert!(snap.outputs.is_empty());
+        assert_eq!(snap.inscription_ids, [] as [std::string::String; 0]);
+        assert_eq!(snap.outputs, [] as [std::string::String; 0]);
     }
 
     #[tokio::test]

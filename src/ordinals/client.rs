@@ -2084,9 +2084,9 @@ mod tests {
             .await
             .expect("address 404 is currently treated as empty");
 
-        assert!(snapshot.inscription_ids.is_empty());
-        assert!(snapshot.outputs.is_empty());
-        assert!(snapshot.rune_balances.is_empty());
+        assert_eq!(snapshot.inscription_ids.len(), 0);
+        assert_eq!(snapshot.outputs.len(), 0);
+        assert_eq!(snapshot.rune_balances.len(), 0);
         mock.assert_async().await;
     }
 
@@ -2287,7 +2287,7 @@ mod tests {
         let output: OutputResponse =
             serde_json::from_str(r#"{"inscriptions":null,"runes":null}"#).unwrap();
 
-        assert!(output.inscriptions.is_empty());
+        assert_eq!(output.inscriptions.len(), 0);
         assert!(!output.has_protected_assets());
     }
 
@@ -2414,13 +2414,13 @@ mod tests {
     #[test]
     fn parse_runes_balances_handles_null_and_empty_shapes() {
         let null_balances = parse_runes_balances_value(&serde_json::Value::Null);
-        assert!(null_balances.is_empty());
+        assert_eq!(null_balances.len(), 0);
 
         let empty_array_balances = parse_runes_balances_value(&serde_json::json!([]));
-        assert!(empty_array_balances.is_empty());
+        assert_eq!(empty_array_balances.len(), 0);
 
         let empty_object_balances = parse_runes_balances_value(&serde_json::json!({}));
-        assert!(empty_object_balances.is_empty());
+        assert_eq!(empty_object_balances.len(), 0);
     }
 
     #[test]

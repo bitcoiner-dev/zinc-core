@@ -496,8 +496,8 @@ mod tests {
             amounts(&result.output_runes[0]),
             vec![("840000:3".to_string(), 100)]
         );
-        assert!(result.output_runes[1].is_empty());
-        assert!(result.actions.burned.is_empty());
+        assert_eq!(result.output_runes[1].len(), 0);
+        assert_eq!(result.actions.burned.len(), 0);
         assert!(!result.danger);
     }
 
@@ -567,7 +567,7 @@ mod tests {
             amounts(&result.output_runes[0]),
             vec![("840000:3".to_string(), 70)]
         );
-        assert!(result.actions.burned.is_empty());
+        assert_eq!(result.actions.burned.len(), 0);
     }
 
     #[test]
@@ -588,7 +588,7 @@ mod tests {
             amounts(&result.output_runes[1]),
             vec![("840000:3".to_string(), 100)]
         );
-        assert!(result.output_runes[0].is_empty());
+        assert_eq!(result.output_runes[0].len(), 0);
     }
 
     #[test]
@@ -677,7 +677,7 @@ mod tests {
         let tx = tx_with_outputs(Some(&runestone), 2);
         let holdings = vec![vec![(id, 100u128)]];
         let result = simulate_rune_flow(&tx, &holdings, None);
-        assert!(result.output_runes[0].is_empty());
+        assert_eq!(result.output_runes[0].len(), 0);
         assert_eq!(
             amounts(&result.output_runes[1]),
             vec![("840000:3".to_string(), 100)]
@@ -768,7 +768,7 @@ mod tests {
         let result = simulate_rune_flow(&tx, &[Vec::new()], None);
         assert!(result.actions.mint_amount_unknown);
         assert!(result.actions.mint.as_ref().unwrap().amount.is_none());
-        assert!(result.output_runes[0].is_empty());
+        assert_eq!(result.output_runes[0].len(), 0);
         assert!(result
             .warnings
             .iter()

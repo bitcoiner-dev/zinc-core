@@ -2634,7 +2634,7 @@ fn conditional_sale_authorizes_only_named_carrier_for_committed_owned_payment() 
             assert!(analysis.assets_verified);
             assert!(!analysis.sat_flow_reliable);
             assert!(analysis.inscription_destinations.is_empty());
-            assert!(analysis.inscriptions_burned.is_empty());
+            assert_eq!(analysis.inscriptions_burned.len(), 0);
             assert_eq!(
                 analysis.warning_level,
                 crate::ordinals::shield::WarningLevel::Warn

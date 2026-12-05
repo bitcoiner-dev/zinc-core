@@ -489,7 +489,7 @@ mod tests {
             wallet
                 .apply_verified_cancellation_inputs(snapshot.test_with_assets(assets))
                 .unwrap();
-            assert!(wallet.inscriptions.is_empty());
+            assert_eq!(wallet.inscriptions.len(), 0);
             let analysis: serde_json::Value =
                 serde_json::from_str(&wallet.analyze_psbt(&encode(&cancellation)).unwrap())
                     .unwrap();
@@ -655,7 +655,7 @@ mod tests {
         wallet
             .apply_verified_cancellation_inputs(snapshot.test_with_assets(assets))
             .unwrap();
-        assert!(wallet.rune_balances.is_empty());
+        assert_eq!(wallet.rune_balances.len(), 0);
         assert!(wallet.outpoint_runes.is_empty());
         // The original one-input cancellation would consume Rune postage.
         let unsafe_intent = cancel_intent(&wallet, &cancellation, original, input);
@@ -779,7 +779,7 @@ mod tests {
                     "{kind} was accepted as a cardinal coin-control input"
                 );
             }
-            assert!(wallet.inscriptions.is_empty());
+            assert_eq!(wallet.inscriptions.len(), 0);
             assert!(wallet.outpoint_runes.is_empty());
             assert!(wallet.rare_sat_outpoints.is_empty());
         }

@@ -364,7 +364,7 @@ fn display_ownership_rejects_invalid_networks_and_oversized_batches() {
     ] {
         assert!(wallet.indexed_address_ownership(&values).is_err());
     }
-    assert!(wallet.indexed_address_ownership(&[]).unwrap().is_empty());
+    assert_eq!(wallet.indexed_address_ownership(&[]).unwrap().len(), 0);
     assert_eq!(
         wallet
             .indexed_address_ownership(&vec![address.to_string(); 256])

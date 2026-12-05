@@ -3651,7 +3651,7 @@ mod tests {
                 ] {
                     #[allow(deprecated)] // Still the proof that no signer is persisted.
                     let signers = branch.get_signers(chain);
-                    assert!(signers.ids().is_empty());
+                    assert_eq!(signers.ids().len(), 0);
                 }
             }
             let original = entry.psbt.clone();

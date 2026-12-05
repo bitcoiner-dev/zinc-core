@@ -709,7 +709,7 @@ mod tests {
             .prepare_external_signing_request(&unsigned, None, &capabilities)
             .expect("compatible signer");
 
-        assert!(!request.prepared_psbt_base64.is_empty());
+        assert_ne!(request.prepared_psbt_base64.len(), 0);
         assert_eq!(
             request.requirements.required_inputs,
             vec![ExternalSigningInputRequirementV2 {
