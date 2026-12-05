@@ -1,6 +1,6 @@
 [package]
 name = "zinc-core"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -14,18 +14,26 @@ categories = ["cryptography::cryptocurrencies", "wasm"]
 include = [
     "Cargo.toml",
     "README.md",
+    "GENERIC_SIGNING.md",
+    "MESSAGE_PROOFS.md",
+    "CPFP.md",
     "LICENSE",
     "CHANGELOG.md",
     "SECURITY.md",
     "CONTRIBUTING.md",
+    "RELEASING.md",
     "CODE_OF_CONDUCT.md",
     "assets/**",
     "src/**",
     "tests/**",
+    "test-vectors/**",
     "examples/**",
 ]
 
 [workspace]
+members = [".", "vendor/esplora-client", "vendor/bdk-esplora"]
+default-members = ["."]
+resolver = "2"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -35,15 +43,16 @@ default = []
 debug = []
 
 [dependencies]
-wasm-bindgen = "0.2"
+wasm-bindgen = "=0.2.118"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 log = "0.4"
+web-time = "1.1.0"
 
 # BDK & Bitcoin
-bdk_wallet = "3.1.0"
-bdk_chain = "0.23"
+bdk_wallet = "3.2.1"
+bdk_chain = "0.23.4"
 bitcoin = { version = "0.32", default-features = false, features = ["secp-lowmemory", "secp-recovery", "std"] }
 ordinals = "0.0.15"
 
@@ -60,27 +69,40 @@ base64 = "0.22"
 serde-wasm-bindgen = "0.6"
 nostr = { version = "0.45.1", default-features = false, features = ["std", "nip44"] }
 
+# Security floors for dependencies also used transitively. Consumers have their
+# own lockfiles; a refreshed repository lock alone cannot enforce these minima.
+faster-hex = { version = "0.10.1", default-features = false }
+ctutils = { version = "0.4.4", default-features = false }
+
 # Debug support
 console_error_panic_hook = { version = "0.1" }
-wasm-bindgen-futures = "0.4.58"
+wasm-bindgen-futures = "=0.4.68"
 tracing = "0.1"
 tracing-wasm = "0.2"
 hex = "0.4.3"
-web-sys = { version = "0.3.95", features = ["console"] }
+web-sys = { version = "=0.3.95", features = ["console"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-bdk_esplora = { version = "0.22.1", default-features = false, features = ["async-https-rustls"] }
-esplora-client = { version = "0.12.2", default-features = false, features = ["async-https-rustls"] }
-reqwest = { version = "0.12.5", default-features = false, features = ["json", "rustls-tls"] }
-tokio = { version = "1.37", features = ["time", "sync", "macros"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
+# Certificate distrust must hold for consumers with their own lockfiles too.
+rustls-webpki = { version = "0.103.16", default-features = false }
+webpki-roots = "1.0.10"
+# This floor does not enable Reqwest HTTP/3. It also protects consumers that
+# activate that transport through feature unification in their own workspace.
+quinn-proto = { version = "0.11.19", default-features = false }
+bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0", path = "vendor/bdk-esplora", default-features = false, features = ["async-https-rustls"] }
+esplora-client = { package = "zinc-esplora-client", version = "=0.1.0", path = "vendor/esplora-client", default-features = false, features = ["async-https-rustls"] }
+reqwest = { version = "0.12.5", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tokio = { version = "1.53.3", features = ["time", "sync", "macros", "net", "io-util"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 futures-util = "0.3.32"
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-bdk_esplora = { version = "0.22.1", default-features = false, features = ["async-https"] }
-esplora-client = { version = "0.12.2", default-features = false, features = ["async"] }
-reqwest = { version = "0.12.5", default-features = false, features = ["json"] }
-js-sys = "0.3"
+bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0", path = "vendor/bdk-esplora", default-features = false, features = ["async-https"] }
+esplora-client = { package = "zinc-esplora-client", version = "=0.1.0", path = "vendor/esplora-client", default-features = false, features = ["async"] }
+reqwest = { version = "0.12.5", default-features = false, features = ["json", "stream"] }
+js-sys = "=0.3.95"
 futures-util = "0.3.32"
 
 [target.wasm32-unknown-unknown.dependencies]
@@ -88,11 +110,11 @@ gloo-timers = { version = "0.3.0", features = ["futures"] }
 
 [dev-dependencies]
 
-wasm-bindgen-test = "0.3"
+wasm-bindgen-test = "=0.3.68"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 mockito = "1.7.1"
-tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [profile.release]
 # NOTE: Do NOT use opt-level "z" here. It causes LLVM to miscompile Rc

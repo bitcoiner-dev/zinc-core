@@ -5,7 +5,6 @@
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_chain::Merge;
-use bdk_esplora::EsploraAsyncExt;
 
 use bdk_wallet::descriptor::{Descriptor, DescriptorPublicKey, IntoWalletDescriptor};
 use bdk_wallet::signer::SignersContainer;
@@ -64,7 +63,7 @@ pub(crate) async fn broadcast_esplora_transaction<S: esplora_client::Sleeper>(
 /// `wasm32-unknown-unknown` with "time not implemented on this platform".
 /// This helper provides the same value via `js_sys::Date::now()` on WASM
 /// and the standard library on native targets.
-fn wasm_now_secs() -> u64 {
+pub(crate) fn wasm_now_secs() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
         (js_sys::Date::now() / 1000.0) as u64
@@ -91,8 +90,55 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
         .map_err(|e| format!("Security Violation: input #{input_index} has no spend UTXO: {e}"))?;
     let secp = Secp256k1::verification_only();
     let mut verified_count = 0usize;
+    // The signature's own mode establishes what it actually commits to. It
+    // must also equal the mode in the caller-approved PSBT (including the
+    // standard absent-field default); returned metadata cannot redefine it.
+    let expected_sighash = input.sighash_type.map_or(
+        u32::from(!prevout.script_pubkey.is_p2tr()),
+        bitcoin::psbt::PsbtSighashType::to_u32,
+    );
+    let require_approved_sighash = |actual: u32| -> Result<(), String> {
+        if actual != expected_sighash {
+            return Err(format!(
+                "Security Violation: input #{input_index} signature does not match approved sighash {expected_sighash:#04x}"
+            ));
+        }
+        Ok(())
+    };
+    let nested_redeem = input.redeem_script.as_ref().filter(|script| {
+        prevout.script_pubkey.is_p2sh()
+            && script.is_p2wpkh()
+            && script.to_p2sh() == prevout.script_pubkey
+    });
+    if let Some(script_sig) = input.final_script_sig.as_ref().filter(|s| !s.is_empty()) {
+        let redeem = nested_redeem.ok_or_else(|| {
+            format!("Security Violation: input #{input_index} has an unsupported final scriptSig")
+        })?;
+        let push = bitcoin::script::PushBytesBuf::try_from(redeem.as_bytes().to_vec())
+            .map_err(|_| "Security Violation: Invalid nested witness program".to_string())?;
+        let expected = bitcoin::script::Builder::new()
+            .push_slice(push)
+            .into_script();
+        if *script_sig != expected {
+            return Err(format!(
+                "Security Violation: input #{input_index} final scriptSig changed the approved redeem script"
+            ));
+        }
+    }
+    if input.final_script_witness.is_some()
+        && nested_redeem.is_some()
+        && input
+            .final_script_sig
+            .as_ref()
+            .is_none_or(|script| script.is_empty())
+    {
+        return Err(format!(
+            "Security Violation: input #{input_index} finalized nested witness is missing its redeem script"
+        ));
+    }
 
     if let Some(signature) = input.tap_key_sig {
+        require_approved_sighash(u32::from(signature.sighash_type as u8))?;
         if !prevout.script_pubkey.is_p2tr() {
             return Err(format!(
                 "Security Violation: input #{input_index} has a Taproot key signature for a non-P2TR prevout"
@@ -127,7 +173,10 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
     }
 
     for (pubkey, signature) in &input.partial_sigs {
-        let signing_script = if prevout.script_pubkey.is_p2wpkh() {
+        require_approved_sighash(signature.sighash_type as u32)?;
+        let signing_script = if prevout.script_pubkey.is_p2wpkh()
+            || prevout.script_pubkey.is_p2pkh()
+        {
             &prevout.script_pubkey
         } else if prevout.script_pubkey.is_p2sh()
             && input
@@ -147,11 +196,13 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
                 "Security Violation: input #{input_index} uses unsupported external ECDSA script type"
             ));
         };
-        let expected_script = bitcoin::ScriptBuf::new_p2wpkh(
-            &pubkey
-                .wpubkey_hash()
-                .map_err(|e| format!("Security Violation: uncompressed external pubkey: {e}"))?,
-        );
+        let expected_script = if signing_script.is_p2pkh() {
+            bitcoin::ScriptBuf::new_p2pkh(&pubkey.pubkey_hash())
+        } else {
+            bitcoin::ScriptBuf::new_p2wpkh(&pubkey.wpubkey_hash().map_err(|error| {
+                format!("Security Violation: uncompressed external pubkey: {error}")
+            })?)
+        };
         if expected_script.as_script() != signing_script.as_script() {
             return Err(format!(
                 "Security Violation: input #{input_index} ECDSA pubkey is not authorized by the prevout"
@@ -175,6 +226,7 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
             let signature = bitcoin::taproot::Signature::from_slice(items[0]).map_err(|e| {
                 format!("Security Violation: invalid finalized Taproot signature: {e}")
             })?;
+            require_approved_sighash(u32::from(signature.sighash_type as u8))?;
             let output_key =
                 XOnlyPublicKey::from_slice(&prevout.script_pubkey.as_bytes()[2..34])
                     .map_err(|e| format!("Security Violation: invalid P2TR output key: {e}"))?;
@@ -207,6 +259,7 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
             let signature = bitcoin::ecdsa::Signature::from_slice(items[0]).map_err(|e| {
                 format!("Security Violation: invalid finalized ECDSA signature: {e}")
             })?;
+            require_approved_sighash(signature.sighash_type as u32)?;
             let pubkey = bitcoin::PublicKey::from_slice(items[1])
                 .map_err(|e| format!("Security Violation: invalid finalized ECDSA pubkey: {e}"))?;
             let signing_script = input
@@ -254,18 +307,52 @@ fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(
     Ok(())
 }
 
+/// One inscription-reveal leaf the wallet may sign on one input: it pushes the
+/// active reveal key, the control block commits it to the prevout's output
+/// key, and the prevout is a wallet UTXO or the leaf carries an ord envelope.
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovedRevealLeaf {
+    pub input_index: usize,
+    pub pubkey: bitcoin::secp256k1::XOnlyPublicKey,
+    pub script: bitcoin::ScriptBuf,
+    pub leaf_version: bitcoin::taproot::LeafVersion,
+    pub control_block: bitcoin::taproot::ControlBlock,
+}
+
+/// A batch input resolved to one approved reveal leaf and the wallet key path
+/// that signs it.
+#[derive(Debug, Clone)]
+pub(crate) struct BatchRevealInput {
+    pub leaf: ApprovedRevealLeaf,
+    pub derivation_path: String,
+}
+
 /// Optional controls for PSBT signing behavior.
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignOptions {
     /// Restrict signing to specific input indices.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_inputs: Option<Vec<usize>>,
+    /// Optional exact address constraint for every selected input. These only
+    /// narrow already-owned signing operations; addresses never grant ownership.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_addresses: Option<Vec<SigningAddressConstraintV1>>,
     /// Override the PSBT sighash type as raw `u8`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sighash: Option<u8>,
     /// If true, finalize the PSBT after signing (for internal wallet use).
     /// Defaults to false for dApp/marketplace compatibility.
     #[serde(default)]
     pub finalize: bool,
+}
+
+/// Caller-declared address for one selected input, checked against its prevout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SigningAddressConstraintV1 {
+    pub input_index: usize,
+    pub address: String,
 }
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -1012,6 +1099,14 @@ unsafe impl Send for WasmSleep {}
 
 #[cfg(target_arch = "wasm32")]
 impl esplora_client::Sleeper for WasmSleeper {
+    fn before_request(
+        url: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(crate::backend_pacing::before_request(url))
+    }
+    fn after_response(url: &str, status: u16, retry_after: Option<&str>) {
+        crate::backend_pacing::after_response(url, status, retry_after);
+    }
     type Sleep = WasmSleep;
     fn sleep(dur: std::time::Duration) -> Self::Sleep {
         WasmSleep(gloo_timers::future::TimeoutFuture::new(
@@ -1030,6 +1125,14 @@ pub struct TokioSleeper;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl esplora_client::Sleeper for TokioSleeper {
+    fn before_request(
+        url: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(crate::backend_pacing::before_request(url))
+    }
+    fn after_response(url: &str, status: u16, retry_after: Option<&str>) {
+        crate::backend_pacing::after_response(url, status, retry_after);
+    }
     type Sleep = tokio::time::Sleep;
     fn sleep(dur: std::time::Duration) -> Self::Sleep {
         tokio::time::sleep(dur)
@@ -1050,6 +1153,11 @@ pub(crate) fn configured_esplora_client(
     esplora_url: &str,
 ) -> Result<esplora_client::AsyncClient<SyncSleeper>, esplora_client::Error> {
     esplora_client::Builder::new(esplora_url.trim_end_matches('/'))
+        // A completed wallet refresh must consult the backend even when a
+        // browser cached an empty history moments earlier. Revalidation keeps
+        // conditional HTTP responses available without accepting fresh cached
+        // chain state as a new synchronization result.
+        .header("Cache-Control", "no-cache")
         .max_retries(ESPLORA_INTERNAL_MAX_RETRIES)
         .timeout(ESPLORA_REQUEST_TIMEOUT_SECS)
         .build_async_with_sleeper::<SyncSleeper>()
@@ -1151,6 +1259,7 @@ impl WalletKind {
         payment_type: PaymentAddressType,
         network: Network,
         account: u32,
+        fixed_index: Option<u32>,
     ) -> Result<(String, String, Option<String>, Option<String>), String> {
         let coin_type = u32::from(network != Network::Bitcoin);
 
@@ -1158,40 +1267,29 @@ impl WalletKind {
             Self::Seed {
                 master_xprv: master,
             } => {
-                let vault_ext = public_descriptor_from_secret(
-                    Zeroizing::new(format!("tr({master}/86'/{coin_type}'/{account}'/0/*)")),
-                    network,
-                )?;
-                let vault_int = public_descriptor_from_secret(
-                    Zeroizing::new(format!("tr({master}/86'/{coin_type}'/{account}'/1/*)")),
-                    network,
-                )?;
-
-                if scheme == AddressScheme::Dual {
-                    let pay_ext = public_descriptor_from_secret(
-                        Zeroizing::new(payment_descriptor_for_xprv(
-                            master,
-                            payment_type,
-                            coin_type,
-                            account,
-                            0,
+                let layout = standard_signing_layout(scheme, DerivationMode::Account, payment_type);
+                let descriptor = |branch: crate::layout::BranchSpec, chain| {
+                    let path = Zeroizing::new(format!(
+                        "{master}/{}'/{coin_type}'/{account}'",
+                        branch.purpose
+                    ));
+                    public_descriptor_from_secret(
+                        Zeroizing::new(branch.script.descriptor_at(
+                            path.as_str(),
+                            chain,
+                            fixed_index,
                         )),
                         network,
-                    )?;
-                    let pay_int = public_descriptor_from_secret(
-                        Zeroizing::new(payment_descriptor_for_xprv(
-                            master,
-                            payment_type,
-                            coin_type,
-                            account,
-                            1,
-                        )),
-                        network,
-                    )?;
-                    Ok((vault_ext, vault_int, Some(pay_ext), Some(pay_int)))
+                    )
+                };
+                let vault_ext = descriptor(layout.vault, 0)?;
+                let vault_int = descriptor(layout.vault, 1)?;
+                let (pay_ext, pay_int) = if let Some(branch) = layout.payment {
+                    (Some(descriptor(branch, 0)?), Some(descriptor(branch, 1)?))
                 } else {
-                    Ok((vault_ext, vault_int, None, None))
-                }
+                    (None, None)
+                };
+                Ok((vault_ext, vault_int, pay_ext, pay_int))
             }
             Self::Hardware {
                 taproot_external,
@@ -1243,6 +1341,21 @@ fn validate_public_hardware_descriptors(
 
 /// Stateful wallet runtime that owns account wallets and safety state.
 pub struct ZincWallet {
+    pub(crate) activity_pager: Option<crate::activity::ActivityPager>,
+    pub(crate) activity_serial: u64,
+    pub(crate) activity_first_page: Option<crate::history::TransactionPage>,
+    pub(crate) activity_pages: std::collections::BTreeMap<String, crate::history::TransactionPage>,
+    pub(crate) current_state: Option<crate::current_state::CurrentStateSnapshot>,
+    pub(crate) idle_refresh: crate::idle_refresh::IdleRefreshState,
+    pub(crate) dapp_read_generation: u64,
+    pub(crate) authorization_reviews:
+        std::collections::BTreeMap<String, crate::sale::authorization::VerifiedAuthorizationBatch>,
+    pub(crate) sale_reviews: std::collections::BTreeMap<String, crate::sale::VerifiedSaleBatch>,
+    pub(crate) purchase_reviews:
+        std::collections::BTreeMap<String, crate::purchase::VerifiedPurchaseReview>,
+    pub(crate) generic_reviews:
+        std::collections::BTreeMap<String, crate::purchase::VerifiedGenericReview>,
+    pub(crate) generic_review_captures: std::collections::BTreeMap<String, (String, u64)>,
     // We use Option for payment_wallet to support Unified mode (where only taproot exists)
     // In Unified mode, payment calls are routed to taproot.
     /// Taproot wallet (always present).
@@ -1266,6 +1379,10 @@ pub struct ZincWallet {
     pub(crate) mode: ProfileMode,
     /// Active scan policy for address discovery.
     pub(crate) scan_policy: ScanPolicy,
+    /// Set by shells for profiles whose wallets only ever use child zero of
+    /// each branch. Full scans then cover receive/change zero plus revealed
+    /// children instead of walking the unused gap; explicit rescans do not.
+    pub(crate) primary_address_scope: bool,
     // Ordinal Shield State (In-Memory Only)
     /// Outpoints currently marked as inscribed/protected.
     pub(crate) inscribed_utxos: std::collections::HashSet<bitcoin::OutPoint>,
@@ -1301,6 +1418,8 @@ pub struct ZincWallet {
     pub(crate) ordinals_observed_at_unix: Option<u64>,
     /// Wallet outpoints explicitly covered by the verified Ord response.
     pub(crate) classified_outpoints: std::collections::HashSet<bitcoin::OutPoint>,
+    pub(crate) cancellation_input_assets: Option<crate::cancellation::VerifiedCancellationInputs>,
+    pub(crate) cancellation_target: Option<crate::cancellation::CancellationTargetCache>,
     /// Cryptographic identity of this wallet (Seed or Hardware).
     pub(crate) kind: WalletKind,
     /// Public derivation metadata used to create short-lived BDK signers for seed wallets.
@@ -1338,6 +1457,9 @@ pub struct ZincSyncRequest {
     pub taproot: SyncRequestType,
     /// Optional payment sync request.
     pub payment: Option<SyncRequestType>,
+    /// Descriptor-bound scripts already observed with activity. These only
+    /// avoid repeat history-count reads; current UTXOs are always read afresh.
+    pub active_scripts: std::collections::BTreeSet<bitcoin::ScriptBuf>,
 }
 
 /// User-facing balance view that separates total, spendable, and inscribed value.
@@ -1513,28 +1635,6 @@ pub struct DiscoveryContext {
     pub is_syncing: bool,
     /// Monotonic generation used to invalidate stale async operations.
     pub account_generation: u64,
-}
-
-fn payment_descriptor_for_xprv(
-    xprv: &bdk_wallet::bitcoin::bip32::Xpriv,
-    address_type: PaymentAddressType,
-    coin_type: u32,
-    account: u32,
-    chain: u32,
-) -> String {
-    let pay_purpose = address_type.purpose();
-
-    match address_type {
-        PaymentAddressType::NativeSegwit => {
-            format!("wpkh({xprv}/{pay_purpose}'/{coin_type}'/{account}'/{chain}/*)")
-        }
-        PaymentAddressType::NestedSegwit => {
-            format!("sh(wpkh({xprv}/{pay_purpose}'/{coin_type}'/{account}'/{chain}/*))")
-        }
-        PaymentAddressType::Legacy => {
-            format!("pkh({xprv}/{pay_purpose}'/{coin_type}'/{account}'/{chain}/*)")
-        }
-    }
 }
 
 fn payment_descriptor_for_xpub(
@@ -1852,8 +1952,8 @@ impl ZincWallet {
         for (wallet, payment) in std::iter::once((&self.vault_wallet, false))
             .chain(self.payment_wallet.as_ref().map(|wallet| (wallet, true)))
         {
-            for unspent in wallet
-                .list_unspent()
+            for unspent in self
+                .current_unspent(wallet)
                 .filter(|utxo| input_outpoints.contains(&utxo.outpoint))
             {
                 let descriptor_slot = slot(payment, unspent.keychain);
@@ -1977,8 +2077,11 @@ impl ZincWallet {
         let secp = wallet.secp_ctx();
 
         let build = |keychain: KeychainKind, chain: u32| -> Result<SignersContainer, String> {
-            let secret_descriptor =
-                Zeroizing::new(branch.script.descriptor(account_path.as_str(), chain));
+            let secret_descriptor = Zeroizing::new(branch.script.descriptor_at(
+                account_path.as_str(),
+                chain,
+                self.fixed_index(),
+            ));
             let (public_descriptor, keymap) = secret_descriptor
                 .as_str()
                 .into_wallet_descriptor(secp, wallet.network().into())
@@ -2049,13 +2152,19 @@ impl ZincWallet {
             master_xprv.private_key.non_secure_erase();
         }
 
-        self.vault_wallet
-            .set_keymap(KeychainKind::External, Default::default());
-        self.vault_wallet
-            .set_keymap(KeychainKind::Internal, Default::default());
-        if let Some(payment_wallet) = &mut self.payment_wallet {
-            payment_wallet.set_keymap(KeychainKind::External, Default::default());
-            payment_wallet.set_keymap(KeychainKind::Internal, Default::default());
+        // bdk_wallet 3.2 deprecates wallet-held keymaps but still stores them;
+        // keep clearing them while the API exists. Signing never reads them:
+        // it uses temporary signer containers (`sign_with_temporary_signers`).
+        #[allow(deprecated)]
+        {
+            self.vault_wallet
+                .set_keymap(KeychainKind::External, Default::default());
+            self.vault_wallet
+                .set_keymap(KeychainKind::Internal, Default::default());
+            if let Some(payment_wallet) = &mut self.payment_wallet {
+                payment_wallet.set_keymap(KeychainKind::External, Default::default());
+                payment_wallet.set_keymap(KeychainKind::Internal, Default::default());
+            }
         }
 
         self.kind = WalletKind::WatchAddress(watched_address);
@@ -2233,6 +2342,31 @@ impl ZincWallet {
         &self.rune_balances
     }
 
+    /// Join immutable icon metadata onto the display holdings without another
+    /// backend read. Dynamic rune facts are still fetched by every Ord scan.
+    #[must_use]
+    pub fn rune_balances_for_display(&self) -> Vec<crate::ordinals::types::RuneBalanceDisplay> {
+        self.rune_balances
+            .iter()
+            .map(|balance| {
+                let info = match &balance.id {
+                    Some(id) => self.rune_info_cache.get(id),
+                    None => self.rune_info_cache.values().find(|info| {
+                        info.spaced_rune
+                            .chars()
+                            .filter(|c| *c != '•')
+                            .eq(balance.rune.chars().filter(|c| *c != '•'))
+                    }),
+                };
+                crate::ordinals::types::RuneBalanceDisplay {
+                    balance: balance.clone(),
+                    parent: info.map(|info| info.parent.clone()),
+                    parent_resolved: info.map(|_| true),
+                }
+            })
+            .collect()
+    }
+
     /// Return the current account generation counter.
     #[must_use]
     pub fn account_generation(&self) -> u64 {
@@ -2316,13 +2450,14 @@ impl ZincWallet {
         self.asset_data_generation
     }
 
-    fn asset_state_is_current(&self) -> bool {
+    pub(crate) fn asset_state_is_current(&self) -> bool {
         self.ordinals_verified
             && self.ordinals_metadata_complete
             && self.ordinals_verified_generation == Some(self.chain_state_generation)
     }
 
-    fn invalidate_asset_state(&mut self) {
+    pub(crate) fn invalidate_asset_state(&mut self) {
+        self.cancellation_input_assets = None;
         let changed = self.ordinals_verified
             || self.ordinals_metadata_complete
             || self.ordinals_verified_generation.is_some()
@@ -2406,7 +2541,20 @@ impl ZincWallet {
         self.logical_account_path(self.account_index).1
     }
 
-    fn active_derivation_account(&self) -> u32 {
+    /// BDK numbers the only script in a fixed descriptor zero. BIP32 origins
+    /// still carry the selected logical account index; never confuse the two.
+    fn key_index(&self, descriptor_index: u32) -> u32 {
+        match self.derivation_mode {
+            DerivationMode::Account => descriptor_index,
+            DerivationMode::Index => self.account_index,
+        }
+    }
+
+    fn fixed_index(&self) -> Option<u32> {
+        (self.derivation_mode == DerivationMode::Index).then_some(self.account_index)
+    }
+
+    pub(crate) fn active_derivation_account(&self) -> u32 {
         self.logical_account_path(self.account_index).0
     }
 
@@ -2414,19 +2562,19 @@ impl ZincWallet {
         self.payment_address_type.purpose()
     }
 
-    /// Ensure the wallet's primary receive paths (external index 0) are in BDK's REVEALED
-    /// set. The wallet's UX pins receiving to index 0 via `peek_*` helpers — and peeking
-    /// does NOT reveal — so without this no incremental sync
-    /// (`start_sync_with_revealed_spks`) ever queries the primary address, and anything
-    /// received there (e.g. a dapp inscribe's reveal postage) stays undiscovered until a
-    /// full rescan. Idempotent: revealing up to an already-revealed index is a no-op.
+    /// Reveal the selected receive paths for incremental sync. Account-mode
+    /// profiles receive at child zero; index-mode descriptors already contain
+    /// the selected child. In both cases BDK's primary script is index zero.
     pub(crate) fn ensure_primary_spks_revealed(&mut self) {
+        let receive_index = 0;
         let _: Vec<_> = self
             .vault_wallet
-            .reveal_addresses_to(KeychainKind::External, 0)
+            .reveal_addresses_to(KeychainKind::External, receive_index)
             .collect();
         if let Some(w) = &mut self.payment_wallet {
-            let _: Vec<_> = w.reveal_addresses_to(KeychainKind::External, 0).collect();
+            let _: Vec<_> = w
+                .reveal_addresses_to(KeychainKind::External, receive_index)
+                .collect();
         }
     }
 
@@ -2474,7 +2622,11 @@ impl ZincWallet {
             return address.clone();
         }
 
-        let resolved_index = self.active_receive_index().saturating_add(index);
+        let resolved_index = if self.fixed_index().is_some() {
+            0
+        } else {
+            index
+        };
         self.vault_wallet
             .peek_address(KeychainKind::External, resolved_index)
             .address
@@ -2505,7 +2657,11 @@ impl ZincWallet {
     /// In unified mode this resolves to the taproot branch.
     pub fn peek_payment_address(&self, index: u32) -> Option<Address> {
         if self.scheme == AddressScheme::Dual {
-            let resolved_index = self.active_receive_index().saturating_add(index);
+            let resolved_index = if self.fixed_index().is_some() {
+                0
+            } else {
+                index
+            };
             self.payment_wallet.as_ref().map(|w| {
                 w.peek_address(KeychainKind::External, resolved_index)
                     .address
@@ -2579,6 +2735,7 @@ impl ZincWallet {
         }
 
         Ok(ZincPersistence {
+            current_state: self.current_state.clone(),
             taproot: Some(vault_changeset),
             payment: payment_changeset,
         })
@@ -2604,9 +2761,14 @@ impl ZincWallet {
         // addresses past the revealed frontier are picked up by a forced rescan.
         let full = force_full || self.needs_full_scan();
         let policy = self.scan_policy;
+        // Index-mode descriptors already have exactly one child per branch.
+        let primary_only =
+            full && !force_full && self.primary_address_scope && self.fixed_index().is_none();
 
         let build = |w: &Wallet| -> SyncRequestType {
-            if full {
+            if primary_only {
+                SyncRequestType::Full(Self::primary_scope_full_scan_request(w, now))
+            } else if full {
                 SyncRequestType::Full(Self::flexible_full_scan_request(w, policy, now))
             } else {
                 SyncRequestType::Incremental(Self::flexible_sync_request(w, now))
@@ -2619,12 +2781,28 @@ impl ZincWallet {
         ZincSyncRequest {
             taproot: vault,
             payment,
+            active_scripts: self
+                .current_state
+                .as_ref()
+                .map(|state| state.active_scripts().clone())
+                .unwrap_or_default(),
         }
+    }
+
+    /// Restrict initial full scans to child zero of each branch plus revealed
+    /// children. Only for profiles that never rotate addresses: Zinc-created
+    /// seeds and named single-address providers. Explicit rescans stay full.
+    pub fn set_primary_address_scope(&mut self, enabled: bool) {
+        if self.primary_address_scope != enabled {
+            self.idle_refresh.clear();
+        }
+        self.primary_address_scope = enabled;
     }
 
     /// Request that the next `prepare_requests` performs a full gap-limit scan (it then reverts to
     /// incremental). Use for an explicit "rescan" to discover funds beyond the revealed frontier.
     pub fn request_full_rescan(&mut self) {
+        self.idle_refresh.clear();
         self.force_next_full = true;
     }
 
@@ -2763,6 +2941,11 @@ impl ZincWallet {
 
     /// Rebuild wallet state from current public descriptors, clearing cached sync state.
     pub fn reset_sync_state(&mut self) -> Result<(), String> {
+        self.current_state = None;
+        self.activity_pager = None;
+        self.activity_first_page = None;
+        self.activity_pages.clear();
+        self.activity_serial = self.activity_serial.wrapping_add(1);
         zinc_log_info!(
             target: LOG_TARGET_BUILDER,
             "resetting wallet sync state (chain mismatch recovery)"
@@ -2815,13 +2998,13 @@ impl ZincWallet {
         // the latch, so release it here or the new account could never sync.
         self.is_syncing = false;
         // The rebuilt wallets start with nothing revealed; restore the primary-receive
-        // invariant so incremental syncs keep covering index 0.
+        // invariant so incremental syncs keep covering the selected receive index.
         self.ensure_primary_spks_revealed();
 
         Ok(())
     }
 
-    /// Run a full sync against Esplora for taproot and optional payment wallets.
+    /// Refresh current UTXOs against Esplora; Activity is fetched separately.
     pub async fn sync(&mut self, esplora_url: &str) -> Result<Vec<String>, String> {
         let client = configured_esplora_client(esplora_url).map_err(|error| {
             serialize_backend_failure(&BackendFailureV1::from_esplora(
@@ -2830,45 +3013,33 @@ impl ZincWallet {
             ))
         })?;
 
-        let now = wasm_now_secs();
-        let vault_req = Self::flexible_full_scan_request(&self.vault_wallet, self.scan_policy, now);
-        let payment_req = self
-            .payment_wallet
-            .as_ref()
-            .map(|w| Self::flexible_full_scan_request(w, self.scan_policy, now));
-
+        let requests = self.prepare_requests(self.force_next_full);
+        self.force_next_full = false;
         let stop_gap = self.scan_policy.account_gap_limit as usize;
         let parallel_requests = 5;
 
         // 1. Sync Vault
-        let vault_update = client
-            .full_scan(vault_req, stop_gap, parallel_requests)
-            .await
-            .map_err(|error| {
-                serialize_backend_failure(&BackendFailureV1::from_esplora(
-                    &error,
-                    BackendOperationV1::Sync,
-                ))
-            })?;
+        let vault_update = crate::current_state::fetch_esplora(
+            &client,
+            requests.taproot,
+            stop_gap,
+            parallel_requests,
+        )
+        .await
+        .map_err(|error| serialize_backend_failure(&error.backend_failure()))?;
 
         // 2. Sync Payment (if exists)
-        let payment_update = if let Some(req) = payment_req {
+        let payment_update = if let Some(req) = requests.payment {
             Some(
-                client
-                    .full_scan(req, stop_gap, parallel_requests)
+                crate::current_state::fetch_esplora(&client, req, stop_gap, parallel_requests)
                     .await
-                    .map_err(|error| {
-                        serialize_backend_failure(&BackendFailureV1::from_esplora(
-                            &error,
-                            BackendOperationV1::Sync,
-                        ))
-                    })?,
+                    .map_err(|error| serialize_backend_failure(&error.backend_failure()))?,
             )
         } else {
             None
         };
 
-        self.apply_sync(vault_update, payment_update)
+        self.apply_current_state(vault_update, payment_update)
     }
 
     /// Collect the wallet's main receive addresses for ordinals sync.
@@ -2905,7 +3076,7 @@ impl ZincWallet {
             // like Sparrow hold inscriptions across many used addresses; without this the ordinals scan
             // never sees them, inscribed_utxos stays empty for those outpoints, and a normal send would
             // happily select an inscription UTXO. Covers both external and internal keychains.
-            for u in wallet.list_unspent() {
+            for u in self.current_unspent(wallet) {
                 let addr = wallet
                     .peek_address(u.keychain, u.derivation_index)
                     .address
@@ -2945,7 +3116,7 @@ impl ZincWallet {
         let mut seen = std::collections::HashSet::new();
 
         let mut collect_from_wallet = |wallet: &Wallet| {
-            for u in wallet.list_unspent() {
+            for u in self.current_unspent(wallet) {
                 let addr = wallet
                     .peek_address(u.keychain, u.derivation_index)
                     .address
@@ -2984,7 +3155,7 @@ impl ZincWallet {
         let mut seen = std::collections::HashSet::new();
 
         let mut collect_from_wallet = |wallet: &Wallet| {
-            for u in wallet.list_unspent() {
+            for u in self.current_unspent(wallet) {
                 let op = u.outpoint.to_string();
                 if seen.insert(op.clone()) {
                     // Ord only indexes confirmed outputs, so callers need each outpoint's
@@ -3006,77 +3177,6 @@ impl ZincWallet {
         }
 
         outpoints
-    }
-
-    /// Publish a clean classification for an unconfirmed CPFP anchor whose sat ranges were
-    /// derived by the trusted native transaction engine from fully verified ancestors.
-    ///
-    /// Ord cannot classify this output until it is mined, so the host must bind the proof to
-    /// the exact current chain generation and wallet-owned value. The proof may only remove
-    /// the conservative "unknown/protected" placeholder when no independently known
-    /// inscription, rune, or rare-sat state conflicts with it.
-    pub fn apply_verified_clean_cpfp_anchor(
-        &mut self,
-        outpoint: bitcoin::OutPoint,
-        trusted_value: u64,
-        sat_ranges: &[(u64, u64)],
-        expected_chain_generation: u64,
-    ) -> Result<(), String> {
-        if expected_chain_generation != self.chain_state_generation {
-            return Err(format!(
-                "Stale CPFP anchor proof: expected chain generation {expected_chain_generation}, current generation is {}",
-                self.chain_state_generation
-            ));
-        }
-        if !self.asset_state_is_current() {
-            return Err(
-                "Cannot apply a CPFP anchor proof to a missing or stale asset snapshot".to_string(),
-            );
-        }
-
-        let snapshot = self
-            .collect_utxo_snapshots()
-            .into_iter()
-            .find(|(candidate, _, _)| candidate == &outpoint.to_string())
-            .ok_or_else(|| "CPFP anchor is not a current wallet output".to_string())?;
-        if snapshot.1.is_some() {
-            return Err("CPFP derived anchor proof is only valid while unconfirmed".to_string());
-        }
-        if snapshot.2 != trusted_value {
-            return Err("CPFP anchor proof value does not match the wallet".to_string());
-        }
-
-        let rare_summary = crate::ordinals::client::validate_sat_ranges(
-            &outpoint.to_string(),
-            Some(sat_ranges),
-            Some(trusted_value),
-            trusted_value,
-        )
-        .map_err(|error| format!("Invalid CPFP anchor sat proof: {error}"))?;
-        if rare_summary.count != 0 {
-            return Err("CPFP clean-anchor proof contains protected rare sats".to_string());
-        }
-        if self
-            .inscriptions
-            .iter()
-            .any(|inscription| inscription.satpoint.outpoint == outpoint)
-            || self
-                .outpoint_runes
-                .get(&outpoint)
-                .is_some_and(|runes| !runes.is_empty())
-            || self.rare_sat_outpoints.contains_key(&outpoint)
-        {
-            return Err(
-                "CPFP clean-anchor proof conflicts with known protected assets".to_string(),
-            );
-        }
-
-        let classification_changed = self.classified_outpoints.insert(outpoint);
-        let protection_changed = self.inscribed_utxos.remove(&outpoint);
-        if classification_changed || protection_changed {
-            self.asset_data_generation = self.asset_data_generation.wrapping_add(1);
-        }
-        Ok(())
     }
 
     /// Update the wallet's internal inscription state.
@@ -3436,6 +3536,32 @@ impl ZincWallet {
 
     /// Return account summaries for the active wallet.
     pub fn get_accounts(&self, count: u32) -> Vec<Account> {
+        self.accounts_in_range(0, count)
+    }
+
+    /// Derive a bounded page without deriving the preceding account prefix.
+    /// Callers yield and check cancellation between pages; these identities
+    /// carry no activity, discovery-completion or spendability assertion.
+    pub fn get_account_range(&self, start: u32, count: u32) -> Result<Vec<Account>, String> {
+        let end = start
+            .checked_add(count)
+            .ok_or("Invalid account preview range")?;
+        if count == 0 || count > 8 || end > 100 {
+            return Err("Invalid account preview range".into());
+        }
+        let accounts = self.accounts_in_range(start, end);
+        if accounts.len() != count as usize
+            || accounts
+                .iter()
+                .enumerate()
+                .any(|(offset, account)| account.index != start + offset as u32)
+        {
+            return Err("Account preview range unavailable".into());
+        }
+        Ok(accounts)
+    }
+
+    fn accounts_in_range(&self, start: u32, end: u32) -> Vec<Account> {
         match &self.kind {
             WalletKind::WatchAddress(address) => {
                 let taproot_address = address.to_string();
@@ -3474,7 +3600,7 @@ impl ZincWallet {
             }
             WalletKind::Seed { master_xprv } => {
                 let mut accounts = Vec::new();
-                for i in 0..count {
+                for i in start..end {
                     // Temporarily build a builder to derive addresses for other accounts
                     let builder = WalletBuilder::new(self.vault_wallet.network())
                         .kind(WalletKind::Seed {
@@ -3518,9 +3644,9 @@ impl ZincWallet {
 
     /// Return raw combined BDK balance across taproot and payment wallets.
     pub fn get_raw_balance(&self) -> bdk_wallet::Balance {
-        let vault_bal = self.vault_wallet.balance();
+        let vault_bal = self.current_balance(&self.vault_wallet);
         if let Some(payment_wallet) = &self.payment_wallet {
-            let pay_bal = payment_wallet.balance();
+            let pay_bal = self.current_balance(payment_wallet);
             bdk_wallet::Balance {
                 immature: vault_bal.immature + pay_bal.immature,
                 trusted_pending: vault_bal.trusted_pending + pay_bal.trusted_pending,
@@ -3539,7 +3665,7 @@ impl ZincWallet {
         // Robust Approach:
         let calc_balance = |wallet: &Wallet| {
             let mut bal = bdk_wallet::Balance::default();
-            for utxo in wallet.list_unspent() {
+            for utxo in self.current_unspent(wallet) {
                 if self.inscribed_utxos.contains(&utxo.outpoint) {
                     zinc_log_debug!(
                         target: LOG_TARGET_BUILDER,
@@ -3608,6 +3734,48 @@ impl ZincWallet {
         out
     }
 
+    pub fn invalidate_interoperability_reviews(&mut self) {
+        self.purchase_reviews.clear();
+        self.generic_reviews.clear();
+        self.generic_review_captures.clear();
+        self.sale_reviews.clear();
+        self.authorization_reviews.clear();
+        self.dapp_read_generation = self.dapp_read_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn owns_dapp_read_address(&self, address: &str) -> bool {
+        Address::from_str(address)
+            .ok()
+            .and_then(|address| address.require_network(self.network()).ok())
+            .is_some_and(|address| self.owns_output_script(&address.script_pubkey()))
+    }
+
+    /// Query only the active account's existing descriptor indexes, including spent
+    /// receive and change scripts. This display helper does not derive/reveal keys,
+    /// mutate persistence, perform network reads, or grant signing authority.
+    /// A false result means absent from the current index, not globally unowned.
+    pub fn indexed_address_ownership(&self, addresses: &[String]) -> Result<Vec<bool>, String> {
+        if addresses.len() > 256 {
+            return Err("Address ownership batch exceeds 256 entries".to_string());
+        }
+        addresses
+            .iter()
+            .map(|value| {
+                if value.len() > 128 {
+                    return Err("Invalid ownership address".to_string());
+                }
+                let address = Address::<NetworkUnchecked>::from_str(value)
+                    .map_err(|_| "Invalid ownership address".to_string())?
+                    .require_network(self.network())
+                    .map_err(|_| "Ownership address network mismatch".to_string())?;
+                Ok(match self.watched_address() {
+                    Some(watched) => *watched == address,
+                    None => self.owns_output_script(&address.script_pubkey()),
+                })
+            })
+            .collect()
+    }
+
     /// Return address-level candidates for dApp payment/ordinals role selection.
     ///
     /// External receive addresses are scanned for unused ordinals slots; internal/change
@@ -3649,17 +3817,16 @@ impl ZincWallet {
         scan_depth: u32,
         out: &mut Vec<DappAddressCandidate>,
     ) {
-        let active_receive_index = self.active_receive_index();
+        let scan_depth = if self.fixed_index().is_some() {
+            1
+        } else {
+            scan_depth
+        };
         let mut indexed_keychains: std::collections::BTreeSet<(KeychainKind, u32)> = (0
             ..scan_depth)
-            .map(|offset| {
-                (
-                    KeychainKind::External,
-                    active_receive_index.saturating_add(offset),
-                )
-            })
+            .map(|offset| (KeychainKind::External, offset))
             .collect();
-        for utxo in wallet.list_unspent() {
+        for utxo in self.current_unspent(wallet) {
             indexed_keychains.insert((utxo.keychain, utxo.derivation_index));
         }
 
@@ -3681,14 +3848,19 @@ impl ZincWallet {
                 KeychainKind::Internal => "internal",
             };
             let public_key = self
-                .derive_public_key_for_chain_internal(purpose, account, chain, absolute_index)
+                .derive_public_key_for_chain_internal(
+                    purpose,
+                    account,
+                    chain,
+                    self.key_index(absolute_index),
+                )
                 .ok();
             let mut clean_btc_sats = 0u64;
             let mut clean_confirmed_btc_sats = 0u64;
             let mut protected_asset_count = 0u32;
             let mut inscription_ids = Vec::new();
 
-            for utxo in wallet.list_unspent() {
+            for utxo in self.current_unspent(wallet) {
                 if utxo.keychain != keychain || utxo.derivation_index != absolute_index {
                     continue;
                 }
@@ -3761,7 +3933,7 @@ impl ZincWallet {
                 address_type: address_type.to_string(),
                 wallet_role: wallet_role.to_string(),
                 keychain: keychain_label.to_string(),
-                derivation_index: absolute_index,
+                derivation_index: self.key_index(absolute_index),
                 clean_btc_sats,
                 clean_confirmed_btc_sats,
                 protected_asset_count,
@@ -3784,53 +3956,100 @@ impl ZincWallet {
     }
 
     fn find_owned_address(&self, address: &str, scan_depth: u32) -> Option<OwnedAddressMatch> {
-        self.find_owned_address_in_wallet(&self.vault_wallet, address, 86, scan_depth)
-            .or_else(|| {
-                self.payment_wallet.as_ref().and_then(|wallet| {
-                    self.find_owned_address_in_wallet(
-                        wallet,
-                        address,
-                        self.dual_payment_purpose(),
-                        scan_depth,
-                    )
-                })
-            })
+        self.find_owned_address_with_fallback(address, |wallet, script, purpose| {
+            self.scan_owned_address_in_wallet(wallet, script, purpose, scan_depth)
+        })
     }
 
-    fn find_owned_address_in_wallet(
+    /// Resolve ownership from this wallet's descriptor index before deriving anything.
+    /// Keep the fallback explicit so tests can enforce zero scans for indexed addresses
+    /// without machine-dependent timing assertions. No caller-supplied path is trusted.
+    fn find_owned_address_with_fallback(
+        &self,
+        address: &str,
+        fallback: impl FnOnce(&Wallet, &bitcoin::ScriptBuf, u32) -> Option<OwnedAddressMatch>,
+    ) -> Option<OwnedAddressMatch> {
+        let address = Address::<NetworkUnchecked>::from_str(address)
+            .ok()?
+            .require_network(self.vault_wallet.network())
+            .ok()?;
+        let (wallet, purpose) = match address.address_type()? {
+            AddressType::P2tr => (&self.vault_wallet, 86),
+            AddressType::P2wpkh
+                if self.payment_address_type == PaymentAddressType::NativeSegwit =>
+            {
+                (self.payment_wallet.as_ref()?, self.dual_payment_purpose())
+            }
+            AddressType::P2sh if self.payment_address_type == PaymentAddressType::NestedSegwit => {
+                (self.payment_wallet.as_ref()?, self.dual_payment_purpose())
+            }
+            AddressType::P2pkh if self.payment_address_type == PaymentAddressType::Legacy => {
+                (self.payment_wallet.as_ref()?, self.dual_payment_purpose())
+            }
+            _ => return None,
+        };
+        let script = address.script_pubkey();
+        if let Some((keychain, absolute_index)) = wallet.derivation_of_spk(script.clone()) {
+            return Some(OwnedAddressMatch {
+                purpose,
+                keychain,
+                absolute_index: self.key_index(absolute_index),
+            });
+        }
+        fallback(wallet, &script, purpose)
+    }
+
+    /// Compatibility for valid addresses that have only been peeked or not yet
+    /// discovered. Preserve the old receive/change ranges and known UTXO indices,
+    /// but search only the matching script-type branch. Reuse each descriptor
+    /// iterator and compare scripts instead of constructing address strings.
+    fn scan_owned_address_in_wallet(
         &self,
         wallet: &Wallet,
-        address: &str,
+        script: &bitcoin::ScriptBuf,
         purpose: u32,
         scan_depth: u32,
     ) -> Option<OwnedAddressMatch> {
-        let active_receive_index = self.active_receive_index();
+        let scan_depth = if self.fixed_index().is_some() {
+            1
+        } else {
+            scan_depth
+        };
         let mut indexed_keychains: std::collections::BTreeSet<(KeychainKind, u32)> =
             std::collections::BTreeSet::new();
         for offset in 0..scan_depth.max(1) {
             indexed_keychains.insert((KeychainKind::External, offset));
             indexed_keychains.insert((KeychainKind::Internal, offset));
-            indexed_keychains.insert((
-                KeychainKind::External,
-                active_receive_index.saturating_add(offset),
-            ));
         }
-        for utxo in wallet.list_unspent() {
+        for utxo in self.current_unspent(wallet) {
             indexed_keychains.insert((utxo.keychain, utxo.derivation_index));
         }
 
+        let mut external = wallet
+            .spk_index()
+            .unbounded_spk_iter(KeychainKind::External)?;
+        let mut internal = wallet
+            .spk_index()
+            .unbounded_spk_iter(KeychainKind::Internal)?;
+        let mut external_next = 0;
+        let mut internal_next = 0;
         indexed_keychains
             .into_iter()
             .find_map(|(keychain, absolute_index)| {
-                let candidate = wallet
-                    .peek_address(keychain, absolute_index)
-                    .address
-                    .to_string();
-                if candidate == address {
+                let (iter, next) = match keychain {
+                    KeychainKind::External => (&mut external, &mut external_next),
+                    KeychainKind::Internal => (&mut internal, &mut internal_next),
+                };
+                // BDK's nth skips directly to the requested child. Candidate
+                // indices are sorted within each keychain by the BTreeSet.
+                let (derived_index, candidate) =
+                    iter.nth(absolute_index.saturating_sub(*next) as usize)?;
+                *next = derived_index.saturating_add(1);
+                if candidate == *script {
                     Some(OwnedAddressMatch {
                         purpose,
                         keychain,
-                        absolute_index,
+                        absolute_index: self.key_index(absolute_index),
                     })
                 } else {
                     None
@@ -3861,7 +4080,11 @@ impl ZincWallet {
     }
 
     fn reveal_address_match(&mut self, address_match: OwnedAddressMatch) -> Result<(), String> {
-        let absolute_index = address_match.absolute_index;
+        let absolute_index = if self.fixed_index().is_some() {
+            0
+        } else {
+            address_match.absolute_index
+        };
 
         if address_match.purpose == 86 {
             let _revealed: Vec<_> = self
@@ -3882,7 +4105,7 @@ impl ZincWallet {
     }
 
     fn collect_utxos_from(&self, wallet: &Wallet, role: &str, tip: u32, out: &mut Vec<UtxoItem>) {
-        for u in wallet.list_unspent() {
+        for u in self.current_unspent(wallet) {
             let (confirmed, confirmations) = match &u.chain_position {
                 bdk_chain::ChainPosition::Confirmed { anchor, .. } => (
                     true,
@@ -3967,7 +4190,7 @@ impl ZincWallet {
     /// Resolve one of the wallet's own UTXOs (across taproot + payment keychains) to its `TxOut`.
     fn resolve_owned_txout(&self, op: &bitcoin::OutPoint) -> Option<bitcoin::TxOut> {
         let find = |w: &Wallet| {
-            w.list_unspent()
+            self.current_unspent(w)
                 .find(|u| u.outpoint == *op)
                 .map(|u| u.txout.clone())
         };
@@ -4050,7 +4273,7 @@ impl ZincWallet {
             .script_pubkey();
         let mut fee_inputs = Vec::new();
         for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.as_ref()) {
-            for unspent in wallet.list_unspent() {
+            for unspent in self.current_unspent(wallet) {
                 let outpoint = unspent.outpoint;
                 if !unspent.chain_position.is_confirmed()
                     || unspent.txout.script_pubkey != payment_script
@@ -4857,7 +5080,7 @@ impl ZincWallet {
 
         let mut fee_candidates = Vec::<(bitcoin::OutPoint, TxOut)>::new();
         let mut collect = |wallet: &Wallet| {
-            for candidate in wallet.list_unspent() {
+            for candidate in self.current_unspent(wallet) {
                 if candidate.outpoint == *outpoint
                     || self.inscribed_utxos.contains(&candidate.outpoint)
                     || !matches!(
@@ -5056,11 +5279,11 @@ impl ZincWallet {
             .map_err(|e| ZincError::ConfigError(format!("Recipient network mismatch: {e}")))?;
 
         let mut owned: BTreeMap<bitcoin::OutPoint, TxOut> = BTreeMap::new();
-        for utxo in self.vault_wallet.list_unspent() {
+        for utxo in self.current_unspent(&self.vault_wallet) {
             owned.insert(utxo.outpoint, utxo.txout.clone());
         }
         if let Some(wallet) = &self.payment_wallet {
-            for utxo in wallet.list_unspent() {
+            for utxo in self.current_unspent(wallet) {
                 owned.insert(utxo.outpoint, utxo.txout.clone());
             }
         }
@@ -5136,10 +5359,9 @@ impl ZincWallet {
         }
         let needs_rune_change = selected_target > amount || input_rune_balances.len() > 1;
 
-        let active_index = self.active_receive_index();
-        let rune_change_address = self.peek_taproot_address(active_index);
+        let rune_change_address = self.peek_taproot_address(0);
         let btc_change_address = self
-            .peek_payment_address(active_index)
+            .peek_payment_address(0)
             .unwrap_or_else(|| rune_change_address.clone());
         let recipient_script = recipient.script_pubkey();
         let rune_change_script = rune_change_address.script_pubkey();
@@ -5197,6 +5419,12 @@ impl ZincWallet {
 
         let mut selected_inputs = rune_inputs.clone();
         let mut cardinal_inputs = Vec::new();
+        let rune_input_value = rune_inputs
+            .iter()
+            .try_fold(0_u64, |total, (_, txout)| {
+                total.checked_add(txout.value.to_sat())
+            })
+            .ok_or_else(|| ZincError::WalletError("Rune postage overflow".to_string()))?;
         let base_output_value = postage
             .checked_mul(if needs_rune_change { 2 } else { 1 })
             .ok_or_else(|| ZincError::WalletError("Postage overflow".to_string()))?;
@@ -5235,6 +5463,9 @@ impl ZincWallet {
             });
             let total_input = total_input
                 .ok_or_else(|| ZincError::WalletError("Input value overflow".to_string()))?;
+            let cardinal_value = total_input
+                .checked_sub(rune_input_value)
+                .ok_or_else(|| ZincError::WalletError("Rune postage exceeds inputs".to_string()))?;
             let no_change_vsize = estimate_vsize(&selected_inputs, &base_outputs);
             let no_change_fee = fee_rate
                 .fee_vb(no_change_vsize)
@@ -5254,16 +5485,22 @@ impl ZincWallet {
                     .ok_or_else(|| ZincError::WalletError("Fee overflow".to_string()))?;
                 let btc_change =
                     total_input.saturating_sub(base_output_value.saturating_add(with_change_fee));
-                if btc_change >= btc_change_script.minimal_non_dust().to_sat() {
+                if btc_change >= btc_change_script.minimal_non_dust().to_sat()
+                    && cardinal_value >= with_change_fee
+                {
                     if let Some(output) = with_change.last_mut() {
                         output.value = Amount::from_sat(btc_change);
                     }
                     break (with_change, with_change_fee, with_change_vsize);
                 }
 
-                // Any sub-dust remainder is fee, matching Core's funding behavior.
+                // Rune inputs precede cardinal inputs. Preserve their complete
+                // sat ranges before the fee boundary, including when a small
+                // remainder would otherwise be donated as additional fee.
                 let actual_fee = total_input.saturating_sub(base_output_value);
-                break (base_outputs.clone(), actual_fee, no_change_vsize);
+                if cardinal_value >= actual_fee {
+                    break (base_outputs.clone(), actual_fee, no_change_vsize);
+                }
             }
 
             let Some(next) = cardinal_candidates.first().cloned() else {
@@ -5357,6 +5594,16 @@ impl ZincWallet {
             .as_ref()
             .is_some_and(|actions| actions.default_transfer_without_runestone);
         if is_exact_default_transfer {
+            // Exact intent validation above already checked allocation and
+            // rejects burns, cenotaphs, minting and etching. Retire only the
+            // two generic default-transfer causes, never other typed risks.
+            analysis.findings.retain(|finding| {
+                !matches!(
+                    finding.code,
+                    crate::review_facts::FindingCode::RuneDefaultTransfer
+                        | crate::review_facts::FindingCode::RuneDefaultExternal
+                )
+            });
             analysis.warnings.retain(|warning| {
                 !warning.contains("transaction has no runestone")
                     && !warning.contains("default-transfer to an output that does not belong")
@@ -5419,6 +5666,26 @@ impl ZincWallet {
                 "Rune transfers cannot spend inscription-bearing inputs or burn inscriptions"
                     .to_string(),
             );
+        }
+        // Independently check actual input order and values at the signing
+        // boundary. An input reorder can put Rune postage into the fee tail
+        // even when aggregate cardinal value is greater than the fee.
+        let output_value = psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .try_fold(0_u64, |total, output| {
+                total.checked_add(output.value.to_sat())
+            })
+            .ok_or_else(|| "Rune output value overflow".to_string())?;
+        let mut input_end = 0_u64;
+        for input in &analysis.inputs {
+            input_end = input_end
+                .checked_add(input.value)
+                .ok_or_else(|| "Rune input value overflow".to_string())?;
+            if !input.runes.is_empty() && input_end > output_value {
+                return Err("Rune postage cannot fund transaction fees".to_string());
+            }
         }
         let actions = analysis
             .rune_actions
@@ -5533,6 +5800,7 @@ impl ZincWallet {
         }
 
         let active_receive_index = self.active_receive_index();
+        let unavailable = self.unavailable_outpoints();
         let wallet = if self.scheme == AddressScheme::Dual {
             self.payment_wallet.as_mut().ok_or_else(|| {
                 ZincError::WalletError("Payment wallet not initialized".to_string())
@@ -5555,9 +5823,7 @@ impl ZincWallet {
         if let Some(sequence) = input_sequence {
             builder.set_exact_sequence(sequence);
         }
-        if !self.inscribed_utxos.is_empty() {
-            builder.unspendable(self.inscribed_utxos.iter().copied().collect());
-        }
+        builder.unspendable(unavailable);
 
         builder
             .add_recipient(recipient.script_pubkey(), request.amount)
@@ -5821,7 +6087,7 @@ impl ZincWallet {
         Ok(())
     }
 
-    fn owns_output_script(&self, script: &bitcoin::ScriptBuf) -> bool {
+    pub(crate) fn owns_output_script(&self, script: &bitcoin::ScriptBuf) -> bool {
         self.vault_wallet.is_mine(script.clone())
             || self
                 .payment_wallet
@@ -5854,14 +6120,13 @@ impl ZincWallet {
     ) -> Result<std::collections::BTreeSet<String>, String> {
         let inputs = Self::input_outpoint_set(psbt);
         let ids: std::collections::BTreeSet<_> = self
-            .inscriptions
-            .iter()
+            .signing_inscriptions()
             .filter(|inscription| inputs.contains(&inscription.satpoint.outpoint))
             .map(|inscription| inscription.id.clone())
             .collect();
         if inputs
             .iter()
-            .any(|outpoint| self.inscribed_utxos.contains(outpoint))
+            .any(|outpoint| self.signing_input_is_protected(outpoint))
             && ids.is_empty()
         {
             return Err(
@@ -6042,7 +6307,7 @@ impl ZincWallet {
                 self.require_wallet_owned_outputs(psbt, "CPFP transaction")?;
             }
             ConstructedTransactionIntent::Cancel(details) => {
-                details
+                let original_txid = details
                     .original_txid
                     .parse::<bitcoin::Txid>()
                     .map_err(|error| format!("Invalid cancellation txid: {error}"))?;
@@ -6067,6 +6332,19 @@ impl ZincWallet {
                             .to_string(),
                     );
                 }
+                let target = self.cancellation_input_snapshot(original_txid)?;
+                let target_inputs: std::collections::BTreeSet<_> = target
+                    .ord_queries()
+                    .into_iter()
+                    .map(|(outpoint, _)| outpoint)
+                    .collect();
+                let approved_inputs: std::collections::BTreeSet<_> =
+                    conflicts.iter().map(ToString::to_string).collect();
+                if target_inputs != approved_inputs {
+                    return Err(
+                        "Cancellation conflicts do not match the approved pending payment".into(),
+                    );
+                }
                 self.require_wallet_owned_outputs(psbt, "Cancellation transaction")?;
             }
             ConstructedTransactionIntent::CoinControl(details) => {
@@ -6078,10 +6356,10 @@ impl ZincWallet {
                 let inputs = Self::input_outpoint_set(psbt);
                 let has_inscription = inputs
                     .iter()
-                    .any(|outpoint| self.inscribed_utxos.contains(outpoint));
+                    .any(|outpoint| self.signing_input_is_protected(outpoint));
                 let has_runes = inputs
                     .iter()
-                    .any(|outpoint| self.outpoint_runes.contains_key(outpoint));
+                    .any(|outpoint| self.signing_input_has_runes(outpoint));
                 match details.action {
                     CoinControlAction::Consolidate | CoinControlAction::Split => {
                         if has_inscription || has_runes {
@@ -6189,7 +6467,7 @@ impl ZincWallet {
                 let inputs = Self::input_outpoint_set(psbt);
                 if inputs
                     .iter()
-                    .any(|outpoint| self.outpoint_runes.contains_key(outpoint))
+                    .any(|outpoint| self.signing_input_has_runes(outpoint))
                 {
                     return Err("Smart-send salvage cannot spend Rune inputs".to_string());
                 }
@@ -6224,6 +6502,15 @@ impl ZincWallet {
         Ok(())
     }
 
+    /// Build an ord-compatible buyer offer PSBT without signing it, so it can
+    /// be reviewed and approved before any signature exists.
+    pub fn build_offer_psbt(
+        &mut self,
+        request: &crate::offer_create::CreateOfferRequest,
+    ) -> Result<crate::offer_create::OfferBuildResultV1, ZincError> {
+        crate::offer_create::build_offer_psbt(self, request)
+    }
+
     /// Create an ord-compatible buyer offer PSBT and envelope.
     pub fn create_offer(
         &mut self,
@@ -6240,7 +6527,7 @@ impl ZincWallet {
         crate::listing::create_listing_purchase(self, request)
     }
 
-    fn encode_psbt_base64(psbt: &Psbt) -> String {
+    pub(crate) fn encode_psbt_base64(psbt: &Psbt) -> String {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(psbt.serialize())
     }
@@ -6255,6 +6542,89 @@ impl ZincWallet {
             .non_witness_utxo
             .as_ref()
             .and_then(|prev| prev.output.get(vout))
+    }
+
+    /// Resolve ownership independently of the synchronized UTXO set. BDK can
+    /// sign a newly received output (including an unrevealed address supplied
+    /// with key origins) before that outpoint has appeared in our asset snapshot.
+    /// Also recognize descriptor keys used in caller-supplied scripts/taptrees:
+    /// BDK signs those keys even when the complete script differs from ours.
+    /// Empty-origin inscription reveals use the separately validated reveal
+    /// signer below; they must remain usable before their commit is broadcast.
+    fn owns_psbt_prevout(&self, psbt: &Psbt, index: usize) -> bool {
+        use bdk_wallet::miniscript::ForEachKey;
+        let Some(prevout) = Self::declared_prevout(psbt, index) else {
+            return false;
+        };
+        let input = &psbt.inputs[index];
+        let mut indices = std::collections::BTreeSet::from([0]);
+        for (_, path) in input
+            .bip32_derivation
+            .values()
+            .chain(input.tap_key_origins.values().map(|(_, origin)| origin))
+        {
+            if let Some(bitcoin::bip32::ChildNumber::Normal { index }) = path.as_ref().last() {
+                indices.insert(*index);
+            }
+        }
+        std::iter::once(&self.vault_wallet)
+            .chain(self.payment_wallet.iter())
+            .any(|wallet| {
+                wallet.is_mine(prevout.script_pubkey.clone())
+                    || [KeychainKind::External, KeychainKind::Internal]
+                        .iter()
+                        .any(|keychain| {
+                            indices.iter().any(|index| {
+                                wallet
+                                    .public_descriptor(*keychain)
+                                    .at_derivation_index(*index)
+                                    .ok()
+                                    .and_then(|descriptor| {
+                                        descriptor.derived_descriptor(wallet.secp_ctx()).ok()
+                                    })
+                                    .is_some_and(|descriptor| {
+                                        descriptor.script_pubkey() == prevout.script_pubkey
+                                            || descriptor.for_any_key(|key| {
+                                                input.bip32_derivation.contains_key(&key.inner)
+                                                    || input
+                                                        .tap_key_origins
+                                                        .get(&key.inner.x_only_public_key().0)
+                                                        .is_some_and(|(_, origin)| {
+                                                            // A zero fingerprint is caller controlled. Only a
+                                                            // committed inscription envelope gets the existing
+                                                            // unbroadcast-reveal exception, never an arbitrary
+                                                            // owned-key taptree using that marker.
+                                                            *origin.0.as_bytes() != [0; 4]
+                                                            || !Self::is_committed_reveal_for_key(
+                                                                input, &prevout.script_pubkey,
+                                                                key.inner.x_only_public_key().0,
+                                                            )
+                                                        })
+                                            })
+                                    })
+                            })
+                        })
+            })
+    }
+
+    fn is_committed_reveal_for_key(
+        input: &bitcoin::psbt::Input,
+        script_pubkey: &bitcoin::ScriptBuf,
+        key: bitcoin::secp256k1::XOnlyPublicKey,
+    ) -> bool {
+        let Some(output_key) = Self::p2tr_output_key(script_pubkey) else {
+            return false;
+        };
+        let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+        input
+            .tap_scripts
+            .iter()
+            .any(|(control, (script, version))| {
+                control.leaf_version == *version
+                    && Self::tapscript_pushes_x_only_key(script, key)
+                    && Self::tapscript_has_ord_envelope(script)
+                    && control.verify_taproot_commitment(&secp, output_key, script)
+            })
     }
 
     fn exact_psbt_fee_sats(psbt: &Psbt) -> Result<u64, String> {
@@ -6293,12 +6663,12 @@ impl ZincWallet {
     /// the real one is the fee-inflation attack: the surplus is burned to
     /// miners. Any mismatch on an outpoint we own is now a hard refusal,
     /// regardless of how the input is later signed.
-    fn enrich_and_validate_prevouts(&self, psbt: &mut Psbt) -> Result<(), String> {
+    pub(crate) fn enrich_and_validate_prevouts(&self, psbt: &mut Psbt) -> Result<(), String> {
         use std::collections::HashMap;
         let mut known_utxos: HashMap<bitcoin::OutPoint, bitcoin::TxOut> = HashMap::new();
 
         let collect_utxos = |w: &Wallet, map: &mut HashMap<bitcoin::OutPoint, bitcoin::TxOut>| {
-            for utxo in w.list_unspent() {
+            for utxo in self.current_unspent(w) {
                 map.insert(utxo.outpoint, utxo.txout);
             }
         };
@@ -6308,8 +6678,41 @@ impl ZincWallet {
             collect_utxos(w, &mut known_utxos);
         }
 
+        known_utxos.extend(self.cancellation_txouts().cloned());
+
+        let mut purchase_prevouts = self.authenticated_purchase_prevouts(psbt);
+        purchase_prevouts.extend(self.authenticated_generic_prevouts(psbt));
         for i in 0..psbt.inputs.len() {
             let outpoint = psbt.unsigned_tx.input[i].previous_output;
+            if psbt.inputs[i].non_witness_utxo.is_none() {
+                psbt.inputs[i].non_witness_utxo = purchase_prevouts.get(&outpoint.txid).cloned();
+            }
+            // A full previous transaction is proof only after it is bound to
+            // this outpoint. Check foreign, finalized and unselected inputs too:
+            // their values still determine fees and every later ordinal offset.
+            if let Some(previous) = psbt.inputs[i].non_witness_utxo.as_ref() {
+                let Some(proven) = previous
+                    .output
+                    .get(outpoint.vout as usize)
+                    .filter(|_| previous.compute_txid() == outpoint.txid)
+                else {
+                    return Err(format!(
+                        "Security Violation: Input #{i} previous transaction does not match its outpoint"
+                    ));
+                };
+                if psbt.inputs[i]
+                    .witness_utxo
+                    .as_ref()
+                    .is_some_and(|declared| declared != proven)
+                {
+                    return Err(format!(
+                        "Security Violation: Input #{i} witness value or script differs from its previous transaction"
+                    ));
+                }
+                if psbt.inputs[i].witness_utxo.is_none() {
+                    psbt.inputs[i].witness_utxo = Some(proven.clone());
+                }
+            }
             let Some(ours) = known_utxos.get(&outpoint) else {
                 continue;
             };
@@ -6359,6 +6762,44 @@ impl ZincWallet {
         Ok(())
     }
 
+    /// ECDSA signatures do not commit to other inputs' amounts. Therefore a
+    /// selected non-Taproot wallet signer needs authenticated values for the
+    /// entire transaction, even for foreign Taproot or already-finalized inputs.
+    /// Call only after enrichment has checked every supplied previous transaction.
+    fn require_authenticated_prevouts_for_non_taproot(
+        &self,
+        psbt: &Psbt,
+        input_scope: Option<&[usize]>,
+    ) -> Result<(), String> {
+        let signs_non_taproot = psbt.inputs.iter().enumerate().any(|(index, input)| {
+            input_scope.is_none_or(|scope| scope.contains(&index))
+                && input.final_script_witness.is_none()
+                && input.final_script_sig.is_none()
+                && Self::declared_prevout(psbt, index)
+                    .is_some_and(|prevout| !prevout.script_pubkey.is_p2tr())
+                && self.owns_psbt_prevout(psbt, index)
+        });
+        if !signs_non_taproot {
+            return Ok(());
+        }
+
+        let mut known_outpoints = std::collections::HashSet::new();
+        for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.iter()) {
+            known_outpoints.extend(self.current_unspent(wallet).map(|utxo| utxo.outpoint));
+        }
+        known_outpoints.extend(self.cancellation_txouts().map(|(outpoint, _)| *outpoint));
+        for (index, input) in psbt.inputs.iter().enumerate() {
+            if input.non_witness_utxo.is_none()
+                && !known_outpoints.contains(&psbt.unsigned_tx.input[index].previous_output)
+            {
+                return Err(format!(
+                    "Security Violation: Input #{index} needs its previous transaction to verify fees and asset flow for non-taproot signing"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Defense-in-depth for every signing boundary: a known rare sat may move
     /// only into a real output, never into the miner-fee tail.
     fn audit_rare_sat_flow(&self, psbt: &Psbt) -> Result<(), String> {
@@ -6378,7 +6819,9 @@ impl ZincWallet {
                 })?
                 .value
                 .to_sat();
-            if let Some(summary) = self.rare_sat_outpoints.get(&txin.previous_output) {
+            if let Some(summary) = self.signing_rare_sats().find_map(|(outpoint, summary)| {
+                (*outpoint == txin.previous_output).then_some(summary)
+            }) {
                 for sat in &summary.sats {
                     if sat.offset >= value {
                         return Err(
@@ -6432,11 +6875,7 @@ impl ZincWallet {
             // Only our own inputs can cost us money here; a foreign input we
             // cannot sign is not our problem, and rejecting it would break
             // legitimate multi-party PSBTs.
-            let is_ours = self.vault_wallet.is_mine(prevout.script_pubkey.clone())
-                || self
-                    .payment_wallet
-                    .as_ref()
-                    .is_some_and(|w| w.is_mine(prevout.script_pubkey.clone()));
+            let is_ours = self.owns_psbt_prevout(psbt, i);
             if !is_ours {
                 continue;
             }
@@ -6449,27 +6888,7 @@ impl ZincWallet {
         Ok(())
     }
 
-    /// Whether BDK's `trust_witness_utxo` must be relaxed for this PSBT.
-    ///
-    /// BDK classifies an input as taproot by the presence of `tap_internal_key`
-    /// or `tap_merkle_root`. Inscription reveal inputs spending a not-yet-
-    /// broadcast commit often carry neither, so BDK's blanket check would
-    /// reject the whole PSBT. This classifies by the actual scriptPubKey, so
-    /// trust is granted only when every input that would trip BDK is genuinely
-    /// taproot — where BIP341 makes trusting the `witness_utxo` safe anyway.
-    fn needs_witness_utxo_trust(psbt: &Psbt) -> bool {
-        psbt.inputs.iter().enumerate().any(|(i, input)| {
-            input.final_script_witness.is_none()
-                && input.final_script_sig.is_none()
-                && input.tap_internal_key.is_none()
-                && input.tap_merkle_root.is_none()
-                && input.non_witness_utxo.is_none()
-                && Self::declared_prevout(psbt, i)
-                    .is_some_and(|prevout| prevout.script_pubkey.is_p2tr())
-        })
-    }
-
-    fn analyze_psbt_with_wallet_context(
+    pub(crate) fn analyze_psbt_with_wallet_context(
         &self,
         psbt: &Psbt,
     ) -> Result<crate::ordinals::shield::AnalysisResult, String> {
@@ -6480,7 +6899,7 @@ impl ZincWallet {
 
         let mut known_inscriptions: HashMap<(bitcoin::Txid, u32), Vec<(String, u64)>> =
             HashMap::with_capacity(self.inscriptions.len());
-        for inscription in &self.inscriptions {
+        for inscription in self.signing_inscriptions() {
             known_inscriptions
                 .entry((
                     inscription.satpoint.outpoint.txid,
@@ -6494,12 +6913,11 @@ impl ZincWallet {
         }
 
         let mut known_runes = KnownRunes::new();
-        for (outpoint, held) in &self.outpoint_runes {
+        for (outpoint, held) in self.signing_runes() {
             known_runes.insert((outpoint.txid, outpoint.vout), held.clone());
         }
         let known_rare_sats: KnownRareSats = self
-            .rare_sat_outpoints
-            .iter()
+            .signing_rare_sats()
             .map(|(outpoint, summary)| ((outpoint.txid, outpoint.vout), summary.sats.clone()))
             .collect();
         let mut mint_terms = HashMap::new();
@@ -6538,11 +6956,11 @@ impl ZincWallet {
     ) -> Result<(), String> {
         let selected = |index: usize| inputs_to_sign.is_none_or(|indices| indices.contains(&index));
         let mut wallet_outpoints = std::collections::HashSet::new();
-        for utxo in self.vault_wallet.list_unspent() {
+        for utxo in self.current_unspent(&self.vault_wallet) {
             wallet_outpoints.insert(utxo.outpoint);
         }
         if let Some(wallet) = &self.payment_wallet {
-            for utxo in wallet.list_unspent() {
+            for utxo in self.current_unspent(wallet) {
                 wallet_outpoints.insert(utxo.outpoint);
             }
         }
@@ -6553,7 +6971,9 @@ impl ZincWallet {
             .iter()
             .enumerate()
             .filter(|(index, input)| {
-                selected(*index) && wallet_outpoints.contains(&input.previous_output)
+                selected(*index)
+                    && (wallet_outpoints.contains(&input.previous_output)
+                        || self.owns_psbt_prevout(psbt, *index))
             })
             .map(|(_, input)| input.previous_output)
             .collect();
@@ -6567,7 +6987,7 @@ impl ZincWallet {
             }
             if let Some(outpoint) = selected_wallet_outpoints
                 .iter()
-                .find(|outpoint| !self.classified_outpoints.contains(outpoint))
+                .find(|outpoint| !self.signing_input_is_classified(outpoint))
             {
                 return Err(format!(
                     "Security Violation: Wallet input {outpoint} was not classified by the current Ord snapshot"
@@ -6575,6 +6995,10 @@ impl ZincWallet {
             }
         }
 
+        if self.authorize_wallet_bounded_review(psbt, inputs_to_sign)? {
+            return Ok(());
+        }
+        self.require_authenticated_prevouts_for_non_taproot(psbt, inputs_to_sign)?;
         let analysis = self.analyze_psbt_with_wallet_context(psbt)?;
         if !selected_wallet_outpoints.is_empty() && !analysis.sat_flow_reliable {
             return Err(
@@ -6591,28 +7015,57 @@ impl ZincWallet {
                     analysis.fee_sats > ABSURD_UNESTIMATED_FEE_SATS
                 };
             if exceeds_ceiling {
-                return Err(format!(
-                    "Security Violation: Refusing absurd mining fee of {} sats (over {} sat/vB)",
-                    analysis.fee_sats, ABSURD_FEE_RATE_SAT_VB
+                return Err(crate::review_facts::blocked(
+                    "fee_policy_exceeded",
+                    None,
+                    false,
                 ));
             }
         }
         if !analysis.inscriptions_burned.is_empty() {
-            return Err(format!(
-                "Security Violation: Transaction would burn inscription(s): {}",
-                analysis.inscriptions_burned.join(", ")
+            return Err(crate::review_facts::blocked(
+                "inscription_burn",
+                None,
+                false,
             ));
         }
 
         let spends_protected_input = psbt.unsigned_tx.input.iter().any(|input| {
             self.inscribed_utxos.contains(&input.previous_output)
-                || self.outpoint_runes.contains_key(&input.previous_output)
+                || self
+                    .signing_runes()
+                    .any(|(outpoint, _)| *outpoint == input.previous_output)
+                || self.cancellation_assets().is_some_and(|assets| {
+                    assets.protected_outpoints.contains(&input.previous_output)
+                })
         });
         if spends_protected_input && !analysis.sat_flow_reliable {
             return Err(
                 "Security Violation: Sat flow is incomplete for a protected wallet input"
                     .to_string(),
             );
+        }
+
+        // Apply the same postage boundary to every signer, including generic
+        // requests and cancellation of inputs no longer listed as unspent.
+        // Having enough cardinal value in aggregate is insufficient: input
+        // order determines which sat ranges enter the miner-fee tail.
+        let output_value = psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .try_fold(0_u64, |total, output| {
+                total.checked_add(output.value.to_sat())
+            })
+            .ok_or("Rune output value overflow")?;
+        let mut input_end = 0_u64;
+        for input in &analysis.inputs {
+            input_end = input_end
+                .checked_add(input.value)
+                .ok_or("Rune input value overflow")?;
+            if !input.runes.is_empty() && input_end > output_value {
+                return Err("Security Violation: Rune postage cannot fund transaction fees".into());
+            }
         }
 
         if let Some(actions) = &analysis.rune_actions {
@@ -6624,11 +7077,12 @@ impl ZincWallet {
             }
             if actions.default_transfer_without_runestone && !allow_validated_rune_default_transfer
             {
-                let default_target_is_mine = analysis
-                    .outputs
+                let default_target_is_mine = psbt
+                    .unsigned_tx
+                    .output
                     .iter()
-                    .find(|output| !output.is_op_return)
-                    .is_some_and(|output| output.is_change);
+                    .find(|output| !output.script_pubkey.is_op_return())
+                    .is_some_and(|output| self.owns_output_script(&output.script_pubkey));
                 if !default_target_is_mine {
                     return Err(
                         "Security Violation: Runes would default-transfer to a non-wallet output"
@@ -6652,196 +7106,870 @@ impl ZincWallet {
         self.sign_psbt_with_policy(psbt_base64, options, false)
     }
 
-    #[allow(deprecated)]
+    /// Resolve the input scope before attaching any private signer. A supplied
+    /// index never grants ownership, and an empty selection is not signing.
+    pub(crate) fn selected_signing_inputs(
+        &self,
+        psbt: &Psbt,
+        options: Option<&SignOptions>,
+    ) -> Result<Vec<usize>, String> {
+        let requested = options.and_then(|options| options.sign_inputs.as_ref());
+        let indices = requested.cloned().unwrap_or_else(|| {
+            (0..psbt.inputs.len())
+                .filter(|index| {
+                    let input = &psbt.inputs[*index];
+                    input.final_script_sig.is_none()
+                        && input.final_script_witness.is_none()
+                        && (self.owns_psbt_prevout(psbt, *index)
+                            || self.is_active_reveal_input(psbt, *index))
+                })
+                .collect()
+        });
+        if indices.is_empty() {
+            return Err("Security Violation: No wallet signing operations selected".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &index in &indices {
+            let input = psbt.inputs.get(index).ok_or_else(|| {
+                format!("Security Violation: sign_inputs index {index} is out of bounds")
+            })?;
+            if !seen.insert(index) {
+                return Err(format!(
+                    "Security Violation: sign_inputs index {index} is duplicated"
+                ));
+            }
+            if Self::declared_prevout(psbt, index).is_none() {
+                return Err(format!(
+                    "Security Violation: Requested input #{index} is missing UTXO metadata"
+                ));
+            }
+            if input.final_script_sig.is_some() || input.final_script_witness.is_some() {
+                return Err(format!(
+                    "Security Violation: Requested input #{index} is already finalized"
+                ));
+            }
+            if !self.owns_psbt_prevout(psbt, index) && !self.is_active_reveal_input(psbt, index) {
+                return Err(format!(
+                    "Security Violation: Requested input #{index} is not owned by this wallet"
+                ));
+            }
+        }
+        if let Some(constraints) = options.and_then(|options| options.signing_addresses.as_ref()) {
+            if constraints.len() != indices.len() {
+                return Err(
+                    "Security Violation: Signing addresses must cover the selected inputs".into(),
+                );
+            }
+            let mut constrained = std::collections::HashSet::new();
+            for constraint in constraints {
+                let index = constraint.input_index;
+                if !seen.contains(&index) || !constrained.insert(index) {
+                    return Err(
+                        "Security Violation: Invalid or duplicate signing address scope".into(),
+                    );
+                }
+                let address = Address::<NetworkUnchecked>::from_str(&constraint.address)
+                    .map_err(|_| {
+                        format!("Security Violation: Invalid signing address for input #{index}")
+                    })?
+                    .require_network(self.network())
+                    .map_err(|_| {
+                        format!("Security Violation: Invalid signing address for input #{index}")
+                    })?;
+                let prevout = Self::declared_prevout(psbt, index)
+                    .ok_or("Security Violation: Signing address has no prevout")?;
+                if address.script_pubkey() != prevout.script_pubkey {
+                    return Err(format!(
+                        "Security Violation: Signing address does not match input #{index}"
+                    ));
+                }
+            }
+        }
+        Ok(indices)
+    }
+
+    fn is_active_reveal_input(&self, psbt: &Psbt, index: usize) -> bool {
+        let Ok(key) = self.derive_public_key_internal(
+            86,
+            self.network(),
+            self.active_derivation_account(),
+            self.active_receive_index(),
+        ) else {
+            return false;
+        };
+        let Ok(key) = bitcoin::secp256k1::XOnlyPublicKey::from_str(&key) else {
+            return false;
+        };
+        let input = &psbt.inputs[index];
+        Self::declared_prevout(psbt, index).is_some_and(|prevout| {
+            input
+                .tap_key_origins
+                .get(&key)
+                .is_some_and(|(_, origin)| *origin.0.as_bytes() == [0; 4])
+                && Self::is_committed_reveal_for_key(input, &prevout.script_pubkey, key)
+        })
+    }
+
+    pub(crate) fn prepare_selected_psbt(
+        &self,
+        psbt_base64: &str,
+        options: Option<&SignOptions>,
+        allow_validated_rune_default_transfer: bool,
+    ) -> Result<(Psbt, Psbt, Vec<usize>), String> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(psbt_base64)
+            .map_err(|error| format!("Invalid base64: {error}"))?;
+        let original =
+            Psbt::deserialize(&bytes).map_err(|error| format!("Invalid PSBT: {error}"))?;
+        if original.version != 0 {
+            return Err("Security Violation: Only PSBT version 0 is supported".into());
+        }
+        let mut psbt = original.clone();
+        // All supplied proofs are authenticated, including foreign/finalized
+        // records. Their amounts still determine fees and every sat destination.
+        self.enrich_and_validate_prevouts(&mut psbt)?;
+        let indices = self.selected_signing_inputs(&psbt, options)?;
+        self.require_prevout_proof_for_non_taproot(&psbt)?;
+        let input_total = (0..psbt.inputs.len())
+            .try_fold(0_u64, |total, index| {
+                Self::declared_prevout(&psbt, index)
+                    .and_then(|prevout| total.checked_add(prevout.value.to_sat()))
+                    .filter(|value| *value <= 2_100_000_000_000_000)
+            })
+            .ok_or("Security Violation: Missing input value or MoneyRange overflow")?;
+        let output_total = psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .try_fold(0_u64, |total, output| {
+                total
+                    .checked_add(output.value.to_sat())
+                    .filter(|value| *value <= 2_100_000_000_000_000)
+            })
+            .ok_or("Security Violation: Output MoneyRange overflow")?;
+        if output_total > input_total {
+            return Err("Security Violation: PSBT outputs exceed inputs".into());
+        }
+
+        for &index in &indices {
+            let input = &mut psbt.inputs[index];
+            if let Some(value) = options.and_then(|options| options.sighash) {
+                let requested = bitcoin::psbt::PsbtSighashType::from_u32(u32::from(value));
+                if input
+                    .sighash_type
+                    .is_some_and(|existing| existing != requested)
+                {
+                    return Err(format!(
+                        "Security Violation: Conflicting sighash on input #{index}"
+                    ));
+                }
+                input.sighash_type = Some(requested);
+            }
+            let value = input
+                .sighash_type
+                .map(bitcoin::psbt::PsbtSighashType::to_u32);
+            let taproot = Self::declared_prevout(&psbt, index)
+                .is_some_and(|prevout| prevout.script_pubkey.is_p2tr());
+            if value.is_some_and(|value| value != 1 && !(taproot && value == 0)) {
+                return Err(format!(
+                    "Security Violation: Sighash type is not allowed on input #{index}"
+                ));
+            }
+        }
+        self.audit_rare_sat_flow(&psbt)?;
+        self.authorize_psbt_for_signing(
+            &psbt,
+            Some(&indices),
+            allow_validated_rune_default_transfer,
+        )?;
+        let enriched = self.enrich_psbt_key_origins(&Self::encode_psbt_base64(&psbt))?;
+        let enriched = base64::engine::general_purpose::STANDARD
+            .decode(enriched)
+            .map_err(|error| format!("Invalid enrichment: {error}"))?;
+        psbt =
+            Psbt::deserialize(&enriched).map_err(|error| format!("Invalid enrichment: {error}"))?;
+        Ok((original, psbt, indices))
+    }
+
+    /// Unlike BDK's transaction-wide signer, this calls `InputSigner` only for
+    /// the approved indices. Its per-input ALL/DEFAULT guard stays enabled.
+    pub(crate) fn sign_selected_with_temporary_signers(
+        &self,
+        wallet: &Wallet,
+        branch: crate::layout::BranchSpec,
+        psbt: &mut Psbt,
+        indices: &[usize],
+    ) -> Result<(), String> {
+        use bdk_wallet::miniscript::descriptor::DescriptorSecretKey;
+        use bdk_wallet::signer::{InputSigner, SignerContext, SignerWrapper};
+        let context = match branch.script {
+            crate::layout::ScriptKind::Tr => SignerContext::Tap {
+                is_internal_key: true,
+            },
+            crate::layout::ScriptKind::Wpkh | crate::layout::ScriptKind::ShWpkh => {
+                SignerContext::Segwitv0
+            }
+            crate::layout::ScriptKind::Pkh => SignerContext::Legacy,
+        };
+        let (external, internal) = self.temporary_signers(wallet, branch)?;
+        let options = bdk_wallet::SignOptions {
+            try_finalize: false,
+            ..Default::default()
+        };
+        for signer in [&external, &internal]
+            .into_iter()
+            .flat_map(SignersContainer::signers)
+        {
+            let secret = signer
+                .descriptor_secret_key()
+                .ok_or("Temporary signer key unavailable")?;
+            for &index in indices {
+                let result = match &secret {
+                    DescriptorSecretKey::XPrv(key) => SignerWrapper::new(key.clone(), context)
+                        .sign_input(psbt, index, &options, wallet.secp_ctx()),
+                    DescriptorSecretKey::MultiXPrv(key) => SignerWrapper::new(key.clone(), context)
+                        .sign_input(psbt, index, &options, wallet.secp_ctx()),
+                    DescriptorSecretKey::Single(key) => SignerWrapper::new(key.key, context)
+                        .sign_input(psbt, index, &options, wallet.secp_ctx()),
+                };
+                result.map_err(|error| format!("Input #{index} signing failed: {error}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_selected_software_signatures(
+        &self,
+        psbt: &Psbt,
+        index: usize,
+    ) -> Result<(), String> {
+        use bitcoin::secp256k1::Message;
+        use bitcoin::sighash::{Prevouts, SighashCache};
+        let input = &psbt.inputs[index];
+        if input.tap_script_sigs.is_empty() {
+            return verify_external_input_signatures(psbt, index);
+        }
+        let prevout = psbt.spend_utxo(index).map_err(|error| error.to_string())?;
+        let output_key =
+            Self::p2tr_output_key(&prevout.script_pubkey).ok_or("Invalid script-path prevout")?;
+        let prevouts = (0..psbt.inputs.len())
+            .map(|index| psbt.spend_utxo(index))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let secp = self.vault_wallet.secp_ctx();
+        for ((key, leaf), signature) in &input.tap_script_sigs {
+            if !matches!(
+                signature.sighash_type,
+                bitcoin::TapSighashType::Default | bitcoin::TapSighashType::All
+            ) || !input
+                .tap_scripts
+                .iter()
+                .any(|(control, (script, version))| {
+                    control.leaf_version == *version
+                        && control.verify_taproot_commitment(secp, output_key, script)
+                        && bitcoin::TapLeafHash::from_script(script, *version) == *leaf
+                        && Self::tapscript_pushes_x_only_key(script, *key)
+                })
+            {
+                return Err(
+                    "Security Violation: Script signature is not bound to the selected prevout"
+                        .into(),
+                );
+            }
+            let hash = SighashCache::new(&psbt.unsigned_tx)
+                .taproot_script_spend_signature_hash(
+                    index,
+                    &Prevouts::All(&prevouts),
+                    *leaf,
+                    signature.sighash_type,
+                )
+                .map_err(|error| error.to_string())?;
+            secp.verify_schnorr(
+                &signature.signature,
+                &Message::from_digest(hash.to_byte_array()),
+                key,
+            )
+            .map_err(|_| "Security Violation: Invalid software script signature".to_string())?;
+        }
+        if input.tap_key_sig.is_some() || !input.partial_sigs.is_empty() {
+            let mut other = psbt.clone();
+            other.inputs[index].tap_script_sigs.clear();
+            verify_external_input_signatures(&other, index)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finalize_selected_inputs(
+        &self,
+        psbt: &mut Psbt,
+        indices: &[usize],
+    ) -> Result<(), String> {
+        // Finalization has no private signers. Mark every unselected record as
+        // complete in this private working copy so no foreign witness is built
+        // or its metadata cleaned. Only selected results are copied back.
+        let mut scoped = psbt.clone();
+        for (index, input) in scoped.inputs.iter_mut().enumerate() {
+            if !indices.contains(&index) {
+                input.final_script_witness = Some(bitcoin::Witness::new());
+            }
+        }
+        for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.iter()) {
+            wallet
+                .finalize_psbt(&mut scoped, bdk_wallet::SignOptions::default())
+                .map_err(|error| format!("Finalization failed: {error}"))?;
+        }
+        for &index in indices {
+            psbt.inputs[index] = scoped.inputs[index].clone();
+        }
+        Ok(())
+    }
+
     fn sign_psbt_with_policy(
         &mut self,
         psbt_base64: &str,
         options: Option<SignOptions>,
         allow_validated_rune_default_transfer: bool,
     ) -> Result<String, String> {
-        use base64::Engine;
-
-        let (WalletKind::Seed { .. }, Some(signing_layout)) = (&self.kind, self.signing_layout)
-        else {
+        let (WalletKind::Seed { .. }, Some(layout)) = (&self.kind, self.signing_layout) else {
             return Err(ZincError::CapabilityMissing.to_string());
         };
-
-        // Decode PSBT from base64
-        let psbt_bytes = base64::engine::general_purpose::STANDARD
-            .decode(psbt_base64)
-            .map_err(|e| format!("Invalid base64: {e}"))?;
-
-        let mut psbt = Psbt::deserialize(&psbt_bytes).map_err(|e| format!("Invalid PSBT: {e}"))?;
-
-        // ENRICHMENT STEP: fill in missing prevout metadata from our own wallet,
-        // and reject any input that describes a UTXO we own differently to how
-        // we know it. See enrich_and_validate_prevouts.
-        self.enrich_and_validate_prevouts(&mut psbt)?;
-
-        // A prevout value we cannot corroborate is a fee-inflation risk: for
-        // legacy P2PKH the sighash does not commit to the input amount, so a
-        // falsified witness_utxo value yields an on-chain-valid signature and
-        // the difference is burned to miners. Taproot is exempt because BIP341
-        // commits to every prevout amount and scriptPubKey.
-        self.require_prevout_proof_for_non_taproot(&psbt)?;
-
-        // Prepare BDK SignOptions and Apply Overrides (SIGHASH, etc.)
-        // We do this BEFORE audit to ensuring we check the actual state being signed.
-        let should_finalize = options.as_ref().is_some_and(|o| o.finalize);
-        let bdk_options = bdk_wallet::SignOptions {
-            // BDK defaults this to false specifically to block fee inflation,
-            // and we keep that default wherever we can. It has to be relaxed
-            // only for genuinely-taproot inputs that BDK cannot recognise:
-            // BDK decides "is taproot" from the presence of tap_internal_key /
-            // tap_merkle_root, and an inscription reveal input spending a
-            // not-yet-broadcast commit often carries neither, so BDK would
-            // reject the whole PSBT. See needs_witness_utxo_trust, which
-            // classifies by the actual scriptPubKey instead of by which PSBT
-            // fields happen to be populated, and require_prevout_proof_for_
-            // non_taproot above, which is the real gate.
-            trust_witness_utxo: Self::needs_witness_utxo_trust(&psbt),
-            // Finalize if explicitly requested (internal wallet use).
-            // Default is false for dApp/marketplace compatibility.
-            try_finalize: should_finalize,
-            ..Default::default()
-        };
-        let mut inputs_to_sign: Option<Vec<usize>> = None;
-
-        if let Some(opts) = &options {
-            if let Some(sighash_u8) = opts.sighash {
-                // Use PsbtSighashType to match psbt.inputs type
-                let target_sighash =
-                    bitcoin::psbt::PsbtSighashType::from_u32(u32::from(sighash_u8));
-                for input in &mut psbt.inputs {
-                    input.sighash_type = Some(target_sighash);
-                }
-            }
-            inputs_to_sign.clone_from(&opts.sign_inputs);
-        }
-
-        if let Some(indices) = inputs_to_sign.as_ref() {
-            let mut seen = std::collections::HashSet::new();
-            for index in indices {
-                if *index >= psbt.inputs.len() {
-                    return Err(format!(
-                        "Security Violation: sign_inputs index {} is out of bounds for {} inputs",
-                        index,
-                        psbt.inputs.len()
-                    ));
-                }
-                if !seen.insert(*index) {
-                    return Err(format!(
-                        "Security Violation: sign_inputs index {index} is duplicated"
-                    ));
-                }
-                let input = &psbt.inputs[*index];
-                if input.witness_utxo.is_none() && input.non_witness_utxo.is_none() {
-                    return Err(format!(
-                        "Security Violation: Requested input #{index} is missing UTXO metadata"
-                    ));
-                }
-            }
-        }
-
-        for (index, input) in psbt.inputs.iter().enumerate() {
-            if let Some(sighash) = input.sighash_type {
-                let value = sighash.to_u32();
-                let base_type = value & 0x1f;
-                let anyone_can_pay = (value & 0x80) != 0;
-                let is_allowed_base = base_type == 0 || base_type == 1; // DEFAULT or ALL
-
-                if anyone_can_pay || !is_allowed_base {
-                    return Err(format!(
-                        "Security Violation: Sighash type is not allowed on input #{index} (value={value})"
-                    ));
-                }
-            }
-        }
-
-        self.audit_rare_sat_flow(&psbt)?;
-        self.authorize_psbt_for_signing(
-            &psbt,
-            inputs_to_sign.as_deref(),
+        let (original, mut psbt, indices) = self.prepare_selected_psbt(
+            psbt_base64,
+            options.as_ref(),
             allow_validated_rune_default_transfer,
         )?;
-
-        // Keep a copy if we need to revert signatures for specific inputs
-        let original_psbt = if inputs_to_sign.is_some() {
-            Some(psbt.clone())
-        } else {
-            None
-        };
-
-        // The live BDK wallets are watch-only. Build signer containers from the
-        // master key for this authorized operation only, use them explicitly,
-        // and drop them before returning.
-        self.sign_with_temporary_signers(
+        self.sign_selected_with_temporary_signers(
             &self.vault_wallet,
-            signing_layout.vault,
+            layout.vault,
             &mut psbt,
-            bdk_options.clone(),
-        )
-        .map_err(|e| format!("Vault signing failed: {e}"))?;
-
-        if let Some(payment_wallet) = &self.payment_wallet {
-            let payment_branch = signing_layout.payment.ok_or_else(|| {
-                "Payment wallet exists without matching signer metadata".to_string()
-            })?;
-            self.sign_with_temporary_signers(
-                payment_wallet,
-                payment_branch,
+            &indices,
+        )?;
+        if let Some(wallet) = &self.payment_wallet {
+            self.sign_selected_with_temporary_signers(
+                wallet,
+                layout
+                    .payment
+                    .ok_or("Payment signer metadata unavailable")?,
                 &mut psbt,
-                bdk_options,
-            )
-            .map_err(|e| format!("Payment signing failed: {e}"))?;
+                &indices,
+            )?;
         }
+        self.sign_inscription_script_paths(&mut psbt, Some(&indices))?;
+        for &index in &indices {
+            let before = &original.inputs[index];
+            let after = &psbt.inputs[index];
+            if before.tap_key_sig == after.tap_key_sig
+                && before.tap_script_sigs == after.tap_script_sigs
+                && before.partial_sigs == after.partial_sigs
+            {
+                return Err(format!(
+                    "Security Violation: Requested input #{index} was not signed by this wallet"
+                ));
+            }
+            self.verify_selected_software_signatures(&psbt, index)?;
+        }
+        if options.as_ref().is_some_and(|options| options.finalize) {
+            self.finalize_selected_inputs(&mut psbt, &indices)?;
+            self.finalize_inscription_script_paths(&mut psbt, &indices)?;
+        }
+        for (index, input) in psbt.inputs.iter_mut().enumerate() {
+            if !indices.contains(&index) {
+                *input = original.inputs[index].clone();
+            }
+        }
+        psbt.outputs = original.outputs;
+        Ok(Self::encode_psbt_base64(&psbt))
+    }
 
-        // CUSTOM SCRIPT-PATH SIGNING for Inscription Reveal Inputs
-        // BDK's standard signer only signs inputs where the key's fingerprint matches the wallet.
-        // For inscription reveals, the backend sets tap_key_origins with an empty fingerprint,
-        // so BDK skips them. We manually sign these inputs if the key matches our ordinals key.
-        self.sign_inscription_script_paths(&mut psbt, should_finalize, inputs_to_sign.as_deref())?;
+    /// Complete preflight for every entry before any temporary signer exists.
+    pub fn preflight_psbt_batch(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<(), String> {
+        self.preflight_psbt_batch_for_signer(request, false)
+    }
 
-        // If specific inputs were requested, revert the others
-        if let Some(indices) = inputs_to_sign.as_ref() {
-            // Safe unwrap because we created it above if inputs_to_sign is Some
-            let original = original_psbt
-                .as_ref()
-                .ok_or_else(|| "Security Violation: missing original PSBT snapshot".to_string())?;
-            for (i, input) in psbt.inputs.iter_mut().enumerate() {
-                if !indices.contains(&i) {
-                    *input = original.inputs[i].clone();
+    fn preflight_psbt_batch_for_signer(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        external: bool,
+    ) -> Result<(), String> {
+        request.validate()?;
+        if external {
+            use base64::Engine;
+            for entry in &request.entries {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&entry.psbt)
+                    .map_err(|_| "Invalid PSBT base64")?;
+                let psbt = Psbt::deserialize(&bytes).map_err(|_| "Invalid PSBT")?;
+                if psbt.unsigned_tx.version.0 == 3 {
+                    return Err("signing.external_transaction_version_unqualified".into());
                 }
             }
         }
+        crate::review_authority::ReviewAuthority::capture(self, external)?;
+        if let Some(declared) = self.declared_sale_subrequest(request)? {
+            self.require_sale_review(&declared)?;
+        }
+        if external && self.signature_authorization_required(request)? {
+            return Err("signing.external_authorization_unqualified".into());
+        }
+        if self.is_syncing {
+            return Err("Wallet busy preparing signing review".into());
+        }
+        for (index, entry) in request.entries.iter().enumerate() {
+            if self.signature_authorization_plan(request, index)?.is_some() || entry.sale.is_some()
+            {
+                continue;
+            }
+            self.require_purchase_review(entry)?;
+            if !self.in_batch_reveal(request, index)? {
+                self.require_generic_review_if_foreign(entry)?;
+            }
+            let options = entry.effective_options()?;
+            let (_, psbt, indices) =
+                self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
+            let script_paths = self.batch_script_path_keys(&psbt, &indices, external)?;
+            entry.verify_prepared_operations_with_script_paths(
+                &psbt,
+                &indices,
+                self.network(),
+                &script_paths,
+            )?;
+        }
+        Ok(())
+    }
 
-        if let Some(indices) = inputs_to_sign.as_ref() {
-            let original = original_psbt
-                .as_ref()
-                .ok_or_else(|| "Security Violation: missing original PSBT snapshot".to_string())?;
+    pub fn preflight_psbt_batch_plan(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
+        self.preflight_psbt_batch_plan_for_signer(request, false)
+    }
+
+    /// Resolve an exact hardware batch review without invoking any signer.
+    /// A plan alone does not establish device support or authorize returned data.
+    pub fn preflight_external_psbt_batch_plan(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
+        self.preflight_psbt_batch_plan_for_signer(request, true)
+    }
+
+    fn preflight_psbt_batch_plan_for_signer(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        external: bool,
+    ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
+        use crate::psbt_batch::{
+            input_key_sources, PsbtBatchSigningPlanV1, PsbtEntrySigningPlanV1,
+            ResolvedPsbtOperationV1,
+        };
+        self.preflight_psbt_batch_for_signer(request, external)?;
+        if request.entries.iter().all(|entry| entry.sale.is_some())
+            && self.signature_authorization_binding(request)?.is_none()
+        {
+            return self.sale_signing_plan(request);
+        }
+        let declared = self.declared_sale_subrequest(request)?;
+        let declared_plan = declared
+            .as_ref()
+            .map(|r| self.sale_signing_plan(r))
+            .transpose()?;
+        let mut entries = Vec::with_capacity(request.entries.len());
+        for (position, entry) in request.entries.iter().enumerate() {
+            if let Some(plan) = self.signature_authorization_plan(request, position)? {
+                entries.push(plan);
+                continue;
+            }
+            if entry.sale.is_some() {
+                entries.push(
+                    declared_plan
+                        .as_ref()
+                        .and_then(|p| p.entries.iter().find(|e| e.id == entry.id))
+                        .ok_or("sale.review_required")?
+                        .clone(),
+                );
+                continue;
+            }
+            let options = entry.effective_options()?;
+            let (_, psbt, indices) =
+                self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
+            let script_paths = self.batch_script_path_inputs(&psbt, &indices, external)?;
+            let mut operations = Vec::with_capacity(indices.len());
             for index in indices {
-                let before = &original.inputs[*index];
-                let after = &psbt.inputs[*index];
-
-                let signature_changed = before.tap_key_sig != after.tap_key_sig
-                    || before.tap_script_sigs != after.tap_script_sigs
-                    || before.partial_sigs != after.partial_sigs
-                    || before.final_script_witness != after.final_script_witness;
-
-                if !signature_changed {
-                    return Err(format!(
-                        "Security Violation: Requested input #{index} was not signed by this wallet"
-                    ));
+                if let Some(reveal) = script_paths.get(&index) {
+                    let prevout = psbt
+                        .spend_utxo(index)
+                        .map_err(|_| "Missing signing prevout")?;
+                    operations.push(ResolvedPsbtOperationV1 {
+                        input_index: index,
+                        public_key: reveal.leaf.pubkey.to_string(),
+                        derivation_path: reveal.derivation_path.clone(),
+                        address: bitcoin::Address::from_script(
+                            &prevout.script_pubkey,
+                            self.network(),
+                        )
+                        .map_err(|_| "Unsupported signing address")?
+                        .to_string(),
+                        outpoint: psbt.unsigned_tx.input[index].previous_output.to_string(),
+                        value_sats: prevout.value.to_sat(),
+                        kind: "p2tr-script-path".into(),
+                        sighash: psbt.inputs[index]
+                            .sighash_type
+                            .map_or(0, |value| value.to_u32() as u8),
+                        leaf_hash: Some(
+                            bitcoin::taproot::TapLeafHash::from_script(
+                                &reveal.leaf.script,
+                                reveal.leaf.leaf_version,
+                            )
+                            .to_string(),
+                        ),
+                        // The leaf pushes the reveal key itself, untweaked.
+                        key_form: Some("raw".into()),
+                    });
+                    continue;
                 }
+                let keys = input_key_sources(&psbt, index)?;
+                if keys.len() != 1 {
+                    return Err("Ambiguous or unsupported signing key".into());
+                }
+                let (public_key, derivation_path) =
+                    keys.into_iter().next().ok_or("Signing key unavailable")?;
+                let prevout = psbt
+                    .spend_utxo(index)
+                    .map_err(|_| "Missing signing prevout")?;
+                let taproot = prevout.script_pubkey.is_p2tr();
+                let sighash = psbt.inputs[index]
+                    .sighash_type
+                    .map_or(u8::from(!taproot), |value| value.to_u32() as u8);
+                operations.push(ResolvedPsbtOperationV1 {
+                    input_index: index,
+                    public_key,
+                    derivation_path,
+                    address: bitcoin::Address::from_script(&prevout.script_pubkey, self.network())
+                        .map_err(|_| "Unsupported signing address")?
+                        .to_string(),
+                    outpoint: psbt.unsigned_tx.input[index].previous_output.to_string(),
+                    value_sats: prevout.value.to_sat(),
+                    kind: if taproot {
+                        "p2tr-key-path"
+                    } else {
+                        "ecdsa-key"
+                    }
+                    .into(),
+                    sighash,
+                    leaf_hash: None,
+                    key_form: None,
+                });
+            }
+            let analysis = if self.in_batch_reveal(request, position)? {
+                // The reveal's only foreign inputs are outputs of a plain
+                // commit in this same batch, so the wallet's own classification
+                // of that commit's coins is the complete review: no backend
+                // can see a commit that has not been broadcast.
+                let mut analysis = self.analyze_psbt_with_wallet_context(&psbt)?;
+                crate::review_facts::apply_encoding_findings(&mut analysis, &entry.psbt)?;
+                analysis
+            } else {
+                self.review_analysis_for_entry(entry, &psbt)?
+            };
+            let review_facts = crate::review_facts::derive_review_facts(
+                &psbt,
+                &analysis,
+                &operations,
+                |script| self.owns_output_script(script),
+                false,
+            );
+            entries.push(PsbtEntrySigningPlanV1 {
+                review_facts,
+                id: entry.id.clone(),
+                unsigned_txid: psbt.unsigned_tx.compute_txid().to_string(),
+                input_count: psbt.inputs.len(),
+                operations,
+                finalize: options.finalize,
+            });
+        }
+        let mut unbound = request.clone();
+        unbound.review = None;
+        let bytes = serde_json::to_vec(&unbound).map_err(|_| "Invalid batch")?;
+        let state = serde_json::to_vec(&(
+            self.vault_wallet
+                .public_descriptor(KeychainKind::External)
+                .to_string(),
+            self.account_generation(),
+            self.chain_state_generation(),
+            self.asset_data_generation(),
+            self.wallet_data_generation(),
+            self.dapp_read_generation,
+            self.generic_review_plan_bindings(request)?,
+            self.signature_authorization_binding(request)?,
+            declared_plan.as_ref().map(|p| &p.state_sha256),
+            crate::review_authority::ReviewAuthority::capture(self, external)?,
+        ))
+        .map_err(|_| "Invalid review state")?;
+        let plan = PsbtBatchSigningPlanV1 {
+            version: 1,
+            request_sha256: bitcoin::hashes::sha256::Hash::hash(&bytes).to_string(),
+            state_sha256: bitcoin::hashes::sha256::Hash::hash(&state).to_string(),
+            entries,
+        };
+        plan.validate()?;
+        if request.review.as_ref().is_some_and(|review| {
+            review.request_sha256 != plan.request_sha256 || review.state_sha256 != plan.state_sha256
+        }) {
+            return Err("Security Violation: Signing review is stale or changed".into());
+        }
+        Ok(plan)
+    }
+
+    /// Selected inputs the batch may sign through a script path: exactly one
+    /// approved inscription-reveal leaf (see [`Self::approved_inscription_leaves`])
+    /// and no other taproot signing data. Any other script-path input stays
+    /// refused by `verify_prepared_operations_with_script_paths`. Device
+    /// batches never sign script paths here.
+    pub(crate) fn batch_script_path_inputs(
+        &self,
+        psbt: &Psbt,
+        indices: &[usize],
+        external: bool,
+    ) -> Result<std::collections::BTreeMap<usize, BatchRevealInput>, String> {
+        let mut resolved = std::collections::BTreeMap::new();
+        if external || !matches!(self.kind, WalletKind::Seed { .. }) {
+            return Ok(resolved);
+        }
+        let approved = self.approved_inscription_leaves(psbt, Some(indices))?;
+        let account = self.active_derivation_account();
+        let index = self.key_index(0);
+        let signer_key = self.derive_public_key_for_chain_internal(86, account, 0, index)?;
+        let coin = u32::from(self.network() != Network::Bitcoin);
+        for &input_index in indices {
+            let input = &psbt.inputs[input_index];
+            let mut leaves = approved
+                .iter()
+                .filter(|leaf| leaf.input_index == input_index);
+            let (Some(leaf), None) = (leaves.next(), leaves.next()) else {
+                continue;
+            };
+            let prevout = psbt
+                .spend_utxo(input_index)
+                .map_err(|_| "Missing selected prevout")?;
+            if input.tap_scripts.len() != 1
+                || input.tap_key_origins.len() != 1
+                || !input.tap_script_sigs.is_empty()
+                || input.tap_key_sig.is_some()
+                || input.tap_merkle_root.is_some()
+                || input.witness_script.is_some()
+                || input.redeem_script.is_some()
+                || !input.partial_sigs.is_empty()
+                || !input.bip32_derivation.is_empty()
+                || input
+                    .tap_internal_key
+                    .is_some_and(|key| key != leaf.control_block.internal_key)
+                || !prevout.script_pubkey.is_p2tr()
+                || leaf.pubkey.to_string() != signer_key
+            {
+                continue;
+            }
+            resolved.insert(
+                input_index,
+                BatchRevealInput {
+                    leaf: leaf.clone(),
+                    derivation_path: format!("m/86'/{coin}'/{account}'/0/{index}"),
+                },
+            );
+        }
+        Ok(resolved)
+    }
+
+    fn batch_script_path_keys(
+        &self,
+        psbt: &Psbt,
+        indices: &[usize],
+        external: bool,
+    ) -> Result<std::collections::BTreeMap<usize, (String, String)>, String> {
+        Ok(self
+            .batch_script_path_inputs(psbt, indices, external)?
+            .into_iter()
+            .map(|(index, reveal)| {
+                (
+                    index,
+                    (reveal.leaf.pubkey.to_string(), reveal.derivation_path),
+                )
+            })
+            .collect())
+    }
+
+    /// A commit this batch may vouch for: every input is a classified,
+    /// currently unspent wallet coin that carries no inscription, rune or rare
+    /// sat, and the transaction has no runestone. Its outputs therefore hold
+    /// only common sats from this wallet, at values the unsigned transaction
+    /// states exactly.
+    fn batch_commit_is_plain(&self, psbt: &Psbt) -> bool {
+        if !self.asset_state_is_current()
+            || ordinals::Runestone::decipher(&psbt.unsigned_tx).is_some()
+        {
+            return false;
+        }
+        let unspent: std::collections::HashMap<_, _> = std::iter::once(&self.vault_wallet)
+            .chain(self.payment_wallet.iter())
+            .flat_map(|wallet| self.current_unspent(wallet))
+            .map(|utxo| (utxo.outpoint, utxo.txout))
+            .collect();
+        (0..psbt.inputs.len()).all(|index| {
+            let outpoint = psbt.unsigned_tx.input[index].previous_output;
+            psbt.spend_utxo(index).is_ok_and(|prevout| {
+                unspent.get(&outpoint) == Some(prevout)
+                    && self.owns_output_script(&prevout.script_pubkey)
+            }) && self.classified_outpoints.contains(&outpoint)
+                && !self.inscribed_utxos.contains(&outpoint)
+                && !self.rare_sat_outpoints.contains_key(&outpoint)
+                && !self.outpoint_runes.contains_key(&outpoint)
+        })
+    }
+
+    /// True when entry `position` is an inscription reveal whose every input
+    /// that is not a wallet script spends an output of a plain commit
+    /// ([`Self::batch_commit_is_plain`]) carried by another entry of this
+    /// batch, through an approved reveal leaf with an ord envelope. Such an
+    /// entry needs no backend review: the commit it spends is this wallet's
+    /// own, and need not be broadcast yet.
+    pub(crate) fn in_batch_reveal(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        position: usize,
+    ) -> Result<bool, String> {
+        use base64::Engine;
+        let decode = |entry: &crate::psbt_batch::PsbtSigningEntryV1| -> Option<Psbt> {
+            if entry.purchase.is_some() || entry.sale.is_some() || entry.parent_evidence.is_some() {
+                return None;
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&entry.psbt)
+                .ok()?;
+            let mut psbt = Psbt::deserialize(&bytes).ok()?;
+            self.enrich_and_validate_prevouts(&mut psbt).ok()?;
+            Some(psbt)
+        };
+        let Some(entry) = request.entries.get(position) else {
+            return Ok(false);
+        };
+        let Some(psbt) = decode(entry) else {
+            return Ok(false);
+        };
+        if ordinals::Runestone::decipher(&psbt.unsigned_tx).is_some() {
+            return Ok(false);
+        }
+        let Ok(indices) = self.selected_signing_inputs(&psbt, Some(&entry.effective_options()?))
+        else {
+            return Ok(false);
+        };
+        let reveals = self.batch_script_path_inputs(&psbt, &indices, false)?;
+        let mut foreign = 0usize;
+        for index in 0..psbt.inputs.len() {
+            let prevout = psbt
+                .spend_utxo(index)
+                .map_err(|_| "Missing selected prevout")?;
+            if self.owns_output_script(&prevout.script_pubkey) {
+                continue;
+            }
+            foreign += 1;
+            let Some(reveal) = reveals.get(&index) else {
+                return Ok(false);
+            };
+            if !Self::tapscript_has_ord_envelope(&reveal.leaf.script) {
+                return Ok(false);
+            }
+            let outpoint = psbt.unsigned_tx.input[index].previous_output;
+            let mut commits = request
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != position)
+                .filter_map(|(_, sibling)| decode(sibling))
+                .filter(|commit| commit.unsigned_tx.compute_txid() == outpoint.txid);
+            let (Some(commit), None) = (commits.next(), commits.next()) else {
+                return Ok(false);
+            };
+            if commit.unsigned_tx.output.get(outpoint.vout as usize) != Some(prevout)
+                || !self.batch_commit_is_plain(&commit)
+            {
+                return Ok(false);
             }
         }
+        Ok(foreign > 0)
+    }
 
-        // Validation: Verify all requested inputs were signed
+    /// Entry ids [`Self::in_batch_reveal`] reviews locally. Hosts skip the
+    /// backend generic review for exactly these entries, and use the wallet's
+    /// own analysis for their display.
+    pub fn batch_reveal_entry_ids(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<Vec<String>, String> {
+        request.validate()?;
+        let mut ids = Vec::new();
+        for (position, entry) in request.entries.iter().enumerate() {
+            if self.in_batch_reveal(request, position)? {
+                ids.push(entry.id.clone());
+            }
+        }
+        Ok(ids)
+    }
 
-        let signed_bytes = psbt.serialize();
-        let signed_base64 = base64::engine::general_purpose::STANDARD.encode(&signed_bytes);
-
-        Ok(signed_base64)
+    /// Sign-only, synchronous and all-or-nothing at the result boundary. No
+    /// transaction is broadcast and no callback receives a partial result.
+    pub fn sign_psbt_batch(
+        &mut self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+    ) -> Result<Vec<crate::psbt_batch::SignedPsbtEntryV1>, String> {
+        if request.review.is_none() {
+            return Err("Security Violation: Batch signing review is required".into());
+        }
+        self.preflight_psbt_batch_plan(request)?;
+        if request.entries.iter().all(|entry| entry.sale.is_some())
+            && self.signature_authorization_binding(request)?.is_none()
+        {
+            return self.sign_sale_batch(request);
+        }
+        let declared = self.declared_sale_subrequest(request)?;
+        let declared_results = declared
+            .as_ref()
+            .map(|r| self.sign_sale_batch(r))
+            .transpose()?
+            .unwrap_or_default();
+        let mut results = Vec::with_capacity(request.entries.len());
+        for (position, entry) in request.entries.iter().enumerate() {
+            if let Some(prepared) = self.signature_authorization_prepared(request, position)? {
+                results.push(self.sign_prepared_authorization_entry(entry, prepared)?);
+                continue;
+            }
+            if entry.sale.is_some() {
+                results.push(
+                    declared_results
+                        .iter()
+                        .find(|r| r.id == entry.id)
+                        .ok_or("sale.review_required")?
+                        .clone(),
+                );
+                continue;
+            }
+            let psbt = self.sign_psbt(&entry.psbt, Some(entry.effective_options()?))?;
+            results.push(crate::psbt_batch::SignedPsbtEntryV1 {
+                id: entry.id.clone(),
+                psbt,
+                encoding: "base64".into(),
+            });
+        }
+        if serde_json::to_vec(&results)
+            .map_err(|_| "Batch response serialization failed")?
+            .len()
+            > 2 * 1024 * 1024
+        {
+            return Err("Batch response exceeds size bound".into());
+        }
+        Ok(results)
     }
 
     /// Sign an internally constructed Rune transfer after revalidating the
@@ -6999,109 +8127,18 @@ impl ZincWallet {
         options: Option<SignOptions>,
         allow_validated_rune_default_transfer: bool,
     ) -> Result<String, String> {
-        use base64::Engine;
-
-        let psbt_bytes = base64::engine::general_purpose::STANDARD
-            .decode(psbt_base64)
-            .map_err(|e| format!("Invalid base64: {e}"))?;
-
-        let mut psbt = Psbt::deserialize(&psbt_bytes).map_err(|e| format!("Invalid PSBT: {e}"))?;
-
-        // Same prevout enrichment and mismatch refusal as sign_psbt: a device
-        // signs what we hand it, so a falsified amount has to be caught here.
-        self.enrich_and_validate_prevouts(&mut psbt)?;
-        self.require_prevout_proof_for_non_taproot(&psbt)?;
-
-        use std::collections::HashMap;
-        let mut known_utxos = HashMap::new();
-
-        let collect_utxos = |w: &Wallet, map: &mut HashMap<bitcoin::OutPoint, bitcoin::TxOut>| {
-            for utxo in w.list_unspent() {
-                map.insert(utxo.outpoint, utxo.txout);
-            }
-        };
-
-        collect_utxos(&self.vault_wallet, &mut known_utxos);
-        if let Some(w) = &self.payment_wallet {
-            collect_utxos(w, &mut known_utxos);
-        }
-
-        for (i, input) in psbt.inputs.iter_mut().enumerate() {
-            if input.witness_utxo.is_none() && input.non_witness_utxo.is_none() {
-                let outpoint = psbt.unsigned_tx.input[i].previous_output;
-                if let Some(txout) = known_utxos.get(&outpoint) {
-                    input.witness_utxo = Some(txout.clone());
-                }
-            }
-        }
-
-        // Populate descriptor metadata without attaching any software signer.
-        let _ =
-            self.vault_wallet
-                .sign_with_signers(&mut psbt, &[], bdk_wallet::SignOptions::default());
-        if let Some(w) = &self.payment_wallet {
-            let _ = w.sign_with_signers(&mut psbt, &[], bdk_wallet::SignOptions::default());
-        }
-
-        if let Some(opts) = &options {
-            if let Some(sighash_u8) = opts.sighash {
-                let target_sighash =
-                    bitcoin::psbt::PsbtSighashType::from_u32(u32::from(sighash_u8));
-                for input in &mut psbt.inputs {
-                    input.sighash_type = Some(target_sighash);
-                }
-            }
-        }
-
-        let inputs_to_sign = options.as_ref().and_then(|o| o.sign_inputs.clone());
-        if let Some(indices) = inputs_to_sign.as_ref() {
-            let mut seen = std::collections::HashSet::new();
-            for index in indices {
-                if *index >= psbt.inputs.len() {
-                    return Err(format!(
-                        "Security Violation: sign_inputs index {} is out of bounds for {} inputs",
-                        index,
-                        psbt.inputs.len()
-                    ));
-                }
-                if !seen.insert(*index) {
-                    return Err(format!(
-                        "Security Violation: sign_inputs index {index} is duplicated"
-                    ));
-                }
-                let input = &psbt.inputs[*index];
-                if input.witness_utxo.is_none() && input.non_witness_utxo.is_none() {
-                    return Err(format!(
-                        "Security Violation: Requested input #{index} is missing UTXO metadata"
-                    ));
-                }
-            }
-        }
-
-        for (index, input) in psbt.inputs.iter().enumerate() {
-            if let Some(sighash) = input.sighash_type {
-                let value = sighash.to_u32();
-                let base_type = value & 0x1f;
-                let anyone_can_pay = (value & 0x80) != 0;
-                let is_allowed_base = base_type == 0 || base_type == 1; // DEFAULT or ALL
-
-                if anyone_can_pay || !is_allowed_base {
-                    return Err(format!(
-                        "Security Violation: Sighash type is not allowed on input #{index} (value={value})"
-                    ));
-                }
-            }
-        }
-
-        self.audit_rare_sat_flow(&psbt)?;
-        self.authorize_psbt_for_signing(
-            &psbt,
-            inputs_to_sign.as_deref(),
+        let (original, mut psbt, indices) = self.prepare_selected_psbt(
+            psbt_base64,
+            options.as_ref(),
             allow_validated_rune_default_transfer,
         )?;
-
-        let prepared_bytes = psbt.serialize();
-        Ok(base64::engine::general_purpose::STANDARD.encode(&prepared_bytes))
+        for (index, input) in psbt.inputs.iter_mut().enumerate() {
+            if !indices.contains(&index) {
+                *input = original.inputs[index].clone();
+            }
+        }
+        // Output enrichment is public metadata for device change recognition.
+        Ok(Self::encode_psbt_base64(&psbt))
     }
 
     /// Prepare a PSBT and enforce an adapter-supplied signer capability set.
@@ -7230,13 +8267,13 @@ impl ZincWallet {
         crate::external_signing::PrepareExternalSigningErrorV2,
     > {
         use crate::external_signing::{
-            check_external_signer_compatibility_v2, derive_external_signing_plan_v2,
+            check_external_signer_compatibility_v2, derive_external_signing_operation_plan_v1,
             derive_external_signing_requirements_v2, PrepareExternalSigningErrorV2,
             PreparedExternalSigningRequestV2, EXTERNAL_SIGNING_SCHEMA_V2,
         };
         use base64::Engine;
 
-        let required_input_indices = options.as_ref().and_then(|opts| opts.sign_inputs.clone());
+        let selected_options = options.clone();
         let prepared_psbt_base64 = self
             .prepare_external_sign_psbt_with_policy(
                 psbt_base64,
@@ -7257,13 +8294,16 @@ impl ZincWallet {
                 message: format!("prepared PSBT is invalid: {error}"),
             }
         })?;
-        let requirements = derive_external_signing_requirements_v2(
-            &prepared_psbt,
-            required_input_indices.as_deref(),
-        )
-        .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
-            message: error.to_string(),
-        })?;
+        // Selection comes from wallet ownership, even when the caller omitted
+        // sign_inputs. A foreign input is never a requested device operation.
+        let required_input_indices = self
+            .selected_signing_inputs(&prepared_psbt, selected_options.as_ref())
+            .map_err(|message| PrepareExternalSigningErrorV2::PreparationFailed { message })?;
+        let requirements =
+            derive_external_signing_requirements_v2(&prepared_psbt, Some(&required_input_indices))
+                .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
+                    message: error.to_string(),
+                })?;
         let compatibility = check_external_signer_compatibility_v2(&requirements, capabilities);
         if !compatibility.compatible {
             return Err(PrepareExternalSigningErrorV2::CapabilityRejected {
@@ -7271,19 +8311,61 @@ impl ZincWallet {
                 compatibility,
             });
         }
-        let signing_plan =
-            derive_external_signing_plan_v2(&prepared_psbt, self.vault_wallet.network()).map_err(
-                |error| PrepareExternalSigningErrorV2::RequirementsInvalid {
-                    message: error.to_string(),
-                },
-            )?;
+        let signing_plan = self
+            .external_signing_plan_for_device(&prepared_psbt)
+            .map_err(|message| PrepareExternalSigningErrorV2::RequirementsInvalid { message })?;
+        let operation_plan = derive_external_signing_operation_plan_v1(
+            &prepared_psbt,
+            &required_input_indices,
+            selected_options
+                .as_ref()
+                .is_some_and(|options| options.finalize),
+            self.network(),
+        )
+        .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
+            message: error.to_string(),
+        })?;
+        let device_signing_passes = crate::external_passes::derive_device_signing_passes(
+            &prepared_psbt,
+            &operation_plan,
+            &signing_plan,
+        )
+        .map_err(|error| PrepareExternalSigningErrorV2::RequirementsInvalid {
+            message: error.to_string(),
+        })?;
 
         Ok(PreparedExternalSigningRequestV2 {
             schema_version: EXTERNAL_SIGNING_SCHEMA_V2,
             prepared_psbt_base64,
             requirements,
             signing_plan,
+            operation_plan,
+            device_signing_passes,
         })
+    }
+
+    fn external_signing_plan_for_device(
+        &self,
+        prepared_psbt: &Psbt,
+    ) -> Result<crate::external_signing::ExternalSigningPlanV2, String> {
+        let mut signing_plan =
+            crate::external_signing::derive_external_signing_plan_v2(prepared_psbt, self.network())
+                .map_err(|error| error.to_string())?;
+        // Public PSBT origins do not prove change ownership. Preserve those
+        // records in the canonical PSBT, but never turn a foreign output into
+        // path-based device change merely because it carries an origin hint.
+        for output in &mut signing_plan.outputs {
+            let script = prepared_psbt.unsigned_tx.output[output.index]
+                .script_pubkey
+                .clone();
+            if !std::iter::once(&self.vault_wallet)
+                .chain(self.payment_wallet.iter())
+                .any(|wallet| wallet.derivation_of_spk(script.clone()).is_some())
+            {
+                output.derivation = None;
+            }
+        }
+        Ok(signing_plan)
     }
 
     /// Fill the derivation metadata an external signer (e.g. a Ledger) needs on
@@ -7313,7 +8395,7 @@ impl ZincWallet {
         let mut known_utxos = std::collections::HashMap::new();
         let collect_utxos =
             |w: &Wallet, map: &mut std::collections::HashMap<bitcoin::OutPoint, bitcoin::TxOut>| {
-                for utxo in w.list_unspent() {
+                for utxo in self.current_unspent(w) {
                     map.insert(utxo.outpoint, utxo.txout);
                 }
             };
@@ -7460,6 +8542,111 @@ impl ZincWallet {
         Ok(base64::engine::general_purpose::STANDARD.encode(psbt.serialize()))
     }
 
+    /// Verify independent SDK-scoped passes against the original canonical
+    /// PSBT, then merge only their exact selected signatures. No partial result
+    /// is returned if any pass, metadata or cryptographic check fails.
+    pub fn verify_external_signing_passes(
+        &self,
+        canonical_psbt_base64: &str,
+        signed_passes: &[String],
+        required_input_indices: Option<&[usize]>,
+        finalize: bool,
+    ) -> Result<String, String> {
+        use crate::external_passes::{
+            derive_device_signing_passes, validate_device_return_metadata,
+        };
+        use crate::external_signing::derive_external_signing_operation_plan_v1;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let decode = |encoded: &str| -> Result<Psbt, String> {
+            if encoded.len() > 4 * (4usize * 1024 * 1024).div_ceil(3) {
+                return Err("Device PSBT exceeds the resource limit".into());
+            }
+            let bytes = STANDARD
+                .decode(encoded)
+                .map_err(|_| "Invalid device PSBT base64")?;
+            Psbt::deserialize(&bytes).map_err(|_| "Invalid device PSBT".into())
+        };
+        if signed_passes.is_empty() || signed_passes.len() > 8 {
+            return Err("Security Violation: Invalid device signing pass count".into());
+        }
+        let original = decode(canonical_psbt_base64)?;
+        let selected = self.selected_signing_inputs(
+            &original,
+            Some(&SignOptions {
+                sign_inputs: required_input_indices.map(<[usize]>::to_vec),
+                ..Default::default()
+            }),
+        )?;
+        let operations = derive_external_signing_operation_plan_v1(
+            &original,
+            &selected,
+            finalize,
+            self.network(),
+        )
+        .map_err(|error| error.to_string())?;
+        let signing = self.external_signing_plan_for_device(&original)?;
+        let passes = derive_device_signing_passes(&original, &operations, &signing)
+            .map_err(|error| error.to_string())?;
+        if passes.len() != signed_passes.len() {
+            return Err("Security Violation: Device signing pass coverage changed".into());
+        }
+        let mut merged = original.clone();
+        for (pass, returned) in passes.iter().zip(signed_passes) {
+            let before = decode(&pass.psbt_base64)?;
+            if returned.len() > 4 * (4usize * 1024 * 1024).div_ceil(3) {
+                return Err("Device PSBT exceeds the resource limit".into());
+            }
+            let bytes = STANDARD
+                .decode(returned)
+                .map_err(|_| "Invalid device PSBT base64")?;
+            let after = crate::device_psbt_v2::decode_return(&bytes, &before)?;
+            validate_device_return_metadata(&before, &after, &pass.input_indices)?;
+            let normalized = STANDARD.encode(after.serialize());
+            let checked = self.verify_external_signed_psbt(
+                &pass.psbt_base64,
+                &normalized,
+                Some(&pass.input_indices),
+                false,
+            )?;
+            let checked = decode(&checked)?;
+            for &index in &pass.input_indices {
+                let target = &mut merged.inputs[index];
+                let verified = &checked.inputs[index];
+                target.partial_sigs.clone_from(&verified.partial_sigs);
+                target.tap_key_sig = verified.tap_key_sig;
+                target.tap_script_sigs.clone_from(&verified.tap_script_sigs);
+                target
+                    .final_script_sig
+                    .clone_from(&verified.final_script_sig);
+                target
+                    .final_script_witness
+                    .clone_from(&verified.final_script_witness);
+            }
+        }
+        let merged = STANDARD.encode(merged.serialize());
+        let verified = self.verify_external_signed_psbt(
+            canonical_psbt_base64,
+            &merged,
+            Some(&selected),
+            finalize,
+        )?;
+        if finalize {
+            return Ok(verified);
+        }
+        // This route uses separate SDK copies: selected origins in the
+        // canonical result no longer need the legacy multi-pass cleanup.
+        let mut result = decode(&verified)?;
+        for &index in &selected {
+            result.inputs[index]
+                .bip32_derivation
+                .clone_from(&original.inputs[index].bip32_derivation);
+            result.inputs[index]
+                .tap_key_origins
+                .clone_from(&original.inputs[index].tap_key_origins);
+        }
+        Ok(STANDARD.encode(result.serialize()))
+    }
+
     /// Verify a PSBT that was signed externally (e.g. by a hardware wallet).
     ///
     /// Ensures unsigned transaction bytes are unchanged and only expected inputs
@@ -7504,8 +8691,47 @@ impl ZincWallet {
             );
         }
 
-        let check_indices: Vec<usize> = required_input_indices
-            .map_or_else(|| (0..signed.inputs.len()).collect(), <[usize]>::to_vec);
+        let check_indices = match required_input_indices {
+            Some(indices) => indices.to_vec(),
+            None => self.selected_signing_inputs(&original, None)?,
+        };
+        let selected: std::collections::HashSet<_> = check_indices.iter().copied().collect();
+        if selected.len() != check_indices.len() {
+            return Err("Security Violation: Duplicate required input index".into());
+        }
+        for (index, (before, after)) in original.inputs.iter().zip(&signed.inputs).enumerate() {
+            if !selected.contains(&index) && before != after {
+                return Err(format!("Security Violation: Input #{index} received an unauthorized signature or metadata change (not in required_input_indices)"));
+            }
+            if before
+                .tap_key_sig
+                .is_some_and(|signature| after.tap_key_sig != Some(signature))
+                || before
+                    .partial_sigs
+                    .iter()
+                    .any(|(key, signature)| after.partial_sigs.get(key) != Some(signature))
+                || before
+                    .tap_script_sigs
+                    .iter()
+                    .any(|(key, signature)| after.tap_script_sigs.get(key) != Some(signature))
+                || before
+                    .final_script_sig
+                    .as_ref()
+                    .is_some_and(|script| after.final_script_sig.as_ref() != Some(script))
+                || before
+                    .final_script_witness
+                    .as_ref()
+                    .is_some_and(|witness| after.final_script_witness.as_ref() != Some(witness))
+            {
+                return Err(
+                    "Security Violation: Existing signature or witness was removed or changed"
+                        .into(),
+                );
+            }
+        }
+        if check_indices.is_empty() {
+            return Err("Security Violation: No wallet signing operations selected".into());
+        }
 
         // Verify signatures against the caller-approved PSBT metadata, never metadata
         // returned by the untrusted device. A signer may add signatures/final witnesses,
@@ -7554,69 +8780,17 @@ impl ZincWallet {
             verify_external_input_signatures(&verification_psbt, idx)?;
         }
 
-        if required_input_indices.is_some() {
-            let required_set: std::collections::HashSet<usize> =
-                check_indices.iter().copied().collect();
-
-            for (i, (orig_input, signed_input)) in
-                original.inputs.iter().zip(signed.inputs.iter()).enumerate()
-            {
-                if required_set.contains(&i) {
-                    continue;
-                }
-
-                let signatures_changed = orig_input.tap_key_sig != signed_input.tap_key_sig
-                    || orig_input.tap_script_sigs != signed_input.tap_script_sigs
-                    || orig_input.partial_sigs != signed_input.partial_sigs
-                    || orig_input.final_script_witness != signed_input.final_script_witness
-                    || orig_input.final_script_sig != signed_input.final_script_sig;
-
-                if signatures_changed {
-                    return Err(format!(
-                        "Security Violation: Input #{i} received an unauthorized signature \
-                         (not in required_input_indices)"
-                    ));
-                }
-            }
-        }
-
-        if !finalize {
-            // External multi-pass hardware signing can reuse the signed PSBT as input
-            // for a subsequent pass (e.g. payment first, then taproot). Some device
-            // SDKs infer "internal" inputs from derivation metadata and can be
-            // confused by derivations added in prior passes. Clearing derivation
-            // metadata here keeps the collected signatures while preventing
-            // cross-pass account-type contamination.
-            for input in &mut signed.inputs {
-                input.bip32_derivation.clear();
-                input.tap_key_origins.clear();
-            }
-        }
-
+        // Return approved metadata, with only the selected signature fields
+        // copied from the device. Foreign records and output metadata survive
+        // byte-for-byte; a signer cannot redefine the transaction's facts.
+        signed = verification_psbt;
         if finalize {
-            for input in &mut signed.inputs {
-                if let Some(sig) = input.tap_key_sig {
-                    let mut witness = bitcoin::Witness::new();
-                    witness.push(sig.to_vec());
-                    input.final_script_witness = Some(witness);
-                    input.tap_key_sig = None;
-                    input.tap_internal_key = None;
-                    input.tap_merkle_root = None;
-                    input.tap_key_origins.clear();
-                    input.witness_utxo = None;
-                    input.sighash_type = None;
-                } else if !input.partial_sigs.is_empty() {
-                    if let Some((pubkey, sig)) = input.partial_sigs.iter().next() {
-                        let mut witness = bitcoin::Witness::new();
-                        witness.push(sig.to_vec());
-                        witness.push(pubkey.to_bytes());
-                        input.final_script_witness = Some(witness);
-                        input.partial_sigs.clear();
-                        input.bip32_derivation.clear();
-                        input.witness_utxo = None;
-                        input.sighash_type = None;
-                    }
-                }
+            self.finalize_selected_inputs(&mut signed, &check_indices)?;
+        } else {
+            // Retain the established selected-input hardware multi-pass cleanup.
+            for &index in &check_indices {
+                signed.inputs[index].bip32_derivation.clear();
+                signed.inputs[index].tap_key_origins.clear();
             }
         }
 
@@ -7630,7 +8804,7 @@ impl ZincWallet {
     /// from the wallet's rune metadata cache.
     fn enrich_rune_amount(&self, id: &str, amount: u128) -> crate::ordinals::runes::RuneAmount {
         let mut rune_amount = crate::ordinals::runes::RuneAmount::new(id.to_string(), amount);
-        if let Some(info) = self.rune_info_cache.get(id) {
+        if let Some(info) = self.signing_rune_info(id) {
             rune_amount.name = Some(info.spaced_rune.clone());
             rune_amount.divisibility = Some(info.divisibility);
             rune_amount.symbol.clone_from(&info.symbol);
@@ -7640,7 +8814,7 @@ impl ZincWallet {
 
     fn enrich_rune_amounts(&self, amounts: &mut [crate::ordinals::runes::RuneAmount]) {
         for rune_amount in amounts {
-            if let Some(info) = self.rune_info_cache.get(&rune_amount.rune_id) {
+            if let Some(info) = self.signing_rune_info(&rune_amount.rune_id) {
                 rune_amount.name = Some(info.spaced_rune.clone());
                 rune_amount.divisibility = Some(info.divisibility);
                 rune_amount.symbol.clone_from(&info.symbol);
@@ -7652,7 +8826,7 @@ impl ZincWallet {
     /// true `is_mine` on inputs and `is_change` on outputs, rune display
     /// metadata from the cache, and the "runes default-transfer to a foreign
     /// output" Danger escalation the shield cannot decide without ownership.
-    fn apply_wallet_context_to_analysis(
+    pub(crate) fn apply_wallet_context_to_analysis(
         &self,
         analysis: &mut crate::ordinals::shield::AnalysisResult,
     ) {
@@ -7675,9 +8849,42 @@ impl ZincWallet {
             internal(&self.vault_wallet) || self.payment_wallet.as_ref().is_some_and(internal)
         };
 
+        let observed = self.chain_observed_at_unix.is_some_and(|time| {
+            time <= wasm_now_secs() && wasm_now_secs().saturating_sub(time) <= 120
+        });
+        use crate::review_facts::InputConfirmationStatus as Status;
+        let confirmations: std::collections::HashMap<_, _> = std::iter::once(&self.vault_wallet)
+            .chain(self.payment_wallet.iter())
+            .flat_map(|wallet| {
+                self.current_unspent(wallet).map(|u| {
+                    let status = match u.chain_position {
+                        bdk_chain::ChainPosition::Confirmed { .. } => Status::Confirmed,
+                        bdk_chain::ChainPosition::Unconfirmed {
+                            last_seen: Some(at),
+                            ..
+                        } if at <= wasm_now_secs() && wasm_now_secs().saturating_sub(at) <= 120 => {
+                            Status::Unconfirmed
+                        }
+                        bdk_chain::ChainPosition::Unconfirmed { .. } => Status::Unknown,
+                    };
+                    (u.outpoint.to_string(), status)
+                })
+            })
+            .collect();
         for input in &mut analysis.inputs {
             if let Some(spk) = script_is_mine(&input.script_pubkey) {
                 input.is_mine = input.is_mine || is_mine(&spk);
+            }
+            if input.is_mine {
+                use crate::review_facts::InputConfirmationStatus::Unknown;
+                input.confirmation = Some(if observed {
+                    confirmations
+                        .get(&format!("{}:{}", input.txid, input.vout))
+                        .copied()
+                        .unwrap_or(Unknown)
+                } else {
+                    Unknown
+                });
             }
             self.enrich_rune_amounts(&mut input.runes);
         }
@@ -7699,6 +8906,13 @@ impl ZincWallet {
             self.enrich_rune_amounts(&mut actions.burned);
             if actions.default_transfer_without_runestone && !default_transfer_target_is_mine {
                 analysis.warning_level = crate::ordinals::shield::WarningLevel::Danger;
+                analysis
+                    .findings
+                    .push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::RuneDefaultExternal,
+                        crate::ordinals::shield::WarningLevel::Danger,
+                        None,
+                    ));
                 analysis.warnings.push(
                     "Runes on the inputs would default-transfer to an output that does not belong to this wallet.".to_string(),
                 );
@@ -7711,9 +8925,7 @@ impl ZincWallet {
     /// descriptor ownership) and return the analysis as JSON.
     pub fn analyze_psbt(&self, psbt_base64: &str) -> Result<String, String> {
         // Use explicit path to avoid re-export issues if any
-        use crate::ordinals::shield::{analyze_psbt_with_context, KnownRareSats, ShieldContext};
         use base64::Engine;
-        use std::collections::HashMap;
 
         // Decode PSBT
         let psbt_bytes = base64::engine::general_purpose::STANDARD
@@ -7727,112 +8939,14 @@ impl ZincWallet {
             }
         };
 
-        // ENRICHMENT STEP: Fill in missing witness_utxo from our own wallet if possible
-        // This solves "Plain PSBT" issues where dApps don't include UTXO info
-        let mut known_utxos = HashMap::new();
+        // Review rejects contradictory supplied proofs just as signing does.
+        // This diagnostic API has no signing scope: the additional requirement
+        // for missing foreign proofs belongs to the final selected signer policy,
+        // so an unselected ECDSA input cannot block a Taproot-only request here.
+        self.enrich_and_validate_prevouts(&mut psbt)?;
 
-        let collect_utxos = |w: &Wallet, map: &mut HashMap<bitcoin::OutPoint, bitcoin::TxOut>| {
-            for utxo in w.list_unspent() {
-                map.insert(utxo.outpoint, utxo.txout);
-            }
-        };
-
-        collect_utxos(&self.vault_wallet, &mut known_utxos);
-        if let Some(w) = &self.payment_wallet {
-            collect_utxos(w, &mut known_utxos);
-        }
-
-        for (i, input) in psbt.inputs.iter_mut().enumerate() {
-            if input.witness_utxo.is_none() && input.non_witness_utxo.is_none() {
-                let outpoint = psbt.unsigned_tx.input[i].previous_output;
-                if let Some(txout) = known_utxos.get(&outpoint) {
-                    input.witness_utxo = Some(txout.clone());
-                }
-            }
-        }
-
-        // Build Known Inscriptions Map from internal state
-        // Map: (Txid, Vout) -> Vec<(InscriptionID, Offset)>
-        let mut known_inscriptions: HashMap<(bitcoin::Txid, u32), Vec<(String, u64)>> =
-            HashMap::with_capacity(self.inscriptions.len());
-
-        // We also need a way to map offsets back to Inscription IDs for the result?
-        // The `analyze_psbt` function currently generates keys like "Inscription {N}".
-        // Wait, I should probably pass the IDs or handle the mapping better.
-        // My implementation in `shield.rs` generates keys.
-        // Ideally, `analyze_psbt` should take `HashMap<(Txid, u32), Vec<(u64, String)>>` so it knows the IDs!
-        // But for now, let's look at `shield.rs`. It iterates and pushes to `active_inscriptions`.
-        // The `known_inscriptions` map is just `Vec<u66>`.
-        // This is a limitation of my current `shield.rs` implementation.
-        // I should update `shield.rs` to take IDs if I want the frontend to know *which* inscription is being burned.
-        // BUT, `shield.rs` is already tested and working with the simplified map.
-        // PROPOSAL: Since `shield.rs` generates opaque keys, I should stick to that for V1 reliability.
-        // Actually, if I pass a map of `(Txid, Vout) -> Vec<u64>`, I lose the ID association.
-        // BUT `self.inscriptions` has the ID.
-
-        // Optimization: Let's rely on the assumption that mapping order is consistent.
-        // However, `shield.rs` uses `known_inscriptions.get(...)` which returns a Vec of offsets.
-        // If I want the frontend to show specific inscription images, I need the IDs.
-
-        // Let's stick to the current implementation for now. The frontend can re-derive or we just warn "An inscription".
-        // Actually, for TDD I implemented it simply.
-        // Real user needs to know WHICH inscription.
-
-        for ins in &self.inscriptions {
-            known_inscriptions
-                .entry((ins.satpoint.outpoint.txid, ins.satpoint.outpoint.vout))
-                .or_default()
-                .push((ins.id.clone(), ins.satpoint.offset));
-        }
-
-        // Sort offsets for deterministic behavior
-        for items in known_inscriptions.values_mut() {
-            items.sort_by_key(|(_, offset)| *offset);
-        }
-
-        let known_rare_sats: KnownRareSats = self
-            .rare_sat_outpoints
-            .iter()
-            .map(|(outpoint, summary)| ((outpoint.txid, outpoint.vout), summary.sats.clone()))
-            .collect();
-
-        // Rune context, entirely from the verified sync caches (no network).
-        let mut known_runes: crate::ordinals::shield::KnownRunes = HashMap::new();
-        for (outpoint, held) in &self.outpoint_runes {
-            known_runes.insert((outpoint.txid, outpoint.vout), held.clone());
-        }
-        let mut mint_terms: HashMap<String, u128> = HashMap::new();
-        for (id, info) in &self.rune_info_cache {
-            if let Some(amount) = info
-                .terms_amount
-                .as_ref()
-                .and_then(|value| value.parse::<u128>().ok())
-            {
-                mint_terms.insert(id.clone(), amount);
-            }
-        }
-
-        let ctx = ShieldContext {
-            known_inscriptions: &known_inscriptions,
-            known_runes: &known_runes,
-            known_rare_sats: &known_rare_sats,
-            input_scope: None,
-            network: self.vault_wallet.network(),
-            mint_terms: &mint_terms,
-            // Every tx-building path guards on this ("safety lock engaged").
-            // The dapp-facing analyze path cannot refuse, so it reports the
-            // state instead: without it an empty or stale cache looks exactly
-            // like a verified-clean transaction.
-            assets_verified: self.ordinals_verified && self.ordinals_metadata_complete,
-        };
-        let mut result = match analyze_psbt_with_context(&psbt, &ctx) {
-            Ok(r) => r,
-            Err(e) => {
-                return Err(e.to_string());
-            }
-        };
-
-        self.apply_wallet_context_to_analysis(&mut result);
+        let mut result = self.analyze_psbt_with_wallet_context(&psbt)?;
+        crate::review_facts::apply_encoding_findings(&mut result, psbt_base64)?;
 
         serde_json::to_string(&result).map_err(|e| e.to_string())
     }
@@ -7870,6 +8984,163 @@ impl ZincWallet {
             .await
             .map(|txid| txid.to_string())
             .map_err(|failure| serialize_backend_failure(&failure))
+    }
+
+    /// Full BIP-322 proof for an explicitly selected active-account address.
+    /// The virtual transaction is constructed inside the message domain.
+    pub fn sign_message_full(
+        &self,
+        request: &crate::message_signing::full::FullMessageRequestV1,
+    ) -> Result<String, crate::message_signing::MessageSigningError> {
+        use crate::message_signing::{full::FullProofScheme, MessageSigningError};
+        request.validate(self.network())?;
+        if request.scheme != FullProofScheme::Bip322Full {
+            return Err(MessageSigningError::InvalidRequest);
+        }
+        let owned = self
+            .find_owned_address(&request.address, DAPP_SIGN_ADDRESS_SEARCH_DEPTH)
+            .ok_or(MessageSigningError::AddressNotOwned)?;
+        let key = self
+            .derive_private_key_internal(
+                owned.purpose,
+                self.active_derivation_account(),
+                u32::from(owned.keychain != KeychainKind::External),
+                owned.absolute_index,
+            )
+            .map_err(|_| MessageSigningError::CapabilityMissing)?;
+        crate::message_signing::full::sign(request, self.network(), key, Vec::new())
+    }
+
+    /// Resolve only the expressly selected current-account outputs. This is a
+    /// cached view, not a fresh backend assertion and not a holdings endpoint.
+    pub fn message_funds_selection(
+        &self,
+        request: &crate::message_signing::full::FullMessageRequestV1,
+    ) -> Result<
+        Vec<crate::message_signing::full::DisclosedOutputV1>,
+        crate::message_signing::MessageSigningError,
+    > {
+        use crate::message_signing::{
+            full::{DisclosedOutputV1, FullProofScheme},
+            MessageSigningError as Error,
+        };
+        request.validate(self.network())?;
+        if request.scheme != FullProofScheme::ProofOfFunds {
+            return Err(Error::InvalidSelection);
+        }
+        if self
+            .find_owned_address(&request.address, DAPP_SIGN_ADDRESS_SEARCH_DEPTH)
+            .is_none()
+        {
+            return Err(Error::AddressNotOwned);
+        }
+        let mut result = Vec::new();
+        for text in request
+            .selected_outpoints
+            .as_ref()
+            .ok_or(Error::InvalidSelection)?
+        {
+            let outpoint =
+                bitcoin::OutPoint::from_str(text).map_err(|_| Error::InvalidSelection)?;
+            let found = std::iter::once(&self.vault_wallet)
+                .chain(self.payment_wallet.iter())
+                .find_map(|wallet| {
+                    self.current_unspent(wallet)
+                        .find(|u| u.outpoint == outpoint)
+                });
+            let output = found.ok_or(Error::InvalidSelection)?;
+            if !output.txout.script_pubkey.is_p2wpkh() && !output.txout.script_pubkey.is_p2tr() {
+                return Err(Error::UnsupportedScript);
+            }
+            let address = Address::from_script(&output.txout.script_pubkey, self.network())
+                .map_err(|_| Error::UnsupportedScript)?;
+            if self
+                .find_owned_address(&address.to_string(), DAPP_SIGN_ADDRESS_SEARCH_DEPTH)
+                .is_none()
+            {
+                return Err(Error::AddressNotOwned);
+            }
+            result.push(DisclosedOutputV1 {
+                outpoint: text.clone(),
+                address: address.to_string(),
+                value_sats: output.txout.value.to_sat(),
+            });
+        }
+        Ok(result)
+    }
+
+    /// Cryptographic proof of an explicit cached selection. Callers must obtain
+    /// separate fresh chain-state evidence before claiming funds remain unspent.
+    /// The public dapp flow must also bind this exact selection to user consent.
+    pub fn sign_message_funds_offline(
+        &self,
+        request: &crate::message_signing::full::FullMessageRequestV1,
+    ) -> Result<String, crate::message_signing::MessageSigningError> {
+        use crate::message_signing::{full::FundsInput, MessageSigningError as Error};
+        // Finish validating the entire public selection before accessing any key.
+        let selection = self.message_funds_selection(request)?;
+        let mut funds = Vec::new();
+        for output in selection {
+            let address = Address::from_str(&output.address)
+                .map_err(|_| Error::InvalidSelection)?
+                .require_network(self.network())
+                .map_err(|_| Error::InvalidSelection)?;
+            let owned = self
+                .find_owned_address(&output.address, DAPP_SIGN_ADDRESS_SEARCH_DEPTH)
+                .ok_or(Error::AddressNotOwned)?;
+            let key = self
+                .derive_private_key_internal(
+                    owned.purpose,
+                    self.active_derivation_account(),
+                    u32::from(owned.keychain != KeychainKind::External),
+                    owned.absolute_index,
+                )
+                .map_err(|_| Error::CapabilityMissing)?;
+            funds.push(FundsInput {
+                outpoint: bitcoin::OutPoint::from_str(&output.outpoint)
+                    .map_err(|_| Error::InvalidSelection)?,
+                txout: bitcoin::TxOut {
+                    value: Amount::from_sat(output.value_sats),
+                    script_pubkey: address.script_pubkey(),
+                },
+                key,
+            });
+        }
+        let owned = self
+            .find_owned_address(&request.address, DAPP_SIGN_ADDRESS_SEARCH_DEPTH)
+            .ok_or(Error::AddressNotOwned)?;
+        let key = self
+            .derive_private_key_internal(
+                owned.purpose,
+                self.active_derivation_account(),
+                u32::from(owned.keychain != KeychainKind::External),
+                owned.absolute_index,
+            )
+            .map_err(|_| Error::CapabilityMissing)?;
+        crate::message_signing::full::sign(request, self.network(), key, funds)
+    }
+
+    /// Explicit witness proof for an owned active-account address. Native simple
+    /// and historical Nested `SegWit` compatibility remain distinct request schemes.
+    /// No caller-provided PSBT enters this message-only signing domain.
+    pub fn sign_message_simple(
+        &self,
+        request: &crate::message_signing::SimpleMessageRequestV1,
+    ) -> Result<String, crate::message_signing::MessageSigningError> {
+        use crate::message_signing::MessageSigningError;
+        let address = request.validate(self.network())?;
+        let owned = self
+            .find_owned_address(&request.address, DAPP_SIGN_ADDRESS_SEARCH_DEPTH)
+            .ok_or(MessageSigningError::AddressNotOwned)?;
+        let key = self
+            .derive_private_key_internal(
+                owned.purpose,
+                self.active_derivation_account(),
+                u32::from(owned.keychain != KeychainKind::External),
+                owned.absolute_index,
+            )
+            .map_err(|_| MessageSigningError::CapabilityMissing)?;
+        crate::message_signing::sign_simple(request, &address, self.network(), key)
     }
 
     /// Sign a message with the private key corresponding to the given address.
@@ -7970,7 +9241,7 @@ impl ZincWallet {
 
     fn derive_public_key(&self, purpose: u32, index: u32) -> Result<String, String> {
         let account = self.active_derivation_account();
-        let effective_index = self.active_receive_index().saturating_add(index);
+        let effective_index = self.key_index(index);
         self.derive_public_key_internal(
             purpose,
             self.vault_wallet.network(),
@@ -7986,11 +9257,11 @@ impl ZincWallet {
         index: u32,
     ) -> Result<bitcoin::secp256k1::SecretKey, String> {
         let account = self.active_derivation_account();
-        let effective_index = self.active_receive_index().saturating_add(index);
+        let effective_index = self.key_index(index);
         self.derive_private_key_internal(purpose, account, chain, effective_index)
     }
 
-    fn derive_private_key_internal(
+    pub(crate) fn derive_private_key_internal(
         &self,
         purpose: u32,
         account: u32,
@@ -8070,19 +9341,26 @@ impl ZincWallet {
         bitcoin::secp256k1::XOnlyPublicKey::from_slice(&bytes[2..34]).ok()
     }
 
-    fn sign_inscription_script_paths(
+    /// The (input, key, leaf) triples the reveal signer may sign. Read-only:
+    /// the single-PSBT signer, the batch planner and the finalizer all use
+    /// this one decision, so none of them can approve a leaf the others would
+    /// refuse.
+    ///
+    /// SECURITY: an empty [0,0,0,0] origin fingerprint is chosen by whoever
+    /// authored the PSBT and our reveal pubkey is public, so neither proves
+    /// anything. Every leaf approved here must be cryptographically bound to
+    /// the prevout being spent, or the signer is a blind-signing oracle that
+    /// will sign an arbitrary tapscript against an arbitrary sighash.
+    pub(crate) fn approved_inscription_leaves(
         &self,
-        psbt: &mut Psbt,
-        finalize: bool,
+        psbt: &Psbt,
         indices: Option<&[usize]>,
-    ) -> Result<(), String> {
-        use bitcoin::secp256k1::{Message, Secp256k1};
-        use bitcoin::sighash::{Prevouts, SighashCache};
+    ) -> Result<Vec<ApprovedRevealLeaf>, String> {
+        use bitcoin::secp256k1::Secp256k1;
 
-        let secp = Secp256k1::new();
+        let secp = Secp256k1::verification_only();
         let network = self.vault_wallet.network();
 
-        // 1. Collect all prevouts for sighash calculation
         let mut prevouts = Vec::with_capacity(psbt.unsigned_tx.input.len());
         for (i, input) in psbt.inputs.iter().enumerate() {
             let utxo = input
@@ -8091,25 +9369,24 @@ impl ZincWallet {
                 .or_else(|| {
                     input.non_witness_utxo.as_ref().and_then(|tx| {
                         tx.output
-                            .get(psbt.unsigned_tx.input[i].previous_output.vout as usize)
+                            .get(psbt.unsigned_tx.input.get(i)?.previous_output.vout as usize)
                     })
                 })
                 .ok_or_else(|| format!("Missing witness_utxo for input #{i}"))?;
             prevouts.push(utxo.clone());
         }
-        let prevouts_all = Prevouts::All(&prevouts);
 
         // Outpoints the wallet can actually see as its own. An inscription
         // commit that has not been broadcast yet will NOT be in here, which is
-        // exactly why the ownership gate below also accepts a taptree whose
-        // internal key is ours or a genuine ordinals reveal envelope.
+        // exactly why the ownership gate below also accepts a genuine
+        // ordinals reveal envelope.
         let mut wallet_outpoints: std::collections::HashSet<bitcoin::OutPoint> =
             std::collections::HashSet::new();
-        for utxo in self.vault_wallet.list_unspent() {
+        for utxo in self.current_unspent(&self.vault_wallet) {
             wallet_outpoints.insert(utxo.outpoint);
         }
         if let Some(wallet) = &self.payment_wallet {
-            for utxo in wallet.list_unspent() {
+            for utxo in self.current_unspent(wallet) {
                 wallet_outpoints.insert(utxo.outpoint);
             }
         }
@@ -8119,30 +9396,10 @@ impl ZincWallet {
         let derived_pubkey_hex =
             self.derive_public_key_internal(86, network, account, effective_index)?;
 
-        // 2. Decide which (input, key, leaf) triples we are allowed to sign.
-        //
-        // SECURITY: an empty [0,0,0,0] origin fingerprint is chosen by whoever
-        // authored the PSBT and our reveal pubkey is public, so neither proves
-        // anything. Every leaf we sign must be cryptographically bound to the
-        // prevout being spent, or this function is a blind-signing oracle that
-        // will sign an arbitrary tapscript against an arbitrary sighash.
-        struct ApprovedLeaf {
-            input_index: usize,
-            pubkey: bitcoin::secp256k1::XOnlyPublicKey,
-            script: bitcoin::ScriptBuf,
-            leaf_version: bitcoin::taproot::LeafVersion,
-        }
-        let mut approved: Vec<ApprovedLeaf> = Vec::new();
-
+        let mut approved = Vec::new();
         for (i, input) in psbt.inputs.iter().enumerate() {
-            if let Some(allowed) = indices {
-                if !allowed.contains(&i) {
-                    continue;
-                }
-            }
-
-            if input.tap_key_sig.is_some() || !input.tap_script_sigs.is_empty() {
-                continue; // Already signed
+            if indices.is_some_and(|allowed| !allowed.contains(&i)) {
+                continue;
             }
 
             // The prevout must be taproot, and its output key is the anchor
@@ -8194,12 +9451,11 @@ impl ZincWallet {
 
                     // (c) Ownership. A confirmed wallet UTXO proves it outright;
                     // an un-broadcast commit does not appear in list_unspent, so
-                    // accept a taptree rooted at our own internal key or a real
-                    // ordinals reveal envelope — the flow this signer exists for.
-                    let internal_key_is_ours =
-                        control_block.internal_key.to_string() == derived_pubkey_hex;
+                    // accept only a real ordinals reveal envelope — the flow
+                    // this signer exists for. An owned internal key alone must
+                    // not bypass classification for an arbitrary taptree.
                     let looks_like_reveal = Self::tapscript_has_ord_envelope(script);
-                    if !(outpoint_is_wallet_utxo || internal_key_is_ours || looks_like_reveal) {
+                    if !(outpoint_is_wallet_utxo || looks_like_reveal) {
                         zinc_log_debug!(
                             target: LOG_TARGET_BUILDER,
                             "Reveal signer: input #{i} is not a wallet-owned or reveal-shaped input, skipping"
@@ -8207,25 +9463,55 @@ impl ZincWallet {
                         continue;
                     }
 
-                    approved.push(ApprovedLeaf {
+                    approved.push(ApprovedRevealLeaf {
                         input_index: i,
                         pubkey: *pubkey,
                         script: script.clone(),
                         leaf_version: *leaf_version,
+                        control_block: control_block.clone(),
                     });
                 }
             }
         }
+        Ok(approved)
+    }
 
+    fn sign_inscription_script_paths(
+        &self,
+        psbt: &mut Psbt,
+        indices: Option<&[usize]>,
+    ) -> Result<(), String> {
+        use bitcoin::secp256k1::{Message, Secp256k1};
+        use bitcoin::sighash::{Prevouts, SighashCache};
+
+        // Decide which (input, key, leaf) triples we are allowed to sign.
+        // An input that already carries a signature is left alone.
+        let approved: Vec<_> = self
+            .approved_inscription_leaves(psbt, indices)?
+            .into_iter()
+            .filter(|leaf| {
+                let input = &psbt.inputs[leaf.input_index];
+                input.tap_key_sig.is_none() && input.tap_script_sigs.is_empty()
+            })
+            .collect();
         if approved.is_empty() {
             return Ok(());
         }
 
-        // 3. Sign the approved leaves.
+        let secp = Secp256k1::new();
+        let prevouts: Vec<_> = (0..psbt.inputs.len())
+            .map(|i| {
+                Self::declared_prevout(psbt, i)
+                    .cloned()
+                    .ok_or_else(|| format!("Missing witness_utxo for input #{i}"))
+            })
+            .collect::<Result<_, _>>()?;
+        let prevouts_all = Prevouts::All(&prevouts);
+
+        // Sign the approved leaves.
         let priv_key = self.derive_private_key(86, 0, 0)?;
         let keypair = priv_key.keypair(&secp);
         let mut cache = SighashCache::new(&psbt.unsigned_tx);
-        let mut key_found = false;
 
         for leaf in &approved {
             let i = leaf.input_index;
@@ -8266,14 +9552,105 @@ impl ZincWallet {
             psbt.inputs[i]
                 .tap_script_sigs
                 .insert((leaf.pubkey, leaf_hash), tap_sig);
-            key_found = true;
         }
 
-        if key_found && finalize {
-            // Note: Full script-path finalization is complex (needs script + control block).
-            // We leave it to the dApp or BDK if possible, or implement minimal reveal finalizer here.
-        }
+        Ok(())
+    }
 
+    /// True when `script` is exactly `<key> OP_CHECKSIG` followed by one or
+    /// more ordinals envelopes (`OP_FALSE OP_IF <pushes> OP_ENDIF`). Our one
+    /// signature is then the whole witness stack; any other leaf may need
+    /// more than we know how to supply, so it is never finalized here.
+    fn is_single_key_reveal_leaf(
+        script: &bitcoin::Script,
+        key: bitcoin::secp256k1::XOnlyPublicKey,
+    ) -> bool {
+        use bitcoin::opcodes::all::{OP_CHECKSIG, OP_ENDIF, OP_IF};
+        use bitcoin::script::Instruction;
+        let Ok(instructions) = script.instructions().collect::<Result<Vec<_>, _>>() else {
+            return false;
+        };
+        let needle = key.serialize();
+        let [Instruction::PushBytes(first), Instruction::Op(checksig), rest @ ..] =
+            instructions.as_slice()
+        else {
+            return false;
+        };
+        if first.as_bytes() != needle || *checksig != OP_CHECKSIG || rest.is_empty() {
+            return false;
+        }
+        let mut cursor = rest;
+        while !cursor.is_empty() {
+            let [Instruction::PushBytes(empty), Instruction::Op(op_if), tail @ ..] = cursor else {
+                return false;
+            };
+            if !empty.is_empty() || *op_if != OP_IF {
+                return false;
+            }
+            let Some(end) = tail
+                .iter()
+                .position(|instruction| *instruction == Instruction::Op(OP_ENDIF))
+            else {
+                return false;
+            };
+            if !tail[..end].iter().all(|instruction| match instruction {
+                Instruction::PushBytes(_) => true,
+                Instruction::Op(op) => matches!(
+                    op.classify(bitcoin::opcodes::ClassifyContext::TapScript),
+                    bitcoin::opcodes::Class::PushNum(_)
+                ),
+            }) {
+                return false;
+            }
+            cursor = &tail[end + 1..];
+        }
+        true
+    }
+
+    /// Complete the witness of each selected reveal input this wallet signed:
+    /// `[signature, leaf script, control block]` (BIP 341 script path). Only
+    /// an approved single-key reveal leaf with exactly our one signature is
+    /// finalized; anything else is left as it was signed.
+    fn finalize_inscription_script_paths(
+        &self,
+        psbt: &mut Psbt,
+        indices: &[usize],
+    ) -> Result<(), String> {
+        for leaf in self.approved_inscription_leaves(psbt, Some(indices))? {
+            let input = &psbt.inputs[leaf.input_index];
+            let leaf_hash =
+                bitcoin::taproot::TapLeafHash::from_script(&leaf.script, leaf.leaf_version);
+            let Some(signature) = input.tap_script_sigs.get(&(leaf.pubkey, leaf_hash)) else {
+                continue;
+            };
+            if input.final_script_witness.is_some()
+                || input.final_script_sig.is_some()
+                || input.tap_scripts.len() != 1
+                || input.tap_script_sigs.len() != 1
+                || input.tap_key_sig.is_some()
+                || !input.partial_sigs.is_empty()
+                || leaf.leaf_version != bitcoin::taproot::LeafVersion::TapScript
+                || !Self::is_single_key_reveal_leaf(&leaf.script, leaf.pubkey)
+            {
+                continue;
+            }
+            let witness = bitcoin::Witness::from_slice(&[
+                signature.to_vec(),
+                leaf.script.to_bytes(),
+                leaf.control_block.serialize(),
+            ]);
+            let input = &mut psbt.inputs[leaf.input_index];
+            // BIP 174 finalizer: keep the UTXO and unknown records, drop the
+            // signing data the final witness now carries.
+            *input = bitcoin::psbt::Input {
+                non_witness_utxo: input.non_witness_utxo.take(),
+                witness_utxo: input.witness_utxo.take(),
+                final_script_witness: Some(witness),
+                unknown: std::mem::take(&mut input.unknown),
+                proprietary: std::mem::take(&mut input.proprietary),
+                ..Default::default()
+            };
+        }
         Ok(())
     }
 
@@ -8305,11 +9682,47 @@ impl ZincWallet {
         wallet.start_full_scan_at(now).build()
     }
 
+    /// Full scan of a non-rotating profile: child zero of every branch plus any
+    /// revealed children. The finite lists end the scan without an unused-gap
+    /// walk; every listed script still gets the same fresh coverage reads.
+    fn primary_scope_full_scan_request(wallet: &Wallet, now: u64) -> FullScanRequest<KeychainKind> {
+        let mut request = wallet.start_full_scan_at(now);
+        let keychains: Vec<KeychainKind> =
+            wallet.keychains().map(|(keychain, _)| keychain).collect();
+        for keychain in keychains {
+            let last = wallet.derivation_index(keychain).unwrap_or(0);
+            let spks: Vec<_> = (0..=last)
+                .map(|index| (index, wallet.peek_address(keychain, index).script_pubkey()))
+                .collect();
+            request = request.spks_for_keychain(keychain, spks);
+        }
+        request.build()
+    }
+
     /// Build an incremental sync request over the wallet's already-revealed spks. Much cheaper than a
     /// full scan (it doesn't walk the gap), so it's the default for routine syncs. Uses the explicit
     /// `start_time` variant to avoid the std-time panic on wasm32-unknown-unknown.
     fn flexible_sync_request(wallet: &Wallet, now: u64) -> SyncRequest<(KeychainKind, u32)> {
-        wallet.start_sync_with_revealed_spks_at(now).build()
+        // BDK remains the owner of pending/confirmed state. Reconcile only
+        // locally known pending and shallow-confirmed transactions, not every
+        // historical payment. Deeper records remain in BDK for reorg recovery.
+        let height = wallet.latest_checkpoint().height();
+        let monitored = wallet
+            .transactions()
+            .filter_map(|tx| {
+                let track = match tx.chain_position {
+                    bdk_chain::ChainPosition::Unconfirmed { .. } => true,
+                    bdk_chain::ChainPosition::Confirmed { anchor, .. } => {
+                        height.saturating_sub(anchor.block_id.height) < 5
+                    }
+                };
+                track.then_some(tx.tx_node.txid)
+            })
+            .collect::<Vec<_>>();
+        wallet
+            .start_sync_with_revealed_spks_at(now)
+            .txids(monitored)
+            .build()
     }
 }
 
@@ -8538,6 +9951,8 @@ impl WalletBuilder {
             })
         });
 
+        let fixed_index =
+            (self.derivation_mode == DerivationMode::Index).then_some(self.account_index);
         let (vault_ext, vault_int, payment_ext, payment_int) = match &self.custom_layout {
             Some(layout) => {
                 let WalletKind::Seed { master_xprv } = &kind else {
@@ -8549,11 +9964,19 @@ impl WalletBuilder {
                     layout.vault.purpose
                 ));
                 let vault_ext = public_descriptor_from_secret(
-                    Zeroizing::new(layout.vault.script.descriptor(vault_path.as_str(), 0)),
+                    Zeroizing::new(layout.vault.script.descriptor_at(
+                        vault_path.as_str(),
+                        0,
+                        fixed_index,
+                    )),
                     self.network,
                 )?;
                 let vault_int = public_descriptor_from_secret(
-                    Zeroizing::new(layout.vault.script.descriptor(vault_path.as_str(), 1)),
+                    Zeroizing::new(layout.vault.script.descriptor_at(
+                        vault_path.as_str(),
+                        1,
+                        fixed_index,
+                    )),
                     self.network,
                 )?;
                 let (payment_ext, payment_int) = match &layout.payment {
@@ -8564,11 +9987,19 @@ impl WalletBuilder {
                         ));
                         (
                             Some(public_descriptor_from_secret(
-                                Zeroizing::new(branch.script.descriptor(path.as_str(), 0)),
+                                Zeroizing::new(branch.script.descriptor_at(
+                                    path.as_str(),
+                                    0,
+                                    fixed_index,
+                                )),
                                 self.network,
                             )?),
                             Some(public_descriptor_from_secret(
-                                Zeroizing::new(branch.script.descriptor(path.as_str(), 1)),
+                                Zeroizing::new(branch.script.descriptor_at(
+                                    path.as_str(),
+                                    1,
+                                    fixed_index,
+                                )),
                                 self.network,
                             )?),
                         )
@@ -8582,6 +10013,7 @@ impl WalletBuilder {
                 self.payment_address_type,
                 self.network,
                 derivation_account,
+                fixed_index,
             )?,
         };
 
@@ -8684,6 +10116,18 @@ impl WalletBuilder {
             };
 
         let mut wallet = ZincWallet {
+            activity_pager: None,
+            activity_serial: 0,
+            activity_first_page: None,
+            activity_pages: std::collections::BTreeMap::new(),
+            current_state: None,
+            idle_refresh: Default::default(),
+            sale_reviews: Default::default(),
+            authorization_reviews: Default::default(),
+            purchase_reviews: Default::default(),
+            generic_reviews: Default::default(),
+            generic_review_captures: Default::default(),
+            dapp_read_generation: 0,
             vault_wallet,
             payment_wallet,
             scheme: self.scheme,
@@ -8694,6 +10138,7 @@ impl WalletBuilder {
             account_index: self.account_index,
             mode: self.mode,
             scan_policy: self.scan_policy,
+            primary_address_scope: false,
             inscribed_utxos: std::collections::HashSet::default(),
             rare_sat_outpoints: std::collections::HashMap::new(),
             inscriptions: Vec::new(),
@@ -8709,6 +10154,8 @@ impl WalletBuilder {
             ordinals_verified_generation: None,
             ordinals_observed_at_unix: None,
             classified_outpoints: std::collections::HashSet::new(),
+            cancellation_input_assets: None,
+            cancellation_target: None,
             kind,
             signing_layout,
             is_syncing: false,
@@ -8717,6 +10164,7 @@ impl WalletBuilder {
             force_next_full: false,
         };
         wallet.ensure_primary_spks_revealed();
+        wallet.restore_current_state(self.persistence.and_then(|p| p.current_state));
         Ok(wallet)
     }
 
@@ -8834,6 +10282,18 @@ impl WalletBuilder {
         };
 
         let mut wallet = ZincWallet {
+            activity_pager: None,
+            activity_serial: 0,
+            activity_first_page: None,
+            activity_pages: std::collections::BTreeMap::new(),
+            current_state: None,
+            idle_refresh: Default::default(),
+            sale_reviews: Default::default(),
+            authorization_reviews: Default::default(),
+            purchase_reviews: Default::default(),
+            generic_reviews: Default::default(),
+            generic_review_captures: Default::default(),
+            dapp_read_generation: 0,
             vault_wallet,
             payment_wallet,
             scheme,
@@ -8844,6 +10304,7 @@ impl WalletBuilder {
             account_index,
             mode: ProfileMode::Watch,
             scan_policy: self.scan_policy,
+            primary_address_scope: false,
             inscribed_utxos: std::collections::HashSet::default(),
             rare_sat_outpoints: std::collections::HashMap::new(),
             inscriptions: Vec::new(),
@@ -8859,6 +10320,8 @@ impl WalletBuilder {
             ordinals_verified_generation: None,
             ordinals_observed_at_unix: None,
             classified_outpoints: std::collections::HashSet::new(),
+            cancellation_input_assets: None,
+            cancellation_target: None,
             kind: WalletKind::Hardware {
                 fingerprint,
                 taproot_external: taproot_external_desc,
@@ -8871,6 +10334,7 @@ impl WalletBuilder {
             force_next_full: false,
         };
         wallet.ensure_primary_spks_revealed();
+        wallet.restore_current_state(persistence.and_then(|p| p.current_state));
         Ok(wallet)
     }
 }
@@ -8878,11 +10342,18 @@ impl WalletBuilder {
 /// Serializable persistence snapshot for taproot/payment wallet changesets.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ZincPersistence {
+    /// Current-output cache; old full-history persistence has no such filter.
+    #[serde(default)]
+    pub current_state: Option<crate::current_state::CurrentStateSnapshot>,
     /// Merged changeset for the taproot wallet.
     pub taproot: Option<bdk_wallet::ChangeSet>,
     /// Merged changeset for the optional payment wallet.
     pub payment: Option<bdk_wallet::ChangeSet>,
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "tests/address_ownership.rs"]
+mod address_ownership_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
@@ -9130,8 +10601,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_esplora_client_revalidates_chain_reads() {
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let client = configured_esplora_client(&server.url()).expect("client");
+        let first = server
+            .mock("GET", "/blocks/tip/height")
+            .match_header("cache-control", "no-cache")
+            .with_header("cache-control", "public, max-age=3600")
+            .with_body("100")
+            .expect(1)
+            .create_async()
+            .await;
+        assert_eq!(client.get_height().await.unwrap(), 100);
+        first.assert_async().await;
+        first.remove_async().await;
+        let changed = server
+            .mock("GET", "/blocks/tip/height")
+            .match_header("cache-control", "no-cache")
+            .with_header("cache-control", "public, max-age=3600")
+            .with_body("101")
+            .expect(1)
+            .create_async()
+            .await;
+        assert_eq!(client.get_height().await.unwrap(), 101);
+        changed.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn configured_esplora_client_never_hides_http_retries() {
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let tip = server
             .mock("GET", "/blocks/tip/height")
             .with_status(503)
@@ -9146,7 +10644,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_esplora_broadcast_returns_the_local_txid() {
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let broadcast = server
             .mock("POST", "/tx")
             .with_status(400)
@@ -9182,7 +10680,7 @@ mod tests {
             output: Vec::new(),
         };
         let expected_txid = tx.compute_txid();
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let broadcast = server
             .mock("POST", "/tx")
             .with_status(503)

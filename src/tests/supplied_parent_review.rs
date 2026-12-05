@@ -1,0 +1,538 @@
+//! End-to-end synthetic review tests. Never call a wallet signer or broadcaster.
+use crate::builder::{AddressScheme, PaymentAddressType};
+use crate::psbt_batch::{ParentEvidenceV1, ParentTransactionV1, PsbtBatchRequestV1};
+use crate::tests::scoped_signing::{batch_entry, encode, ready_utxos, setup_versioned};
+use bitcoin::{Amount, OutPoint, Psbt, Transaction, TxIn, TxOut};
+
+async fn review_case(
+    case: &str,
+    explicit: bool,
+    payment: PaymentAddressType,
+    count: usize,
+) -> Option<serde_json::Value> {
+    // Reuse existing public synthetic setup material. The helper's discarded
+    // foreign signature is not carried into this entirely unsigned request.
+    let (mut wallet, original, foreign) = setup_versioned(
+        AddressScheme::Dual,
+        payment,
+        bitcoin::transaction::Version::TWO,
+        1000,
+    );
+    ready_utxos(&mut wallet);
+    let generations = (
+        wallet.chain_state_generation(),
+        wallet.asset_data_generation(),
+    );
+    let own_op = original.unsigned_tx.input[1].previous_output;
+    let own_prev = original.spend_utxo(1).unwrap().clone();
+    let mut roots = Vec::new();
+    let mut parents = Vec::new();
+    let mut ids = Vec::new();
+    let co_located = case == "co-located";
+    for i in 0..count {
+        let mut root = foreign.clone();
+        root.lock_time = bitcoin::absolute::LockTime::from_consensus(i as u32);
+        let parent = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(root.compute_txid(), 0),
+                ..Default::default()
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(10_000),
+                    script_pubkey: root.output[0].script_pubkey.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(600),
+                    script_pubkey: root.output[0].script_pubkey.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(9000),
+                    script_pubkey: root.output[0].script_pubkey.clone(),
+                },
+            ],
+        };
+        ids.push(format!("{}i0", root.compute_txid()));
+        if co_located {
+            ids.push(format!("{}i1", root.compute_txid()));
+        }
+        roots.push(root);
+        parents.push(parent);
+    }
+    let mut intermediates = Vec::new();
+    if case == "deep" || case == "embedded-deep" || case == "mixed" {
+        for parent in &mut parents {
+            let middle = parent.clone();
+            *parent = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: [0, 1]
+                    .map(|vout| TxIn {
+                        previous_output: OutPoint::new(middle.compute_txid(), vout),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                output: middle.output[..2].to_vec(),
+            };
+            intermediates.push(middle);
+        }
+    }
+    let mut coins: Vec<_> = parents
+        .iter()
+        .map(|p| (OutPoint::new(p.compute_txid(), 1), p.output[1].clone()))
+        .collect();
+    coins.extend(
+        parents
+            .iter()
+            .map(|p| (OutPoint::new(p.compute_txid(), 0), p.output[0].clone())),
+    );
+    coins.push((own_op, own_prev.clone()));
+    let mut outputs = vec![TxOut {
+        value: Amount::from_sat(600 * count as u64),
+        script_pubkey: foreign.output[0].script_pubkey.clone(),
+    }];
+    for _ in 0..count {
+        outputs.push(TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: wallet.peek_taproot_address(0).script_pubkey(),
+        });
+    }
+    outputs.push(TxOut {
+        value: Amount::from_sat(4000 * count as u64),
+        script_pubkey: foreign.output[0].script_pubkey.clone(),
+    });
+    outputs.push(TxOut {
+        value: Amount::from_sat(19_000 - 4000 * count as u64),
+        script_pubkey: own_prev.script_pubkey.clone(),
+    });
+    if case == "lost-carrier" {
+        outputs[1].value = Amount::from_sat(9999);
+        outputs[count + 1].value = Amount::from_sat(4000 * count as u64 + 1);
+    }
+    if case == "external-carrier" {
+        outputs[1].script_pubkey = foreign.output[0].script_pubkey.clone();
+    }
+    let mut psbt = Psbt::from_unsigned_tx(Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: coins
+            .iter()
+            .map(|(op, _)| TxIn {
+                previous_output: *op,
+                ..Default::default()
+            })
+            .collect(),
+        output: outputs,
+    })
+    .unwrap();
+    for (input, (_, prev)) in psbt.inputs.iter_mut().zip(&coins) {
+        input.witness_utxo = Some(prev.clone());
+    }
+    psbt.inputs[count * 2]
+        .redeem_script
+        .clone_from(&original.inputs[1].redeem_script);
+    if case.starts_with("embedded") {
+        for (i, parent) in parents.iter().enumerate() {
+            psbt.inputs[i].non_witness_utxo = Some(parent.clone());
+            psbt.inputs[count + i].non_witness_utxo = Some(parent.clone());
+        }
+    }
+    let mut entry = batch_entry("unsigned-review", &psbt, count * 2, false);
+    if case == "provider-caption" {
+        entry.caption = Some("Another provider on https://other.example".into());
+    }
+    if explicit {
+        entry.purchase = Some(crate::purchase::PurchaseDeclarationV1 {
+            inscription_ids: ids.clone(),
+            review_id: None,
+        });
+    }
+    if !["embedded", "missing", "published"].contains(&case) {
+        entry.parent_evidence = Some(ParentEvidenceV1 {
+            version: 1,
+            transactions: parents
+                .iter()
+                .filter(|_| case != "embedded-deep")
+                .chain(intermediates.iter())
+                .map(|p| ParentTransactionV1 {
+                    txid: p.compute_txid().to_string(),
+                    raw_tx_hex: hex::encode(bitcoin::consensus::serialize(p)),
+                })
+                .collect(),
+        });
+    }
+    if case == "unconfirmed-reveal" {
+        entry.purchase.as_mut().unwrap().inscription_ids =
+            vec![format!("{}i0", parents[0].compute_txid())];
+    }
+    if case == "hardware" {
+        crate::review_authority::use_hardware_profile(&mut wallet);
+    }
+    let capture = if case == "hardware" {
+        wallet.capture_external_generic_psbt_review(&entry)
+    } else if explicit {
+        wallet.capture_purchase_review(&entry)
+    } else {
+        wallet.capture_generic_psbt_review(&entry)
+    }
+    .unwrap();
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    for route in ["/blocks/tip/height", "/blockheight"] {
+        server
+            .mock("GET", route)
+            .with_body("100")
+            .create_async()
+            .await;
+    }
+    server
+        .mock("GET", "/block-height/0")
+        .with_body(
+            bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                .block_hash()
+                .to_string(),
+        )
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/block-height/100")
+        .with_body("00".repeat(32))
+        .create_async()
+        .await;
+    let published = case == "published";
+    for middle in &intermediates {
+        let id = middle.compute_txid();
+        server
+            .mock("GET", format!("/tx/{id}/raw").as_str())
+            .with_status(if case == "mixed" { 200 } else { 404 })
+            .with_body(bitcoin::consensus::serialize(middle))
+            .create_async()
+            .await;
+        server
+            .mock("GET", format!("/tx/{id}/status").as_str())
+            .with_body("{\"confirmed\":false}")
+            .create_async()
+            .await;
+        for vout in 0..2 {
+            server
+                .mock("GET", format!("/tx/{id}/outspend/{vout}").as_str())
+                .with_status(if case == "mixed" { 200 } else { 404 })
+                .with_body("{\"spent\":false}")
+                .create_async()
+                .await;
+        }
+    }
+    for (i, (parent, root)) in parents.iter().zip(&roots).enumerate() {
+        let pid = parent.compute_txid();
+        let rid = root.compute_txid();
+        server
+            .mock("GET", format!("/tx/{pid}/raw").as_str())
+            .with_status(if published { 200 } else { 404 })
+            .with_body(bitcoin::consensus::serialize(parent))
+            .create_async()
+            .await;
+        server
+            .mock("GET", format!("/tx/{pid}/status").as_str())
+            .with_body("{\"confirmed\":false}")
+            .create_async()
+            .await;
+        for vout in 0..2 {
+            server
+                .mock("GET", format!("/tx/{pid}/outspend/{vout}").as_str())
+                .with_status(if published { 200 } else { 404 })
+                .with_body("{\"spent\":false}")
+                .create_async()
+                .await;
+        }
+        server
+            .mock("GET", format!("/tx/{rid}/raw").as_str())
+            .with_body(bitcoin::consensus::serialize(root))
+            .create_async()
+            .await;
+        server.mock("GET",format!("/tx/{rid}/status").as_str()).with_body(serde_json::json!({"confirmed":true,"block_height":100,"block_hash":"00".repeat(32)}).to_string()).create_async().await;
+        server.mock("GET",format!("/tx/{rid}/outspend/0").as_str()).with_body(serde_json::json!({"spent":published || case=="mixed" || case=="conflict","txid":if case=="conflict"{"99".repeat(32)}else if !intermediates.is_empty(){intermediates[i].compute_txid().to_string()}else{pid.to_string()},"vin":0}).to_string()).create_async().await;
+        for index in 0..if co_located { 2 } else { 1 } {
+            let id = format!("{rid}i{index}");
+            server.mock("GET",format!("/inscription/{id}").as_str()).with_body(serde_json::json!({"id":id,"number":i+1,"satpoint":format!("{rid}:0:{}", if case == "lost-root-inscription" { 15000 } else { 0 }),"value":20000,"content_type":"image/png"}).to_string()).create_async().await;
+        }
+    }
+    let root_rows:Vec<_>=roots.iter().enumerate().map(|(i,root)|{let rid=root.compute_txid();serde_json::json!({"indexed":true,"outpoint":format!("{rid}:0"),"transaction":rid.to_string(),"value":20000,"address":bitcoin::Address::from_script(&root.output[0].script_pubkey,bitcoin::Network::Regtest).unwrap().to_string(),"sat_ranges":[[100_001+i as u64*30000,120_001+i as u64*30000]],"inscriptions":if co_located{vec![format!("{rid}i0"),format!("{rid}i1")]}else{vec![format!("{rid}i0")]},"runes":{}})}).collect();
+    server
+        .mock("POST", "/outputs")
+        .with_body(serde_json::to_string(&root_rows).unwrap())
+        .create_async()
+        .await;
+    let resolved = capture
+        .resolve(
+            &crate::ordinals::OrdClient::new(server.url()),
+            &server.url(),
+        )
+        .await;
+    if case == "unconfirmed-reveal" {
+        let err = resolved.err().unwrap();
+        assert_eq!(
+            crate::review_facts::parse_review_blocked_error(&err)
+                .unwrap()
+                .code
+                .upstream_code(),
+            "REVIEW_NAMED_INSCRIPTION_UNCONFIRMED"
+        );
+        return None;
+    }
+    if case == "missing" && !explicit {
+        let reviewed = wallet
+            .apply_generic_psbt_review(resolved.expect("bounded review candidate"))
+            .unwrap();
+        assert_eq!(reviewed.evidence_status, "wallet-bounded");
+        assert!(reviewed.analysis.wallet_bound.is_some());
+        assert!(!reviewed.analysis.assets_verified);
+        assert!(!reviewed.analysis.sat_flow_reliable);
+        assert!(reviewed.analysis.inscription_destinations.is_empty());
+        assert!(reviewed
+            .analysis
+            .inputs
+            .iter()
+            .all(|input| input.inscriptions.is_empty()));
+        let request = PsbtBatchRequestV1 {
+            version: 1,
+            review: None,
+            entries: vec![entry],
+        };
+        assert!(
+            wallet.preflight_psbt_batch_plan(&request).unwrap().entries[0]
+                .review_facts
+                .wallet_bound
+                .is_some()
+        );
+        return None;
+    }
+    if case == "missing" || case == "conflict" || case == "lost-root-inscription" {
+        let err = resolved.err().unwrap();
+        let code = crate::review_facts::parse_review_blocked_error(&err)
+            .unwrap()
+            .code
+            .upstream_code();
+        assert_eq!(
+            code,
+            if case == "missing" {
+                "REVIEW_PARENT_UNAVAILABLE"
+            } else if case == "lost-root-inscription" {
+                "REVIEW_UNSUPPORTED_REQUEST"
+            } else {
+                "REVIEW_OUTPOINT_SPENT"
+            }
+        );
+        return None;
+    }
+    let resolved = resolved.unwrap_or_else(|err| panic!("{case}: resolution {err}"));
+    let mut core_review = serde_json::Value::Null;
+    let review = if explicit {
+        wallet.apply_purchase_review(resolved).map(|r| {
+            core_review = serde_json::to_value(&r).unwrap();
+            entry.purchase.as_mut().unwrap().review_id = Some(r.action.review_id.clone());
+            r.analysis
+        })
+    } else {
+        wallet.apply_generic_psbt_review(resolved).map(|r| {
+            core_review = serde_json::to_value(&r).unwrap();
+            r.analysis
+        })
+    };
+    if case == "lost-carrier" || case == "external-carrier" || case == "hardware" {
+        assert!(review.is_err(), "postage and owned destination required");
+        return None;
+    }
+    let review = review.unwrap_or_else(|err| panic!("{case}: apply {err}"));
+    assert!(!review.assets_verified);
+    assert!(review.sat_flow_reliable);
+    assert!(review.inscriptions_burned.is_empty());
+    let pending = review.unconfirmed_delivery.as_ref().unwrap();
+    assert_eq!(pending.inscription_ids.len(), ids.len());
+    assert!(pending.incomplete_output_classification);
+    for id in &ids {
+        assert!(review.inscription_destinations[id].vout.is_some());
+    }
+    assert_eq!(encode(&psbt), entry.psbt, "no mutation of caller PSBT");
+    let request = PsbtBatchRequestV1 {
+        version: 1,
+        entries: vec![entry.clone()],
+        review: None,
+    };
+    let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+    assert_eq!(
+        plan.entries[0].review_facts.level,
+        crate::ordinals::shield::WarningLevel::Warn
+    );
+    assert_eq!(plan.entries[0].operations.len(), 1);
+    assert_eq!(plan.entries[0].operations[0].input_index, count * 2);
+    assert!(plan.entries[0]
+        .review_facts
+        .reasons
+        .iter()
+        .any(|r| r.code == crate::review_facts::ReviewReasonCodeV1::UnconfirmedAncestry));
+    plan.validate().unwrap();
+    assert_eq!(
+        generations,
+        (
+            wallet.chain_state_generation(),
+            wallet.asset_data_generation()
+        ),
+        "review evidence cannot classify or mutate wallet outputs"
+    );
+    let mut bound = request.clone();
+    bound.review = Some(plan.review_binding());
+    let exported = serde_json::json!({"request":bound,"plan":plan,"coreReview":core_review});
+    if let Some(evidence) = entry.parent_evidence.as_mut() {
+        evidence.transactions.reverse();
+        evidence.transactions[0].raw_tx_hex.push_str("00");
+        let changed = PsbtBatchRequestV1 {
+            version: 1,
+            entries: vec![entry],
+            review: None,
+        };
+        assert!(
+            wallet.preflight_psbt_batch_plan(&changed).is_err(),
+            "changed evidence cannot reuse review"
+        );
+    }
+    Some(exported)
+}
+macro_rules! test_review {
+    ($name:ident,$case:literal,$explicit:literal,$payment:ident,$count:literal) => {
+        #[tokio::test]
+        async fn $name() {
+            let _ = review_case($case, $explicit, PaymentAddressType::$payment, $count).await;
+        }
+    };
+}
+test_review!(supplied_generic_native, "sidecar", false, NativeSegwit, 1);
+test_review!(supplied_generic_nested, "sidecar", false, NestedSegwit, 1);
+test_review!(supplied_explicit_native, "sidecar", true, NativeSegwit, 1);
+test_review!(supplied_explicit_nested, "sidecar", true, NestedSegwit, 1);
+test_review!(embedded_generic_parent, "embedded", false, NestedSegwit, 1);
+test_review!(embedded_explicit_parent, "embedded", true, NativeSegwit, 1);
+test_review!(
+    published_unconfirmed_generic,
+    "published",
+    false,
+    NativeSegwit,
+    1
+);
+test_review!(multiple_generic_parents, "sidecar", false, NestedSegwit, 2);
+test_review!(multiple_explicit_parents, "sidecar", true, NativeSegwit, 2);
+test_review!(
+    co_located_named_inscriptions,
+    "co-located",
+    false,
+    NativeSegwit,
+    1
+);
+test_review!(missing_generic_parent, "missing", false, NativeSegwit, 1);
+test_review!(missing_explicit_parent, "missing", true, NestedSegwit, 1);
+test_review!(conflicting_root_generic, "conflict", false, NativeSegwit, 1);
+test_review!(conflicting_root_explicit, "conflict", true, NestedSegwit, 1);
+test_review!(
+    full_carrier_required,
+    "lost-carrier",
+    false,
+    NativeSegwit,
+    1
+);
+test_review!(
+    vault_destination_required,
+    "external-carrier",
+    true,
+    NativeSegwit,
+    1
+);
+
+test_review!(
+    new_reveal_identity_refused,
+    "unconfirmed-reveal",
+    true,
+    NativeSegwit,
+    1
+);
+
+test_review!(
+    pending_hardware_requires_qualification,
+    "hardware",
+    false,
+    NativeSegwit,
+    1
+);
+
+test_review!(
+    known_root_asset_must_reach_reviewed_inputs,
+    "lost-root-inscription",
+    false,
+    NativeSegwit,
+    1
+);
+test_review!(deep_supplied_closure, "deep", false, NestedSegwit, 1);
+test_review!(
+    embedded_parent_with_sidecar_ancestor,
+    "embedded-deep",
+    true,
+    NativeSegwit,
+    1
+);
+test_review!(
+    mixed_visible_and_unpublished_ancestors,
+    "mixed",
+    false,
+    NativeSegwit,
+    1
+);
+#[tokio::test]
+async fn provider_caption_cannot_change_ancestry_safety_or_delivery() {
+    let first = review_case("sidecar", false, PaymentAddressType::NativeSegwit, 1)
+        .await
+        .unwrap();
+    let other = review_case(
+        "provider-caption",
+        false,
+        PaymentAddressType::NativeSegwit,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first["coreReview"]["analysis"],
+        other["coreReview"]["analysis"]
+    );
+    assert_eq!(
+        first["plan"]["entries"][0]["reviewFacts"],
+        other["plan"]["entries"][0]["reviewFacts"]
+    );
+    assert_ne!(
+        first["plan"]["requestSha256"], other["plan"]["requestSha256"],
+        "caption is bound but has no safety authority"
+    );
+}
+
+#[tokio::test]
+#[ignore = "explicit synthetic Core producer vector export; fresh output required"]
+async fn export_supplied_parent_review_vector() {
+    let path = std::env::var("ZINC_PARENT_REVIEW_OUTPUT").expect("fresh output path");
+    let generic = review_case("sidecar", false, PaymentAddressType::NestedSegwit, 2)
+        .await
+        .unwrap();
+    let purchase = review_case("sidecar", true, PaymentAddressType::NativeSegwit, 1)
+        .await
+        .unwrap();
+    let published = review_case("published", false, PaymentAddressType::NativeSegwit, 2)
+        .await
+        .unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .unwrap();
+    serde_json::to_writer_pretty(
+        file,
+        &serde_json::json!({"version":1,"synthetic":true,"generic":generic,"purchase":purchase,"published":published}),
+    )
+    .unwrap();
+}

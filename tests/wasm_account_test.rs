@@ -5,6 +5,43 @@ use wasm_bindgen_test::*;
 use zinc_core::ZincWasmWallet;
 
 #[wasm_bindgen_test]
+fn indexed_ownership_is_read_only_account_scoped_and_revoked_on_lock() {
+    let mut wallet = ZincWasmWallet::new(
+        "regtest",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        Some("dual".to_string()), None, Some(0), None, None,
+    ).unwrap();
+    let addresses: serde_json::Value =
+        serde_wasm_bindgen::from_value(wallet.get_addresses().unwrap()).unwrap();
+    let batch = vec![
+        addresses["taproot"].as_str().unwrap().to_string(),
+        addresses["payment"].as_str().unwrap().to_string(),
+    ];
+    let before = wallet.export_changeset().unwrap();
+    let query = serde_wasm_bindgen::to_value(&batch).unwrap();
+    let owned: Vec<bool> = serde_wasm_bindgen::from_value(
+        wallet.get_indexed_address_ownership(query.clone()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(owned, vec![true, true]);
+    assert_eq!(wallet.export_changeset().unwrap(), before);
+    assert!(wallet.get_indexed_address_ownership(JsValue::NULL).is_err());
+    assert!(wallet
+        .get_indexed_address_ownership(
+            serde_wasm_bindgen::to_value(&vec![batch[0].clone(); 257]).unwrap()
+        )
+        .is_err());
+    wallet.set_active_account_with_persistence(1, None).unwrap();
+    let owned: Vec<bool> = serde_wasm_bindgen::from_value(
+        wallet.get_indexed_address_ownership(query.clone()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(owned, vec![false, false]);
+    wallet.lock_private_material().unwrap();
+    assert!(wallet.get_indexed_address_ownership(query).is_err());
+}
+
+#[wasm_bindgen_test]
 fn test_get_accounts_returns_public_keys() {
     // 1. Setup
     // Mnemonic: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"

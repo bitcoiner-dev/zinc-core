@@ -1724,3 +1724,137 @@ fn finalize_listing_purchase_omits_anchor_when_not_requested() {
     assert_eq!(psbt.unsigned_tx.output.len(), 2);
     assert_eq!(finalized.anchor_output_index, None);
 }
+
+/// A payment commitment is not a commitment to the sat range containing the
+/// asset. This uses only the pre-existing disposable fixture keys.
+#[test]
+fn partial_listing_commitment_can_pay_the_seller_and_burn_the_entire_carrier() {
+    let (_request, listing) = signed_sale_listing();
+    let mut psbt = decode_psbt(&listing.sale_psbt_base64);
+    let payout = ASK_SATS + POSTAGE_SATS;
+    let seller_input = psbt.unsigned_tx.input[0].clone();
+    let seller_metadata = psbt.inputs[0].clone();
+    let seller_payout = psbt.unsigned_tx.output[0].clone();
+    // The paired seller output is preserved byte-for-byte, but the new input
+    // moves every seller sat beyond the end of the output sat ranges.
+    psbt.unsigned_tx.input.insert(
+        0,
+        TxIn {
+            previous_output: OutPoint::new(sample_txid(0xfa), 0),
+            ..seller_input.clone()
+        },
+    );
+    psbt.inputs.insert(
+        0,
+        bitcoin::psbt::Input {
+            witness_utxo: Some(TxOut {
+                value: Amount::from_sat(payout),
+                script_pubkey: buyer_receive_script(),
+            }),
+            ..Default::default()
+        },
+    );
+    psbt.unsigned_tx.output.insert(
+        0,
+        TxOut {
+            value: Amount::ZERO,
+            script_pubkey: bitcoin::script::Builder::new()
+                .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+                .into_script(),
+        },
+    );
+    psbt.outputs.insert(0, Default::default());
+    assert_eq!(psbt.unsigned_tx.input[1], seller_input);
+    assert_eq!(psbt.inputs[1], seller_metadata);
+    assert_eq!(psbt.unsigned_tx.output[1], seller_payout);
+    assert_eq!(psbt.unsigned_tx.output[1].value.to_sat(), payout);
+    let total_outputs: u64 = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|o| o.value.to_sat())
+        .sum();
+    let carrier_start = psbt.inputs[0].witness_utxo.as_ref().unwrap().value.to_sat();
+    assert_eq!(
+        carrier_start, total_outputs,
+        "all carrier sats are in the fee range"
+    );
+    assert_eq!(carrier_start + POSTAGE_SATS - total_outputs, POSTAGE_SATS);
+    let seller = XOnlyPublicKey::from_str(SELLER_PUBKEY_HEX).unwrap();
+    let ((_, leaf_hash), signature) = psbt.inputs[1].tap_script_sigs.iter().next().unwrap();
+    let prevout = psbt.inputs[1].witness_utxo.as_ref().unwrap();
+    let hash = SighashCache::new(&psbt.unsigned_tx)
+        .taproot_script_spend_signature_hash(
+            1,
+            &Prevouts::One(1, prevout),
+            *leaf_hash,
+            TapSighashType::SinglePlusAnyoneCanPay,
+        )
+        .unwrap();
+    Secp256k1::verification_only()
+        .verify_schnorr(
+            &signature.signature,
+            &Message::from_digest(hash.to_byte_array()),
+            &seller,
+        )
+        .expect("unchanged seller signature still authorizes this completion");
+}
+
+#[test]
+fn all_anyonecanpay_recovery_does_not_commit_to_the_asset_sat_range() {
+    let request = sample_create_listing_request();
+    let created = create_listing(&request).unwrap();
+    let mut recovery = decode_psbt(&created.listing.recovery_psbt_base64);
+    recovery.inputs[0].tap_scripts = decode_psbt(&created.listing.sale_psbt_base64).inputs[0]
+        .tap_scripts
+        .clone();
+    let seller = XOnlyPublicKey::from_str(SELLER_PUBKEY_HEX).unwrap();
+    let prevout = recovery.inputs[0].witness_utxo.clone().unwrap();
+    // Use the same two-party leaf and existing fixture seller key. The tested
+    // commitment property holds independently of a coordinator's later choice.
+    let (_, (script, leaf_version)) = recovery.inputs[0].tap_scripts.iter().next().unwrap();
+    let leaf_hash = TapLeafHash::from_script(script, *leaf_version);
+    let digest = |tx: &Transaction, index| {
+        SighashCache::new(tx)
+            .taproot_script_spend_signature_hash(
+                index,
+                &Prevouts::One(index, &prevout),
+                leaf_hash,
+                TapSighashType::AllPlusAnyoneCanPay,
+            )
+            .unwrap()
+    };
+    let secp = Secp256k1::new();
+    let key = bitcoin::secp256k1::SecretKey::from_str(SELLER_SECRET_KEY_HEX).unwrap();
+    let pair = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &key);
+    let signature = secp.sign_schnorr(
+        &Message::from_digest(digest(&recovery.unsigned_tx, 0).to_byte_array()),
+        &pair,
+    );
+    let original_outputs = recovery.unsigned_tx.output.clone();
+    recovery.unsigned_tx.input.insert(
+        0,
+        TxIn {
+            previous_output: OutPoint::new(sample_txid(0xfb), 0),
+            ..recovery.unsigned_tx.input[0].clone()
+        },
+    );
+    let total_outputs: u64 = recovery
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|o| o.value.to_sat())
+        .sum();
+    let added_input_value = total_outputs;
+    assert_eq!(recovery.unsigned_tx.output, original_outputs);
+    assert_eq!(
+        added_input_value, total_outputs,
+        "the original carrier now goes entirely to fees"
+    );
+    secp.verify_schnorr(
+        &signature,
+        &Message::from_digest(digest(&recovery.unsigned_tx, 1).to_byte_array()),
+        &seller,
+    )
+    .expect("ALL|ACP preserves outputs but permits this input insertion");
+}

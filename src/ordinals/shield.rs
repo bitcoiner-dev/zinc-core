@@ -32,8 +32,9 @@ pub struct NewInscription {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Destination mapping for an inscription after simulated PSBT sat flow.
 pub struct InscriptionDestination {
-    /// Destination output index, or `None` when inscription is burned to fee.
-    pub vout: Option<u32>, // None means fee/burned
+    /// Destination output index, or `None` when the inscription is burned to
+    /// fees or routed to a provably unspendable output.
+    pub vout: Option<u32>, // None means burned
     /// Offset within destination output where inscription lands.
     pub offset: u64, // Offset within that output
 }
@@ -53,9 +54,58 @@ pub struct RareSatInfo {
     pub inscriptions: Vec<String>,
 }
 
+/// Signature material observed in the requested spending path. `Supplied`
+/// is presence only, not verification or proof that the input is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputSignatureStatus {
+    /// A recognized single-key spending path has no signature material.
+    Missing,
+    /// The PSBT contains signature or finalization material; validity is separate.
+    Supplied,
+}
+
+fn input_signature_status(
+    input: &bitcoin::psbt::Input,
+    prevout: Option<&bitcoin::TxOut>,
+) -> Option<InputSignatureStatus> {
+    if !input.partial_sigs.is_empty()
+        || input.tap_key_sig.is_some()
+        || !input.tap_script_sigs.is_empty()
+        || input
+            .final_script_sig
+            .as_ref()
+            .is_some_and(|script| !script.is_empty())
+        || input
+            .final_script_witness
+            .as_ref()
+            .is_some_and(|witness| !witness.is_empty())
+    {
+        return Some(InputSignatureStatus::Supplied);
+    }
+    let script = &prevout?.script_pubkey;
+    let single_key = script.is_p2wpkh()
+        || script.is_p2pkh()
+        || script.is_p2sh()
+            && input
+                .redeem_script
+                .as_ref()
+                .is_some_and(|redeem| redeem.is_p2wpkh() && redeem.to_p2sh() == *script);
+    // An arbitrary script, including an unrevealed Taproot script path, need
+    // not require a signature. Do not infer its requirements from ownership.
+    single_key.then_some(InputSignatureStatus::Missing)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Input-side metadata exposed for Shield analysis UI.
 pub struct InputInfo {
+    /// Display-only signature presence. Absent when requirements are unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<InputSignatureStatus>,
+    /// Parent observation supplied by Core's wallet or authenticated resolver.
+    /// Absent on context-free analyses; never inferred from `witness_utxo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<crate::review_facts::InputConfirmationStatus>,
     /// Previous transaction id being spent.
     pub txid: String,
     /// Previous output index being spent.
@@ -115,12 +165,15 @@ pub struct OutputInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Full Ordinal Shield analysis report for a candidate PSBT.
 pub struct AnalysisResult {
+    /// No foreign-asset or total-fee guarantee; clean wallet debit only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_bound: Option<crate::bounded_review::WalletBoundV1>,
     /// Overall risk level.
     pub warning_level: WarningLevel,
     #[serde(default)]
     /// Inscriptions that are currently being minted in this transaction.
     pub new_inscriptions: Vec<NewInscription>,
-    /// Inscriptions that would be burned as fee.
+    /// Inscriptions that would be burned as fees or in unspendable outputs.
     pub inscriptions_burned: Vec<String>, // List of inscription IDs
     /// Destination map keyed by inscription id.
     pub inscription_destinations: HashMap<String, InscriptionDestination>,
@@ -129,6 +182,9 @@ pub struct AnalysisResult {
     #[serde(default)]
     /// Human-readable warnings explaining risky conditions.
     pub warnings: Vec<String>, // Human readable warnings (e.g. SIGHASH types)
+    /// Stable machine findings. Human warning text never confers authority.
+    #[serde(default)]
+    pub findings: Vec<crate::review_facts::ReviewFindingV1>,
     #[serde(default)]
     /// Input metadata used for analysis explainability.
     pub inputs: Vec<InputInfo>,
@@ -176,6 +232,10 @@ pub struct AnalysisResult {
     /// interpretation of a payload that predates this field.
     #[serde(default)]
     pub assets_verified: bool,
+    /// Txid-bound delivery of named confirmed inscriptions, with unknown
+    /// co-assets on unconfirmed ancestry. Never a complete/clean classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_delivery: Option<crate::review_facts::UnconfirmedDeliveryV1>,
 }
 
 /// Checks if a UTXO is safe to spend (not inscribed).
@@ -282,6 +342,13 @@ pub fn analyze_psbt_with_context(
     // Partial scope cannot see unscoped inputs' runes: never emit exact
     // amounts that might be wrong.
     if ctx.input_scope.is_some() {
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::PartialScope,
+                WarningLevel::Warn,
+                None,
+            ));
         analysis.warnings.push(
             "Rune flow is not simulated under partial-scope analysis; rune movement may be incomplete.".to_string(),
         );
@@ -310,6 +377,32 @@ pub fn analyze_psbt_with_context(
         }
     }
 
+    if flow.actions.default_transfer_without_runestone {
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::RuneDefaultTransfer,
+                WarningLevel::Warn,
+                None,
+            ));
+    }
+    if (!flow.warnings.is_empty() && !flow.actions.default_transfer_without_runestone)
+        || flow.danger
+        || flow.actions.etching.is_some()
+        || flow.actions.mint_amount_unknown
+    {
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::RuneFlow,
+                if flow.danger {
+                    WarningLevel::Danger
+                } else {
+                    WarningLevel::Warn
+                },
+                None,
+            ));
+    }
     analysis.warnings.extend(flow.warnings);
     let escalate_to_warn = flow.actions.etching.is_some()
         || flow.actions.mint_amount_unknown
@@ -405,6 +498,13 @@ fn apply_rare_sat_flow(analysis: &mut AnalysisResult, known: &KnownRareSats) {
         .any(|input| !input.rare_sats.is_empty());
     if !analysis.rare_sats_burned.is_empty() {
         analysis.warning_level = WarningLevel::Danger;
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::RareSatBurn,
+                WarningLevel::Danger,
+                None,
+            ));
         analysis.warnings.push(format!(
             "{} protected rare sat(s) would be paid as miner fee.",
             analysis.rare_sats_burned.len()
@@ -413,6 +513,13 @@ fn apply_rare_sat_flow(analysis: &mut AnalysisResult, known: &KnownRareSats) {
         if analysis.warning_level == WarningLevel::Safe {
             analysis.warning_level = WarningLevel::Warn;
         }
+        analysis
+            .findings
+            .push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::RareSatMovement,
+                WarningLevel::Warn,
+                None,
+            ));
         analysis.warnings.push(
             "This transaction moves protected rare sats. Verify their highlighted destination before signing."
                 .to_string(),
@@ -435,6 +542,13 @@ pub fn apply_asset_verification(analysis: &mut AnalysisResult, assets_verified: 
         return;
     }
 
+    analysis
+        .findings
+        .push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::AssetsUnverified,
+            WarningLevel::Warn,
+            None,
+        ));
     analysis.warnings.push(
         "Inscription and rune data for this wallet is unverified. A clean result here does not mean this transaction is safe."
             .to_string(),
@@ -621,6 +735,7 @@ pub fn analyze_psbt_with_scope(
     let mut inscription_destinations = HashMap::new();
     let mut fee_sats = 0;
     let mut warnings = Vec::new();
+    let mut findings = Vec::new();
 
     let mut inputs_info = Vec::new();
     let mut outputs_info = Vec::new();
@@ -644,6 +759,11 @@ pub fn analyze_psbt_with_scope(
 
             if anyone_can_pay {
                 warning_level = WarningLevel::Warn;
+                findings.push(crate::review_facts::ReviewFindingV1::new(
+                    crate::review_facts::FindingCode::AnyoneCanPay,
+                    WarningLevel::Warn,
+                    Some(i),
+                ));
                 warnings.push(format!(
                     "Input #{i} uses ANYONECANPAY. Inputs can be added."
                 ));
@@ -653,6 +773,11 @@ pub fn analyze_psbt_with_scope(
                 2 => {
                     // SIGHASH_NONE
                     warning_level = WarningLevel::Danger;
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::SighashNone,
+                        WarningLevel::Danger,
+                        Some(i),
+                    ));
                     warnings.push(format!(
                         "Input #{i} uses SIGHASH_NONE. Outputs can be changed!"
                     ));
@@ -663,6 +788,11 @@ pub fn analyze_psbt_with_scope(
                     if warning_level != WarningLevel::Danger {
                         warning_level = WarningLevel::Warn;
                     }
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::SighashSingle,
+                        WarningLevel::Warn,
+                        Some(i),
+                    ));
                     warnings.push(format!(
                         "Input #{i} uses SIGHASH_SINGLE. Check output matching."
                     ));
@@ -688,8 +818,8 @@ pub fn analyze_psbt_with_scope(
     let mut sat_flow_arithmetic_overflow = false;
 
     // Store absolute offsets of all inscriptions being moved
-    // (InscriptionID/Key, AbsoluteOffset, OriginalInputValue)
-    let mut active_inscriptions: Vec<(String, u64, u64)> = Vec::new();
+    // (InscriptionID/Key, AbsoluteOffset, OriginalInputValue, OffsetInInput)
+    let mut active_inscriptions: Vec<(String, u64, u64, u64)> = Vec::new();
 
     zinc_log_debug!(target: LOG_TARGET_SHIELD, "analyze_psbt core: Processing {} inputs", analysis_psbt.inputs.len());
 
@@ -771,7 +901,7 @@ pub fn analyze_psbt_with_scope(
                         sat_flow_arithmetic_overflow = true;
                         u64::MAX
                     });
-                active_inscriptions.push((id.clone(), absolute_offset, value));
+                active_inscriptions.push((id.clone(), absolute_offset, value, *relative_offset));
                 input_inscriptions_ids.push(id.clone());
             }
         } else {
@@ -785,6 +915,8 @@ pub fn analyze_psbt_with_scope(
         });
 
         inputs_info.push(InputInfo {
+            signature_status: input_signature_status(input, utxo.as_ref()),
+            confirmation: None,
             txid: outpoint.txid.to_string(),
             vout: outpoint.vout,
             value,
@@ -998,12 +1130,35 @@ pub fn analyze_psbt_with_scope(
             .map(|a| a.to_string());
 
         let mut output_inscriptions = Vec::new();
+        let is_op_return = output.script_pubkey.is_op_return();
 
         // Check which inscriptions fall into this output's range
-        for (key, abs_offset, original_input_value) in &active_inscriptions {
+        for (key, abs_offset, original_input_value, input_offset) in &active_inscriptions {
             if *abs_offset >= current_output_offset && *abs_offset < output_end {
                 // Found destination!
                 let relative_offset = abs_offset - current_output_offset;
+
+                if is_op_return {
+                    inscription_destinations.insert(
+                        key.clone(),
+                        InscriptionDestination {
+                            vout: None,
+                            offset: 0,
+                        },
+                    );
+                    inscriptions_burned.push(key.clone());
+                    warning_level = WarningLevel::Danger;
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::InscriptionBurn,
+                        WarningLevel::Danger,
+                        None,
+                    ));
+                    warnings.push(format!(
+                        "Inscription {} is routed to an unspendable OP_RETURN output and will be permanently burned.",
+                        shorten_id(key)
+                    ));
+                    continue;
+                }
 
                 inscription_destinations.insert(
                     key.clone(),
@@ -1014,15 +1169,31 @@ pub fn analyze_psbt_with_scope(
                 );
                 output_inscriptions.push(key.clone());
 
-                // Burial Check: Merging into large UTXO (> 10k sats)
-                // Only warn if not already Danger
-                if output_value > 10_000 && warning_level == WarningLevel::Safe {
-                    warning_level = WarningLevel::Warn;
+                // Burial Check: merging into a large UTXO (> 10k sats). An
+                // output that is exactly the inscription's source coin (same
+                // size, inscription at the same offset) merged nothing: the
+                // coin is simply moving whole, so its postage is not flagged.
+                let same_coin =
+                    output_value == *original_input_value && relative_offset == *input_offset;
+                if output_value > 10_000 && !same_coin {
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::LargePostage,
+                        WarningLevel::Warn,
+                        None,
+                    ));
+                    if warning_level == WarningLevel::Safe {
+                        warning_level = WarningLevel::Warn;
+                    }
                 }
 
                 // Warn if UTXO size changed (Output Value != Input Value)
                 if output_value != *original_input_value {
                     warning_level = WarningLevel::Warn;
+                    findings.push(crate::review_facts::ReviewFindingV1::new(
+                        crate::review_facts::FindingCode::PostageChanged,
+                        WarningLevel::Warn,
+                        None,
+                    ));
                     warnings.push(format!(
                         "Inscription {} UTXO size changed ({} -> {} sats). Verify this is intended.", 
                         shorten_id(key), original_input_value, output_value
@@ -1031,7 +1202,6 @@ pub fn analyze_psbt_with_scope(
             }
         }
 
-        let is_op_return = output.script_pubkey.is_op_return();
         outputs_info.push(OutputInfo {
             vout: vout_u32,
             value: output_value,
@@ -1055,10 +1225,15 @@ pub fn analyze_psbt_with_scope(
         fee_sats = total_input_value - total_output_value;
     }
 
-    for (key, _, _) in &active_inscriptions {
+    for (key, _, _, _) in &active_inscriptions {
         if !inscription_destinations.contains_key(key) {
             // It wasn't found in any output range -> BURNED
             inscriptions_burned.push(key.clone());
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::InscriptionBurn,
+                WarningLevel::Danger,
+                None,
+            ));
             warning_level = WarningLevel::Danger;
 
             // Record it as burned in destinations too for completeness
@@ -1072,6 +1247,12 @@ pub fn analyze_psbt_with_scope(
         }
     }
 
+    // Warning severity is monotonic: a later, less severe output observation
+    // must never downgrade an OP_RETURN burn discovered earlier in the flow.
+    if !inscriptions_burned.is_empty() {
+        warning_level = WarningLevel::Danger;
+    }
+
     zinc_log_debug!(target: LOG_TARGET_SHIELD,
         "analyze_psbt core finished: Safe? {:?}, Fee: {} sats, Mapped: {}",
         warning_level,
@@ -1080,6 +1261,11 @@ pub fn analyze_psbt_with_scope(
     );
 
     if let Some(scope_indices) = normalized_scope {
+        findings.push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::PartialScope,
+            WarningLevel::Warn,
+            None,
+        ));
         warnings.push(format!(
             "Partial-scope audit: analyzed only requested inputs [{}]. Unscoped inputs may alter final inscription movement.",
             scope_indices
@@ -1101,12 +1287,22 @@ pub fn analyze_psbt_with_scope(
     let sat_flow_reliable = !scope_has_unknown_inputs && !sat_flow_arithmetic_overflow;
     if !sat_flow_reliable {
         if scope_has_unknown_inputs {
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::UnknownInputValue,
+                WarningLevel::Warn,
+                None,
+            ));
             warnings.push(
                 "Some inputs have unknown value. Ordinal sat offsets are absolute across all inputs, so inscription destinations and the fee cannot be computed for this transaction."
                     .to_string(),
             );
         }
         if sat_flow_arithmetic_overflow {
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::ValueOverflow,
+                WarningLevel::Danger,
+                None,
+            ));
             warnings.push(
                 "Input or output value totals overflowed u64. Ordinal sat destinations and the fee are unreliable for this malformed transaction."
                     .to_string(),
@@ -1119,6 +1315,11 @@ pub fn analyze_psbt_with_scope(
             }
         } else {
             warning_level = WarningLevel::Danger;
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::UnverifiedDestinations,
+                WarningLevel::Danger,
+                None,
+            ));
             warnings.push(
                 "This transaction moves inscriptions but their destinations could not be verified. Do not assume they are safe."
                     .to_string(),
@@ -1133,7 +1334,67 @@ pub fn analyze_psbt_with_scope(
         }
     }
 
+    // Presentation risks are produced from transaction facts here, never by a
+    // host parsing addresses or English warning strings.
+    if sat_flow_reliable && fee_sats == 0 {
+        findings.push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::ZeroFee,
+            WarningLevel::Warn,
+            None,
+        ));
+    }
+    // Preserve the existing rounded-percent > 50 presentation threshold using
+    // exact integers: positive fees reach it at 50.5% (101/200).
+    if sat_flow_reliable
+        && total_input_value > 0
+        && new_inscriptions.is_empty()
+        && u128::from(fee_sats) * 200 >= u128::from(total_input_value) * 101
+    {
+        findings.push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::ExcessiveFee,
+            WarningLevel::Warn,
+            None,
+        ));
+    }
+    for destination in inscription_destinations.values() {
+        if destination.vout.is_some_and(|vout| {
+            !analysis_psbt.unsigned_tx.output[vout as usize]
+                .script_pubkey
+                .is_p2tr()
+        }) {
+            findings.push(crate::review_facts::ReviewFindingV1::new(
+                crate::review_facts::FindingCode::NonTaprootDestination,
+                WarningLevel::Warn,
+                None,
+            ));
+        }
+    }
+    if outputs_info
+        .iter()
+        .any(|output| output.is_dust && !output.is_op_return)
+    {
+        findings.push(crate::review_facts::ReviewFindingV1::new(
+            crate::review_facts::FindingCode::DustOutput,
+            WarningLevel::Warn,
+            None,
+        ));
+    }
+    // One finding per code/severity/input avoids growing the machine contract
+    // once for every inscription sharing a source. Detail remains in asset facts.
+    let mut seen_findings = HashSet::new();
+    findings.retain(|finding| {
+        seen_findings.insert((
+            finding.code as u8,
+            finding.input_index,
+            match finding.severity {
+                WarningLevel::Safe => 0u8,
+                WarningLevel::Warn => 1,
+                WarningLevel::Danger => 2,
+            },
+        ))
+    });
     Ok(AnalysisResult {
+        wallet_bound: None,
         warning_level,
         new_inscriptions,
         inscriptions_burned,
@@ -1141,6 +1402,7 @@ pub fn analyze_psbt_with_scope(
 
         fee_sats,
         warnings,
+        findings,
         inputs: inputs_info,
         outputs: outputs_info,
         rare_sats_burned: Vec::new(),
@@ -1151,6 +1413,7 @@ pub fn analyze_psbt_with_scope(
         // whether the inscription set it was handed is verified. Callers that
         // do know must say so via apply_asset_verification (or ShieldContext).
         assets_verified: false,
+        unconfirmed_delivery: None,
     })
 }
 
@@ -1180,4 +1443,55 @@ pub fn audit_psbt(
     // are shown as warnings in the popup — the user decides.
     let _analysis = analyze_psbt_with_scope(psbt, known_inscriptions, input_scope, network)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod signature_presence_tests {
+    use super::*;
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Amount, ScriptBuf, WPubkeyHash, Witness};
+
+    #[test]
+    fn signature_status_requires_a_known_single_key_path_and_never_verifies_presence() {
+        let script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([42; 20]));
+        let coin = bitcoin::TxOut {
+            value: Amount::from_sat(330),
+            script_pubkey: script.clone(),
+        };
+        let mut input = bitcoin::psbt::Input::default();
+        assert_eq!(
+            input_signature_status(&input, Some(&coin)),
+            Some(InputSignatureStatus::Missing)
+        );
+        assert_eq!(input_signature_status(&input, None), None);
+        // Supplied material is deliberately not called a valid or complete signature.
+        input.final_script_witness = Some(Witness::from_slice(&[&[1u8][..]]));
+        assert_eq!(
+            input_signature_status(&input, Some(&coin)),
+            Some(InputSignatureStatus::Supplied)
+        );
+        input.final_script_witness = Some(Witness::new());
+        assert_eq!(
+            input_signature_status(&input, Some(&coin)),
+            Some(InputSignatureStatus::Missing)
+        );
+        let nested = bitcoin::TxOut {
+            script_pubkey: script.to_p2sh(),
+            ..coin.clone()
+        };
+        assert_eq!(input_signature_status(&input, Some(&nested)), None);
+        input.redeem_script = Some(script.clone());
+        assert_eq!(
+            input_signature_status(&input, Some(&nested)),
+            Some(InputSignatureStatus::Missing)
+        );
+        input.redeem_script = Some(ScriptBuf::new());
+        assert_eq!(input_signature_status(&input, Some(&nested)), None);
+        // A script that needs no signature must not create a signing claim.
+        let anyone = bitcoin::TxOut {
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            ..coin
+        };
+        assert_eq!(input_signature_status(&input, Some(&anyone)), None);
+    }
 }

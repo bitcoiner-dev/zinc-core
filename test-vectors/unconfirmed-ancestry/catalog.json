@@ -1,0 +1,2001 @@
+{
+ "catalog": "plan-005-vectors-v2",
+ "values": "synthetic",
+ "cases": [
+  {
+   "id": "V01",
+   "title": "One unconfirmed transfer of a confirmed, indexed inscription",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "deliverable",
+    "named_destination": {
+     "outpoint": "p:0",
+     "offset": 0
+    },
+    "wallet_outputs_possible_unindexed": []
+   }
+  },
+  {
+   "id": "V02",
+   "title": "Two unconfirmed transfers with offset changes",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       3000
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 2000
+      },
+      {
+       "value": 8000
+      }
+     ]
+    },
+    {
+     "txid": "a2",
+     "inputs": [
+      "a1:1"
+     ],
+     "outputs": [
+      {
+       "value": 1000
+      },
+      {
+       "value": 7000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a2:1",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 7000,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 22000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "deliverable",
+    "named_destination": {
+     "outpoint": "p:0",
+     "offset": 0
+    },
+    "wallet_outputs_possible_unindexed": []
+   }
+  },
+  {
+   "id": "V03",
+   "title": "Same txid, alternative witness adds a pointer-directed inscription into the purchased output",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ],
+     "witness_variants": {
+      "w0": {},
+      "w1": {
+       "envelopes": [
+        {
+         "input": 0,
+         "pointer": 100
+        }
+       ]
+      }
+     }
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "deliverable",
+    "named_destination": {
+     "outpoint": "p:0",
+     "offset": 0
+    },
+    "wallet_outputs_possible_unindexed": []
+   },
+   "expected_variants": {
+    "a1=w1": {
+     "wallet_outputs_possible_unindexed": [
+      "p:0",
+      "p:2"
+     ]
+    }
+   }
+  },
+  {
+   "id": "V04",
+   "title": "Alternative witness reinscribes the named sat (equal offset)",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ],
+     "witness_variants": {
+      "w0": {},
+      "w1": {
+       "envelopes": [
+        {
+         "input": 0,
+         "pointer": 0
+        }
+       ]
+      }
+     }
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "deliverable",
+    "named_destination": {
+     "outpoint": "p:0",
+     "offset": 0
+    },
+    "wallet_outputs_possible_unindexed": []
+   },
+   "expected_variants": {
+    "a1=w1": {
+     "wallet_outputs_possible_unindexed": [
+      "p:0",
+      "p:2"
+     ]
+    }
+   }
+  },
+  {
+   "id": "V05",
+   "title": "Ancestor sends the named sat to fees",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       9800
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "asset_preservation_failed"
+   }
+  },
+  {
+   "id": "V06",
+   "title": "Ancestor sends the named sat to an OP_RETURN output",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546,
+       "kind": "op_return"
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "asset_preservation_failed"
+   }
+  },
+  {
+   "id": "V07",
+   "title": "Named sat lands in an ancestor output the purchase does not spend",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       600
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "asset_identity_unverified"
+   }
+  },
+  {
+   "id": "V08",
+   "title": "Ancestor input closure is incomplete",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0",
+      "x9:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "parent_unavailable"
+   }
+  },
+  {
+   "id": "V09",
+   "title": "Two purchase inputs share one unconfirmed ancestor; co-asset is indexed",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ],
+      [
+       "J",
+       546
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 546
+      },
+      {
+       "value": 8000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "a1:1",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "deliverable",
+    "named_destination": {
+     "outpoint": "p:0",
+     "offset": 0
+    },
+    "wallet_outputs_possible_unindexed": []
+   }
+  },
+  {
+   "id": "V10",
+   "title": "Two ancestors spend the same outpoint",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    },
+    {
+     "txid": "a2",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "evidence_inconsistent"
+   }
+  },
+  {
+   "id": "V11",
+   "title": "Purchase input names a nonexistent ancestor output",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:5",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "prevout_mismatch"
+   }
+  },
+  {
+   "id": "V12",
+   "title": "Ancestor creates value",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 10000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "evidence_inconsistent"
+   }
+  },
+  {
+   "id": "V13",
+   "title": "Ancestor chain exceeds the 25-transaction budget",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 9990
+      }
+     ]
+    },
+    {
+     "txid": "a2",
+     "inputs": [
+      "a1:0"
+     ],
+     "outputs": [
+      {
+       "value": 9980
+      }
+     ]
+    },
+    {
+     "txid": "a3",
+     "inputs": [
+      "a2:0"
+     ],
+     "outputs": [
+      {
+       "value": 9970
+      }
+     ]
+    },
+    {
+     "txid": "a4",
+     "inputs": [
+      "a3:0"
+     ],
+     "outputs": [
+      {
+       "value": 9960
+      }
+     ]
+    },
+    {
+     "txid": "a5",
+     "inputs": [
+      "a4:0"
+     ],
+     "outputs": [
+      {
+       "value": 9950
+      }
+     ]
+    },
+    {
+     "txid": "a6",
+     "inputs": [
+      "a5:0"
+     ],
+     "outputs": [
+      {
+       "value": 9940
+      }
+     ]
+    },
+    {
+     "txid": "a7",
+     "inputs": [
+      "a6:0"
+     ],
+     "outputs": [
+      {
+       "value": 9930
+      }
+     ]
+    },
+    {
+     "txid": "a8",
+     "inputs": [
+      "a7:0"
+     ],
+     "outputs": [
+      {
+       "value": 9920
+      }
+     ]
+    },
+    {
+     "txid": "a9",
+     "inputs": [
+      "a8:0"
+     ],
+     "outputs": [
+      {
+       "value": 9910
+      }
+     ]
+    },
+    {
+     "txid": "a10",
+     "inputs": [
+      "a9:0"
+     ],
+     "outputs": [
+      {
+       "value": 9900
+      }
+     ]
+    },
+    {
+     "txid": "a11",
+     "inputs": [
+      "a10:0"
+     ],
+     "outputs": [
+      {
+       "value": 9890
+      }
+     ]
+    },
+    {
+     "txid": "a12",
+     "inputs": [
+      "a11:0"
+     ],
+     "outputs": [
+      {
+       "value": 9880
+      }
+     ]
+    },
+    {
+     "txid": "a13",
+     "inputs": [
+      "a12:0"
+     ],
+     "outputs": [
+      {
+       "value": 9870
+      }
+     ]
+    },
+    {
+     "txid": "a14",
+     "inputs": [
+      "a13:0"
+     ],
+     "outputs": [
+      {
+       "value": 9860
+      }
+     ]
+    },
+    {
+     "txid": "a15",
+     "inputs": [
+      "a14:0"
+     ],
+     "outputs": [
+      {
+       "value": 9850
+      }
+     ]
+    },
+    {
+     "txid": "a16",
+     "inputs": [
+      "a15:0"
+     ],
+     "outputs": [
+      {
+       "value": 9840
+      }
+     ]
+    },
+    {
+     "txid": "a17",
+     "inputs": [
+      "a16:0"
+     ],
+     "outputs": [
+      {
+       "value": 9830
+      }
+     ]
+    },
+    {
+     "txid": "a18",
+     "inputs": [
+      "a17:0"
+     ],
+     "outputs": [
+      {
+       "value": 9820
+      }
+     ]
+    },
+    {
+     "txid": "a19",
+     "inputs": [
+      "a18:0"
+     ],
+     "outputs": [
+      {
+       "value": 9810
+      }
+     ]
+    },
+    {
+     "txid": "a20",
+     "inputs": [
+      "a19:0"
+     ],
+     "outputs": [
+      {
+       "value": 9800
+      }
+     ]
+    },
+    {
+     "txid": "a21",
+     "inputs": [
+      "a20:0"
+     ],
+     "outputs": [
+      {
+       "value": 9790
+      }
+     ]
+    },
+    {
+     "txid": "a22",
+     "inputs": [
+      "a21:0"
+     ],
+     "outputs": [
+      {
+       "value": 9780
+      }
+     ]
+    },
+    {
+     "txid": "a23",
+     "inputs": [
+      "a22:0"
+     ],
+     "outputs": [
+      {
+       "value": 9770
+      }
+     ]
+    },
+    {
+     "txid": "a24",
+     "inputs": [
+      "a23:0"
+     ],
+     "outputs": [
+      {
+       "value": 9760
+      }
+     ]
+    },
+    {
+     "txid": "a25",
+     "inputs": [
+      "a24:0"
+     ],
+     "outputs": [
+      {
+       "value": 9750
+      }
+     ]
+    },
+    {
+     "txid": "a26",
+     "inputs": [
+      "a25:0"
+     ],
+     "outputs": [
+      {
+       "value": 9740
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a26:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "parent_resource_limit"
+   }
+  },
+  {
+   "id": "V14",
+   "title": "Named inscription was revealed in an unconfirmed transaction",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "unconfirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "named_inscription_unconfirmed"
+   }
+  },
+  {
+   "id": "V15",
+   "title": "Indexer below the root confirmation height",
+   "chain_height": 100,
+   "ord_height": 99,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "indexer_stale"
+   }
+  },
+  {
+   "id": "V16",
+   "title": "Same-height reorg changes the anchored tip",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "chain_mismatch"
+   },
+   "tip_hash_changed": true
+  },
+  {
+   "id": "V17",
+   "title": "Indexer ahead of the chain backend is acceptable",
+   "chain_height": 100,
+   "ord_height": 101,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "deliverable",
+    "named_destination": {
+     "outpoint": "p:0",
+     "offset": 0
+    },
+    "wallet_outputs_possible_unindexed": []
+   }
+  },
+  {
+   "id": "V18",
+   "title": "Raw ancestor bytes do not hash to the requested txid",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ],
+     "bytes_hash_matches_txid": false
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "parent_identity_mismatch"
+   }
+  },
+  {
+   "id": "V19",
+   "title": "Purchase splits the carrier input's postage to the seller",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 300,
+      "wallet_owned": true
+     },
+     {
+      "value": 20246
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "postage_not_preserved"
+   }
+  },
+  {
+   "id": "V20",
+   "title": "Ancestor runestone: named delivery unaffected; all derived wallet outputs stay protected",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ],
+     "runestone": true
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "deliverable",
+    "named_destination": {
+     "outpoint": "p:0",
+     "offset": 0
+    },
+    "wallet_outputs_possible_unindexed": [
+     "p:0",
+     "p:2"
+    ]
+   }
+  },
+  {
+   "id": "V21",
+   "title": "Buyer funding input is not classified by the current ord snapshot",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "refuse",
+    "code": "wallet_input_unclassified"
+   },
+   "classified_wallet_inputs": []
+  },
+  {
+   "id": "V22",
+   "title": "Parent replaced after signing (liveness only): reviewed state is still deliverable",
+   "chain_height": 100,
+   "ord_height": 100,
+   "named_inscription": {
+    "id": "I",
+    "outpoint": "c0:0",
+    "created_in": "confirmed"
+   },
+   "confirmed_outputs": [
+    {
+     "outpoint": "c0:0",
+     "value": 10000,
+     "height": 100,
+     "inscriptions": [
+      [
+       "I",
+       0
+      ]
+     ]
+    },
+    {
+     "outpoint": "b0:0",
+     "value": 50000,
+     "height": 90,
+     "inscriptions": []
+    }
+   ],
+   "unconfirmed": [
+    {
+     "txid": "a1",
+     "inputs": [
+      "c0:0"
+     ],
+     "outputs": [
+      {
+       "value": 546
+      },
+      {
+       "value": 9000
+      }
+     ]
+    }
+   ],
+   "purchase": {
+    "txid": "p",
+    "inputs": [
+     "a1:0",
+     "b0:0"
+    ],
+    "wallet_inputs": [
+     "b0:0"
+    ],
+    "outputs": [
+     {
+      "value": 546,
+      "wallet_owned": true
+     },
+     {
+      "value": 20000
+     },
+     {
+      "value": 29000,
+      "wallet_owned": true
+     }
+    ]
+   },
+   "expected": {
+    "decision": "deliverable",
+    "named_destination": {
+     "outpoint": "p:0",
+     "offset": 0
+    },
+    "wallet_outputs_possible_unindexed": []
+   },
+   "post_sign_event": "a1 replaced by a conflicting transaction; p becomes invalid; b0:0 stays unspent"
+  }
+ ]
+}

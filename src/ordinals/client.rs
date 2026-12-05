@@ -8,6 +8,8 @@ use reqwest::Client;
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+const INSCRIPTIONS_BATCH: usize = 32;
+const INSCRIPTIONS_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 const OUTPUTS_BATCH: usize = 100;
 const OUTPUTS_MAX_CONCURRENCY: usize = 4;
 
@@ -15,7 +17,7 @@ async fn send_ord_request(
     request: reqwest::RequestBuilder,
     operation: BackendOperationV1,
 ) -> Result<reqwest::Response, OrdError> {
-    request.send().await.map_err(|error| {
+    crate::backend_pacing::send(request).await.map_err(|error| {
         BackendFailureV1::from_reqwest(&error, BackendDependencyV1::Ord, operation).into()
     })
 }
@@ -65,6 +67,8 @@ async fn parse_ord_text(
 pub struct OrdClient {
     base_url: String,
     http_client: Client,
+    bulk_inscriptions: bool,
+    bounded_ancestry_assets: bool,
 }
 
 #[derive(Deserialize)]
@@ -633,13 +637,143 @@ fn parse_runes_balances_value(value: &serde_json::Value) -> Vec<RuneBalance> {
 }
 
 impl OrdClient {
+    /// CPFP observations have a hard read budget, including chunked responses.
+    pub(crate) async fn get_bounded_cpfp_height(&self) -> Result<u32, OrdError> {
+        let response = send_ord_request(
+            self.http_client
+                .get(format!("{}/blockheight", self.base_url)),
+            BackendOperationV1::BlockHeight,
+        )
+        .await?;
+        ensure_ord_success(&response, BackendOperationV1::BlockHeight)?;
+        let invalid = || OrdError::invalid_response(BackendOperationV1::BlockHeight);
+        if response.content_length().is_some_and(|size| size > 128) {
+            return Err(invalid());
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| invalid())?;
+            if chunk.len() > 128usize.saturating_sub(bytes.len()) {
+                return Err(invalid());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        std::str::from_utf8(&bytes)
+            .map_err(|_| invalid())?
+            .trim()
+            .parse()
+            .map_err(|_| invalid())
+    }
+    /// Operation-local classification for confirmed roots spent only by the
+    /// pending CPFP ancestry. No host can construct the resulting authority.
+    pub(crate) async fn verify_clean_cpfp_roots(
+        &self,
+        roots: &BTreeMap<OutPoint, bitcoin::TxOut>,
+        network: bitcoin::Network,
+    ) -> Result<bool, OrdError> {
+        #[derive(Deserialize)]
+        struct Root {
+            indexed: bool,
+            address: String,
+            outpoint: OutPoint,
+            transaction: bitcoin::Txid,
+            value: u64,
+            sat_ranges: Vec<(u64, u64)>,
+            inscriptions: Vec<String>,
+            runes: serde_json::Value,
+        }
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let invalid = || OrdError::invalid_response(BackendOperationV1::Outputs);
+        if roots.is_empty() || roots.len() > 64 {
+            return Err(invalid());
+        }
+        let response = send_ord_request(
+            self.http_client
+                .post(format!("{}/outputs", self.base_url))
+                .header("Accept", "application/json")
+                .json(&roots.keys().map(ToString::to_string).collect::<Vec<_>>()),
+            BackendOperationV1::Outputs,
+        )
+        .await?;
+        ensure_ord_success(&response, BackendOperationV1::Outputs)?;
+        if response
+            .content_length()
+            .is_some_and(|size| size > LIMIT as u64)
+        {
+            return Err(invalid());
+        }
+        let mut chunks = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|_| invalid())?;
+            if chunk.len() > LIMIT.saturating_sub(bytes.len()) {
+                return Err(invalid());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let replies: Vec<Root> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if replies.len() != roots.len() {
+            return Err(invalid());
+        }
+        let mut seen = HashSet::new();
+        let mut protected = false;
+        for reply in replies {
+            let expected = roots.get(&reply.outpoint).ok_or_else(invalid)?;
+            let no_runes = match &reply.runes {
+                serde_json::Value::Object(entries) => entries.is_empty(),
+                serde_json::Value::Array(entries) => entries.is_empty(),
+                _ => false,
+            };
+            if !seen.insert(reply.outpoint)
+                || !reply.indexed
+                || reply.transaction != reply.outpoint.txid
+                || reply.value != expected.value.to_sat()
+                || reply.sat_ranges.len() > 4096
+            {
+                return Err(invalid());
+            }
+            let address = reply
+                .address
+                .parse::<bitcoin::Address<_>>()
+                .map_err(|_| invalid())?
+                .require_network(network)
+                .map_err(|_| invalid())?;
+            if address.script_pubkey() != expected.script_pubkey {
+                return Err(invalid());
+            }
+            protected |= !reply.inscriptions.is_empty()
+                || !no_runes
+                || validate_sat_ranges(
+                    &reply.outpoint.to_string(),
+                    Some(&reply.sat_ranges),
+                    Some(reply.value),
+                    expected.value.to_sat(),
+                )?
+                .count
+                    != 0;
+        }
+        Ok(!protected)
+    }
     /// Create a new client with the given base URL.
+    pub(crate) fn configured_base_url(&self) -> &str {
+        &self.base_url
+    }
+
     pub fn new(base_url: String) -> Self {
         Self {
             base_url,
             // reqwest::Client::new() works on both native and WASM
             http_client: Client::new(),
+            bulk_inscriptions: false,
+            bounded_ancestry_assets: false,
         }
+    }
+
+    /// Operation-local limits; do not cap ordinary wallet holdings at 128.
+    pub(crate) fn with_bounded_ancestry_assets(mut self) -> Self {
+        self.bounded_ancestry_assets = true;
+        self
     }
 
     /// Fetch inscription ids and output references for an address.
@@ -691,6 +825,120 @@ impl OrdClient {
         .await?;
         ensure_ord_success(&details_resp, BackendOperationV1::InscriptionDetails)?;
         parse_ord_json(details_resp, BackendOperationV1::InscriptionDetails).await
+    }
+
+    // Stream before deserialization on both native and WASM. Content-Length is
+    // only an early rejection hint; chunked/decompressed bodies have the same cap.
+    async fn parse_inscriptions_response<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+    ) -> Result<T, OrdError> {
+        let invalid = || OrdError::invalid_response(BackendOperationV1::InscriptionDetails);
+        if response
+            .content_length()
+            .is_some_and(|n| n > INSCRIPTIONS_RESPONSE_LIMIT as u64)
+        {
+            return Err(invalid());
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| invalid())?;
+            if chunk.len() > INSCRIPTIONS_RESPONSE_LIMIT - bytes.len() {
+                return Err(invalid());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| invalid())
+    }
+
+    /// Opt in only after the caller has established this provider supports
+    /// Ord's bounded POST /inscriptions API. Unknown/older providers retain
+    /// individual reads; errors never change the selected transport or retry.
+    #[must_use]
+    pub fn with_bulk_inscriptions(mut self) -> Self {
+        self.bulk_inscriptions = true;
+        self
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    async fn get_inscriptions_bounded(&self, ids: &[String]) -> Result<Vec<Inscription>, OrdError> {
+        self.get_inscriptions_bounded_with_concurrency(ids, 8).await
+    }
+
+    async fn get_inscriptions_bounded_with_concurrency(
+        &self,
+        ids: &[String],
+        concurrency: usize,
+    ) -> Result<Vec<Inscription>, OrdError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Bound request size even for hostile output responses.
+        if ids.iter().any(|id| {
+            id.len() > 80
+                || !id.split_once('i').is_some_and(|(tx, index)| {
+                    tx.len() == 64
+                        && tx.parse::<bitcoin::Txid>().is_ok()
+                        && index.parse::<u32>().is_ok()
+                        && index.parse::<u32>().is_ok_and(|n| n.to_string() == index)
+                })
+        }) || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+        {
+            return Err(OrdError::invalid_response(
+                BackendOperationV1::InscriptionDetails,
+            ));
+        }
+        let bulk = self.bulk_inscriptions;
+        if !bulk {
+            // Replenish individual reads as they finish, while retaining input
+            // order for stable presentation. There is no slow-chunk barrier.
+            let jobs: Vec<(usize, String)> = ids.iter().cloned().enumerate().collect();
+            let mut indexed: Vec<(usize, Inscription)> =
+                stream::iter(jobs.into_iter().map(|(index, id)| async move {
+                    let response = send_ord_request(
+                        self.http_client
+                            .get(format!("{}/inscription/{}", self.base_url, id))
+                            .header("Accept", "application/json"),
+                        BackendOperationV1::InscriptionDetails,
+                    )
+                    .await?;
+                    ensure_ord_success(&response, BackendOperationV1::InscriptionDetails)?;
+                    let detail: Inscription = Self::parse_inscriptions_response(response).await?;
+                    if detail.id != id {
+                        return Err(OrdError::invalid_response(
+                            BackendOperationV1::InscriptionDetails,
+                        ));
+                    }
+                    Ok((index, detail))
+                }))
+                .buffer_unordered(concurrency)
+                .try_collect()
+                .await?;
+            indexed.sort_by_key(|(index, _)| *index);
+            return Ok(indexed.into_iter().map(|(_, detail)| detail).collect());
+        }
+        let mut result = Vec::new();
+        for chunk in ids.chunks(INSCRIPTIONS_BATCH) {
+            let response = send_ord_request(
+                self.http_client
+                    .post(format!("{}/inscriptions", self.base_url))
+                    .header("Accept", "application/json")
+                    .json(chunk),
+                BackendOperationV1::InscriptionDetails,
+            )
+            .await?;
+            ensure_ord_success(&response, BackendOperationV1::InscriptionDetails)?;
+            let details: Vec<Inscription> = Self::parse_inscriptions_response(response).await?;
+            let requested: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+            let returned: HashSet<&str> = details.iter().map(|i| i.id.as_str()).collect();
+            if details.len() != chunk.len() || returned != requested {
+                return Err(OrdError::invalid_response(
+                    BackendOperationV1::InscriptionDetails,
+                ));
+            }
+            result.extend(details);
+        }
+        Ok(result)
     }
 
     /// Fetch raw inscription content bytes for one inscription id.
@@ -787,8 +1035,11 @@ impl OrdClient {
         )
         .await?;
         ensure_ord_success(&response, BackendOperationV1::RuneInfo)?;
-        let parsed: RuneInfoResponse =
-            parse_ord_json(response, BackendOperationV1::RuneInfo).await?;
+        let parsed: RuneInfoResponse = if self.bounded_ancestry_assets {
+            Self::parse_inscriptions_response(response).await?
+        } else {
+            parse_ord_json(response, BackendOperationV1::RuneInfo).await?
+        };
 
         let id = parsed
             .id
@@ -820,6 +1071,7 @@ impl OrdClient {
     async fn get_outputs_bulk(
         &self,
         outpoints: &[String],
+        require_complete_assets: bool,
     ) -> Result<Vec<OutputResponse>, OrdError> {
         if outpoints.is_empty() {
             return Ok(Vec::new());
@@ -834,12 +1086,46 @@ impl OrdClient {
         )
         .await?;
         ensure_ord_success(&response, BackendOperationV1::Outputs)?;
-        parse_ord_json(response, BackendOperationV1::Outputs).await
+        let raw: serde_json::Value = if self.bounded_ancestry_assets {
+            Self::parse_inscriptions_response(response).await?
+        } else {
+            parse_ord_json(response, BackendOperationV1::Outputs).await?
+        };
+        if require_complete_assets {
+            let entries = raw
+                .as_array()
+                .ok_or_else(|| OrdError::invalid_response(BackendOperationV1::Outputs))?;
+            for entry in entries {
+                let inscriptions = entry
+                    .get("inscriptions")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or_else(|| OrdError::invalid_response(BackendOperationV1::Outputs))?;
+                if inscriptions
+                    .iter()
+                    .any(|id| id.as_str().is_none_or(str::is_empty))
+                {
+                    return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
+                }
+                let runes = entry
+                    .get("runes")
+                    .ok_or_else(|| OrdError::invalid_response(BackendOperationV1::Outputs))?;
+                let count = match runes {
+                    serde_json::Value::Object(entries) => entries.len(),
+                    serde_json::Value::Array(entries) => entries.len(),
+                    _ => return Err(OrdError::invalid_response(BackendOperationV1::Outputs)),
+                };
+                if parse_runes_balances_value(runes).len() != count {
+                    return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
+                }
+            }
+        }
+        serde_json::from_value(raw)
+            .map_err(|_| OrdError::invalid_response(BackendOperationV1::Outputs))
     }
 
     /// Resolve all ordinal assets for the given wallet outpoints in as few requests as possible:
     /// one bulk `/outputs` pass (batched, concurrent) for inscription ids + runes + protected status,
-    /// then a parallel per-inscription detail fetch for display metadata + satpoint offsets.
+    /// then bounded inscription detail batches for display metadata + satpoint offsets.
     ///
     /// Fails closed: if the bulk response does not cover every requested outpoint, returns an error so
     /// the ordinals state is never marked verified on partial data (a silently-missing output could
@@ -849,7 +1135,7 @@ impl OrdClient {
         &self,
         outpoints: &[String],
     ) -> Result<ResolvedAssets, OrdError> {
-        self.resolve_assets_for_outpoints_inner(outpoints, None)
+        self.resolve_assets_for_outpoints_inner(outpoints, None, None)
             .await
     }
 
@@ -871,8 +1157,27 @@ impl OrdClient {
             }
         }
         let outpoints: Vec<String> = utxos.iter().map(|(outpoint, _)| outpoint.clone()).collect();
-        self.resolve_assets_for_outpoints_inner(&outpoints, Some(&expected))
+        self.resolve_assets_for_outpoints_inner(&outpoints, Some(&expected), None)
             .await
+    }
+
+    pub(crate) async fn resolve_assets_for_owned_utxos(
+        &self,
+        utxos: &[(String, u64)],
+        scripts: &HashMap<String, bitcoin::ScriptBuf>,
+        network: bitcoin::Network,
+    ) -> Result<ResolvedAssets, OrdError> {
+        let expected: HashMap<String, u64> = utxos.iter().cloned().collect();
+        if expected.len() != utxos.len() || scripts.len() != expected.len() {
+            return Err(OrdError::InvalidRequest);
+        }
+        let outpoints: Vec<String> = utxos.iter().map(|(op, _)| op.clone()).collect();
+        self.resolve_assets_for_outpoints_inner(
+            &outpoints,
+            Some(&expected),
+            Some((scripts, network)),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_lines)] // One cohesive bulk-resolution pass.
@@ -880,6 +1185,7 @@ impl OrdClient {
         &self,
         outpoints: &[String],
         expected_values: Option<&HashMap<String, u64>>,
+        expected_scripts: Option<(&HashMap<String, bitcoin::ScriptBuf>, bitcoin::Network)>,
     ) -> Result<ResolvedAssets, OrdError> {
         if outpoints.is_empty() {
             return Ok(ResolvedAssets::default());
@@ -893,14 +1199,14 @@ impl OrdClient {
             .chunks(OUTPUTS_BATCH)
             .map(<[String]>::to_vec)
             .collect();
-        let chunks: Vec<Vec<OutputResponse>> = stream::iter(
-            batches
-                .into_iter()
-                .map(|batch| async move { self.get_outputs_bulk(&batch).await }),
-        )
-        .buffer_unordered(OUTPUTS_MAX_CONCURRENCY)
-        .try_collect()
-        .await?;
+        let chunks: Vec<Vec<OutputResponse>> =
+            stream::iter(batches.into_iter().map(|batch| async move {
+                self.get_outputs_bulk(&batch, expected_values.is_some())
+                    .await
+            }))
+            .buffer_unordered(OUTPUTS_MAX_CONCURRENCY)
+            .try_collect()
+            .await?;
         let entries: Vec<OutputResponse> = chunks.into_iter().flatten().collect();
 
         // Coverage check (fail closed): every requested outpoint must be present in the response.
@@ -953,6 +1259,21 @@ impl OrdClient {
                         reason: "output-transaction-mismatch",
                     });
                 }
+                if let Some((scripts, network)) = expected_scripts {
+                    let script = scripts.get(outpoint).ok_or(OrdError::InvalidRequest)?;
+                    // Older compatible providers may omit address; validated chain tx bytes
+                    // still bind ownership. A provided address must match exactly.
+                    if let Some(address) = &entry.address {
+                        let actual = address
+                            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                            .map_err(|_| OrdError::invalid_response(BackendOperationV1::Outputs))?
+                            .require_network(network)
+                            .map_err(|_| OrdError::invalid_response(BackendOperationV1::Outputs))?;
+                        if actual.script_pubkey() != *script {
+                            return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
+                        }
+                    }
+                }
                 validate_sat_ranges(
                     outpoint,
                     entry.sat_ranges.as_deref(),
@@ -998,6 +1319,14 @@ impl OrdClient {
                     rare_sat_outpoints.insert(op, summary);
                 }
             }
+            if self.bounded_ancestry_assets
+                && inscription_ids
+                    .len()
+                    .checked_add(e.inscriptions.len())
+                    .is_none_or(|n| n > 128)
+            {
+                return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
+            }
             inscription_ids.extend(e.inscriptions.iter().cloned());
             let entry_balances = parse_runes_balances_value(&e.runes);
             if let Some(op) = outpoint {
@@ -1027,18 +1356,28 @@ impl OrdClient {
                 }
             }
         }
-        const RUNE_INFO_BATCH: usize = 8;
-        let mut rune_infos: std::collections::HashMap<String, RuneInfo> =
-            std::collections::HashMap::new();
-        let mut id_by_name: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for chunk in distinct_names.chunks(RUNE_INFO_BATCH) {
-            let info_futures = chunk.iter().map(|name| self.get_rune_info(name.as_str()));
-            for result in futures_util::future::join_all(info_futures).await {
-                let info = result?;
-                id_by_name.insert(info.spaced_rune.clone(), info.id.clone());
-                rune_infos.insert(info.id.clone(), info);
-            }
+        if self.bounded_ancestry_assets && distinct_names.len() > 128 {
+            return Err(OrdError::invalid_response(BackendOperationV1::RuneInfo));
+        }
+        // Both metadata families depend on outputs, not on each other. Keep each
+        // bounded and share the existing origin admission/cooldown budget.
+        let rune_fetch = stream::iter(
+            distinct_names
+                .into_iter()
+                .map(|name| async move { self.get_rune_info(&name).await }),
+        )
+        .buffer_unordered(4)
+        .try_collect::<Vec<_>>();
+        let (infos, inscriptions) = futures_util::future::try_join(
+            rune_fetch,
+            self.get_inscriptions_bounded_with_concurrency(&inscription_ids, 4),
+        )
+        .await?;
+        let mut rune_infos = HashMap::new();
+        let mut id_by_name = HashMap::new();
+        for info in infos {
+            id_by_name.insert(info.spaced_rune.clone(), info.id.clone());
+            rune_infos.insert(info.id.clone(), info);
         }
         // Some ord deployments key /outputs runes by unspaced name; bridge by
         // comparing names with spacers stripped when the direct match misses.
@@ -1065,15 +1404,33 @@ impl OrdClient {
             outpoint_runes.insert(op, resolved);
         }
 
-        // 3. Parallel per-inscription details (number/content_type/satpoint offset for display + shield).
-        const INS_BATCH: usize = 8;
-        let mut inscriptions = Vec::new();
-        for chunk in inscription_ids.chunks(INS_BATCH) {
-            let detail_futures = chunk
-                .iter()
-                .map(|id| self.get_inscription_details(id.as_str()));
-            for result in futures_util::future::join_all(detail_futures).await {
-                inscriptions.push(result?);
+        // Every detail must agree with the output snapshot used for protection.
+        let mut locations = HashMap::new();
+        for entry in &entries {
+            for id in &entry.inscriptions {
+                let op = entry
+                    .outpoint
+                    .as_deref()
+                    .and_then(|op| op.parse::<OutPoint>().ok())
+                    .ok_or_else(|| {
+                        OrdError::invalid_response(BackendOperationV1::InscriptionDetails)
+                    })?;
+                if locations.insert(id.as_str(), (op, entry.value)).is_some() {
+                    return Err(OrdError::invalid_response(
+                        BackendOperationV1::InscriptionDetails,
+                    ));
+                }
+            }
+        }
+        for inscription in &inscriptions {
+            let (op, value) = locations[inscription.id.as_str()];
+            if inscription.satpoint.outpoint != op
+                || value.is_some_and(|v| inscription.satpoint.offset >= v)
+                || inscription.value.zip(value).is_some_and(|(a, b)| a != b)
+            {
+                return Err(OrdError::invalid_response(
+                    BackendOperationV1::InscriptionDetails,
+                ));
             }
         }
 
@@ -1206,6 +1563,449 @@ mod tests {
     use crate::backend_error::{BackendFailureCategoryV1, BackendOperationV1};
     use futures_util::{StreamExt, TryStreamExt};
 
+    fn bulk_id(n: u32) -> String {
+        format!("{}i{n}", "11".repeat(32))
+    }
+    fn bulk_detail(n: u32) -> serde_json::Value {
+        serde_json::json!({"id": bulk_id(n), "number": n,
+            "satpoint": format!("{}:0:0", "22".repeat(32)), "value": 330})
+    }
+
+    #[tokio::test]
+    async fn bulk_inscriptions_chunks_and_preserves_explicit_selection_across_clones() {
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let probe = server
+            .mock("POST", "/inscriptions")
+            .match_body("[]")
+            .with_body("[]")
+            .expect(0)
+            .create_async()
+            .await;
+        let ids: Vec<_> = (0..33).map(bulk_id).collect();
+        let first = server
+            .mock("POST", "/inscriptions")
+            .match_body(serde_json::to_string(&ids[..32]).unwrap().as_str())
+            .with_body(
+                serde_json::to_string(&(0..32).rev().map(bulk_detail).collect::<Vec<_>>()).unwrap(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let last = server
+            .mock("POST", "/inscriptions")
+            .match_body(serde_json::to_string(&ids[32..]).unwrap().as_str())
+            .with_body(serde_json::to_string(&vec![bulk_detail(32)]).unwrap())
+            .expect(2)
+            .create_async()
+            .await;
+        let client = OrdClient::new(server.url()).with_bulk_inscriptions();
+        assert_eq!(
+            client.get_inscriptions_bounded(&ids).await.unwrap().len(),
+            33
+        );
+        client
+            .clone()
+            .get_inscriptions_bounded(&ids[32..])
+            .await
+            .unwrap();
+        probe.assert_async().await;
+        first.assert_async().await;
+        last.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_inscriptions_unknown_provider_never_probes_or_requires_bulk() {
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let post = server
+            .mock("POST", "/inscriptions")
+            .with_status(403)
+            .expect(0)
+            .create_async()
+            .await;
+        let get = server
+            .mock("GET", format!("/inscription/{}", bulk_id(0)).as_str())
+            .with_body(bulk_detail(0).to_string())
+            .expect(2)
+            .create_async()
+            .await;
+        let client = OrdClient::new(server.url());
+        for _ in 0..2 {
+            client
+                .get_inscriptions_bounded(&[bulk_id(0)])
+                .await
+                .unwrap();
+        }
+        post.assert_async().await;
+        get.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_inscriptions_errors_never_fall_back_or_retry() {
+        for status in [400, 401, 403, 404, 405, 429, 500, 501, 503] {
+            let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+            let post = server
+                .mock("POST", "/inscriptions")
+                .with_status(status)
+                .expect(1)
+                .create_async()
+                .await;
+            let get = server
+                .mock("GET", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            assert!(OrdClient::new(server.url())
+                .with_bulk_inscriptions()
+                .get_inscriptions_bounded(&[bulk_id(0)])
+                .await
+                .is_err());
+            post.assert_async().await;
+            get.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_inscriptions_rejects_bad_coverage_and_payloads() {
+        for body in [
+            "[]".to_owned(),
+            "null".to_owned(),
+            "invalid".to_owned(),
+            serde_json::json!([bulk_detail(1)]).to_string(),
+            serde_json::json!([bulk_detail(0), bulk_detail(0)]).to_string(),
+            " ".repeat(super::INSCRIPTIONS_RESPONSE_LIMIT + 1),
+        ] {
+            let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+            server
+                .mock("POST", "/inscriptions")
+                .match_body("[]")
+                .with_body("[]")
+                .create_async()
+                .await;
+            let bad = server
+                .mock("POST", "/inscriptions")
+                .match_body(serde_json::json!([bulk_id(0)]).to_string().as_str())
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let get = server
+                .mock("GET", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            assert!(OrdClient::new(server.url())
+                .with_bulk_inscriptions()
+                .get_inscriptions_bounded(&[bulk_id(0)])
+                .await
+                .is_err());
+            bad.assert_async().await;
+            get.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_inscriptions_data_404_is_not_capability_failure() {
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        server
+            .mock("POST", "/inscriptions")
+            .match_body("[]")
+            .with_body("[]")
+            .create_async()
+            .await;
+        let bad = server
+            .mock("POST", "/inscriptions")
+            .match_body(serde_json::json!([bulk_id(0)]).to_string().as_str())
+            .with_status(404)
+            .expect(1)
+            .create_async()
+            .await;
+        let get = server
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        assert!(OrdClient::new(server.url())
+            .with_bulk_inscriptions()
+            .get_inscriptions_bounded(&[bulk_id(0)])
+            .await
+            .is_err());
+        bad.assert_async().await;
+        get.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_inscriptions_resolver_binds_details_to_validated_outputs() {
+        for case in [
+            "valid",
+            "wrong-output",
+            "offset-outside",
+            "wrong-value",
+            "duplicate-output-id",
+        ] {
+            let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+            let op = format!("{}:0", "22".repeat(32));
+            let ids = if case == "duplicate-output-id" {
+                vec![bulk_id(0), bulk_id(0)]
+            } else {
+                vec![bulk_id(0)]
+            };
+            server
+                .mock("POST", "/outputs")
+                .with_body(
+                    serde_json::json!([{"indexed":true, "outpoint":op,
+                    "transaction":"22".repeat(32), "value":330, "sat_ranges":[[10,340]],
+                    "inscriptions":ids, "runes":{}}])
+                    .to_string(),
+                )
+                .create_async()
+                .await;
+            server
+                .mock("POST", "/inscriptions")
+                .match_body("[]")
+                .with_body("[]")
+                .create_async()
+                .await;
+            let mut detail = bulk_detail(0);
+            if case == "wrong-output" {
+                detail["satpoint"] = format!("{}:1:0", "22".repeat(32)).into();
+            }
+            if case == "offset-outside" {
+                detail["satpoint"] = format!("{}:0:330", "22".repeat(32)).into();
+            }
+            if case == "wrong-value" {
+                detail["value"] = 331.into();
+            }
+            server
+                .mock("POST", "/inscriptions")
+                .match_body(serde_json::json!([bulk_id(0)]).to_string().as_str())
+                .with_body(serde_json::json!([detail]).to_string())
+                .create_async()
+                .await;
+            let result = OrdClient::new(server.url())
+                .with_bulk_inscriptions()
+                .resolve_assets_for_utxos(&[(op, 330)])
+                .await;
+            if case == "valid" {
+                assert_eq!(result.unwrap().inscriptions.len(), 1);
+            } else {
+                assert!(result.is_err(), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_inscriptions_rejects_oversized_chunked_response() {
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let post = server
+            .mock("POST", "/inscriptions")
+            .match_body(serde_json::json!([bulk_id(0)]).to_string().as_str())
+            .with_chunked_body(|writer| {
+                writer.write_all(&vec![b' '; super::INSCRIPTIONS_RESPONSE_LIMIT + 1])
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let get = server
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        assert!(OrdClient::new(server.url())
+            .with_bulk_inscriptions()
+            .get_inscriptions_bounded(&[bulk_id(0)])
+            .await
+            .is_err());
+        post.assert_async().await;
+        get.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn owned_outputs_reconcile_provided_address_and_preserve_legacy_omission() {
+        use crate::{WalletBuilder, ZincMnemonic};
+        use bitcoin::{Address, Network};
+        let mnemonic = ZincMnemonic::parse("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
+        let wallet = WalletBuilder::from_mnemonic(Network::Regtest, &mnemonic)
+            .build()
+            .unwrap();
+        let address = wallet.peek_taproot_address(0);
+        let op = format!("{}:0", "22".repeat(32));
+        let scripts = [(op.clone(), address.script_pubkey())].into();
+        for case in [
+            "valid",
+            "absent",
+            "different",
+            "wrong-network",
+            "wrong-value",
+            "missing",
+            "duplicate",
+        ] {
+            let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+            let mut entry = serde_json::json!({"indexed":true,"outpoint":op,"transaction":"22".repeat(32),
+                "value":330,"sat_ranges":[[10,340]],"inscriptions":[],"runes":{},"address":address.to_string()});
+            if case == "absent" {
+                entry.as_object_mut().unwrap().remove("address");
+            }
+            if case == "different" {
+                entry["address"] = wallet.peek_taproot_address(1).to_string().into();
+            }
+            if case == "wrong-network" {
+                entry["address"] = Address::from_script(&address.script_pubkey(), Network::Bitcoin)
+                    .unwrap()
+                    .to_string()
+                    .into();
+            }
+            if case == "wrong-value" {
+                entry["value"] = 331.into();
+            }
+            let entries = match case {
+                "missing" => vec![],
+                "duplicate" => vec![entry.clone(), entry],
+                _ => vec![entry],
+            };
+            server
+                .mock("POST", "/outputs")
+                .with_body(serde_json::to_string(&entries).unwrap())
+                .create_async()
+                .await;
+            let result = OrdClient::new(server.url())
+                .resolve_assets_for_owned_utxos(&[(op.clone(), 330)], &scripts, Network::Regtest)
+                .await;
+            assert_eq!(result.is_ok(), matches!(case, "valid" | "absent"), "{case}");
+        }
+    }
+
+    // Real sockets prove both endpoint families dispatch before either completes.
+    // Each delayed handler fails if its sibling never arrives; no timing speedup is inferred.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_metadata_families_overlap_without_a_chunk_barrier() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{Arc, Condvar, Mutex},
+            time::{Duration, Instant},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let _pacing = crate::backend_pacing::test_scope::isolate(&url);
+        listener.set_nonblocking(true).unwrap();
+        let arrivals = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let shared = arrivals.clone();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut handlers = Vec::new();
+            while handlers.len() < 3 && Instant::now() < deadline {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                // Accepted sockets inherit O_NONBLOCK on macOS. The handlers
+                // use blocking reads with a deadline on every platform.
+                socket.set_nonblocking(false).unwrap();
+                let shared = shared.clone();
+                handlers.push(std::thread::spawn(move || {
+                    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut bytes = Vec::new(); let mut byte = [0u8;1];
+                    while !bytes.ends_with(b"\r\n\r\n") { socket.read_exact(&mut byte).unwrap(); bytes.push(byte[0]); }
+                    let request = String::from_utf8(bytes).unwrap();
+                    let body = if request.starts_with("POST /outputs ") {
+                        serde_json::json!([{"indexed":true,"outpoint":format!("{}:0","22".repeat(32)),
+                            "transaction":"22".repeat(32),"value":330,"sat_ranges":[[10,340]],
+                            "inscriptions":[bulk_id(0)],"runes":{"TEST":{"amount":1,"divisibility":0}}}]).to_string()
+                    } else {
+                        let (lock, wake) = &*shared;
+                        let mut count = lock.lock().unwrap(); *count += 1; wake.notify_all();
+                        let (count, _) = wake.wait_timeout_while(count, Duration::from_secs(2), |n| *n < 2).unwrap();
+                        if *count < 2 { socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(); return; }
+                        if request.starts_with("GET /rune/TEST ") { serde_json::json!({"id":"1:0","entry":{"spaced_rune":"TEST","divisibility":0}}).to_string() }
+                        else { assert!(request.starts_with(&format!("GET /inscription/{} ",bulk_id(0)))); bulk_detail(0).to_string() }
+                    };
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).unwrap();
+                }));
+            }
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+        });
+        let result = OrdClient::new(url)
+            .resolve_assets_for_utxos(&[(format!("{}:0", "22".repeat(32)), 330)])
+            .await;
+        server.join().unwrap();
+        assert_eq!(*arrivals.0.lock().unwrap(), 2);
+        let assets = result.unwrap();
+        assert_eq!(assets.inscriptions.len(), 1);
+        assert_eq!(
+            assets.outpoint_runes.values().next().unwrap()[0],
+            ("1:0".into(), 1)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_details_replenish_bounded_reads_and_keep_input_order() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{Arc, Condvar, Mutex},
+            time::{Duration, Instant},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let _pacing = crate::backend_pacing::test_scope::isolate(&url);
+        listener.set_nonblocking(true).unwrap();
+        // (active, maximum, fifth-started): the first request waits for the fifth.
+        // A chunk barrier or ordered buffer would fail instead of progressing.
+        let state = Arc::new((Mutex::new((0usize, 0usize, false)), Condvar::new()));
+        let shared = state.clone();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut handlers = Vec::new();
+            while handlers.len() < 5 && Instant::now() < deadline {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                // Match the blocking handler contract on macOS as well as Linux.
+                socket.set_nonblocking(false).unwrap();
+                let shared = shared.clone();
+                handlers.push(std::thread::spawn(move || {
+                    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut bytes = Vec::new(); let mut byte = [0u8;1];
+                    while !bytes.ends_with(b"\r\n\r\n") { socket.read_exact(&mut byte).unwrap(); bytes.push(byte[0]); }
+                    let request = String::from_utf8(bytes).unwrap();
+                    let n: u32 = request.split_whitespace().nth(1).unwrap().rsplit_once('i').unwrap().1.parse().unwrap();
+                    let (lock,wake) = &*shared;
+                    let mut counters = lock.lock().unwrap(); counters.0 += 1; counters.1 = counters.1.max(counters.0);
+                    if n==4 { counters.2=true; wake.notify_all(); }
+                    if n==0 {
+                        let (next,_) = wake.wait_timeout_while(counters,Duration::from_secs(2),|s| !s.2).unwrap();counters=next;
+                        if !counters.2 { counters.0-=1; socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(); return; }
+                    }
+                    let body = bulk_detail(n).to_string();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).unwrap();
+                    counters.0-=1;
+                }));
+            }
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+        });
+        let ids: Vec<String> = (0..5).map(bulk_id).collect();
+        let result = OrdClient::new(url)
+            .get_inscriptions_bounded_with_concurrency(&ids, 4)
+            .await;
+        server.join().unwrap();
+        let state = state.0.lock().unwrap();
+        assert!(state.2);
+        assert!(state.1 <= 4);
+        assert_eq!(
+            result
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+    }
+
     async fn try_collect_bounded<I, F, Fut, T, E>(
         items: I,
         max_concurrency: usize,
@@ -1271,7 +2071,7 @@ mod tests {
 
     #[tokio::test]
     async fn address_404_is_characterized_as_an_empty_asset_snapshot() {
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let mock = server
             .mock("GET", "/address/bc1ptest")
             .with_status(404)
@@ -1292,7 +2092,7 @@ mod tests {
 
     #[tokio::test]
     async fn ord_rate_limit_preserves_status_and_bounded_retry_after() {
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let mock = server
             .mock("GET", "/blockheight")
             .with_status(429)
@@ -1318,7 +2118,7 @@ mod tests {
 
     #[tokio::test]
     async fn ord_service_unavailable_is_not_retried_by_the_client() {
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let mock = server
             .mock("GET", "/blockheight")
             .with_status(503)
@@ -1341,7 +2141,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_blockheight_is_typed_invalid_response() {
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let mock = server
             .mock("GET", "/blockheight")
             .with_status(200)
@@ -1364,7 +2164,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_address_json_is_typed_invalid_response() {
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let mock = server
             .mock("GET", "/address/bc1ptest")
             .with_status(200)
@@ -1388,7 +2188,7 @@ mod tests {
     #[tokio::test]
     async fn incomplete_bulk_outputs_fail_closed() {
         let outpoint = "6fb976ab49dcec017f1e201e84395983204ae1a7c2abf7ced0a85d692e442799:0";
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let mock = server
             .mock("POST", "/outputs")
             .with_status(200)
@@ -1652,7 +2452,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn get_inscription_content_fetches_body_and_content_type() {
-        let mut server = mockito::Server::new_async().await;
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
         let _mock = server
             .mock("GET", "/content/abc123i0")
             .with_status(200)

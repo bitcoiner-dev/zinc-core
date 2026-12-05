@@ -10,6 +10,9 @@ targets = [
 all-features = true
 
 [advisories]
+# Keep in step with .cargo/audit.toml, which also lists advisories that
+# cargo-deny does not report for this workspace.
+ignore = []
 
 [licenses]
 allow = [

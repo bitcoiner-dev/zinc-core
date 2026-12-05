@@ -32,6 +32,70 @@ fn wallet() -> ZincWasmWallet {
     .expect("seed wallet")
 }
 
+#[wasm_bindgen_test]
+fn message_proof_wasm_contract_and_lock_revocation() {
+    let mut w = wallet();
+    let address = to_json(w.get_addresses().unwrap())["taproot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut req = serde_json::json!({ "version": 1, "scheme": "bip322-simple", "address": address,
+        "message": "UTF-8: 测试 😄", "encoding": "utf8", "format": "prefixed" });
+    let proof = w.sign_message_proof(&req.to_string()).unwrap();
+    let parsed = serde_json::from_value(req.clone()).unwrap();
+    zinc_core::message_signing::verify_simple(&parsed, bitcoin::Network::Regtest, &proof).unwrap();
+    req["format"] = serde_json::json!("bare-base64");
+    assert_eq!(
+        w.sign_message_proof(&req.to_string()).unwrap(),
+        proof.strip_prefix("smp").unwrap()
+    );
+    req["encoding"] = serde_json::json!("hex");
+    assert!(w.sign_message_proof(&req.to_string()).is_err());
+    req["encoding"] = serde_json::json!("utf8");
+    w.lock_private_material().unwrap();
+    assert!(w.sign_message_proof(&req.to_string()).is_err());
+}
+
+#[wasm_bindgen_test]
+fn message_proof_wasm_rejects_extra_options_versions_and_duplicate_fields() {
+    let w = wallet();
+    let address = to_json(w.get_addresses().unwrap())["taproot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let req = serde_json::json!({ "version": 1, "scheme": "bip322-simple", "address": address,
+        "message": "", "encoding": "utf8", "format": "prefixed" });
+    assert!(w.sign_message_proof(&req.to_string()).is_ok());
+    for (key, value) in [
+        ("version", serde_json::json!(2)),
+        ("isMessage", serde_json::json!(true)),
+        ("scheme", serde_json::json!("bip322-unknown")),
+        ("scheme", serde_json::json!("proof-of-funds")),
+        ("message", serde_json::json!("x".repeat(4097))),
+    ] {
+        let mut changed = req.clone();
+        changed[key] = value;
+        assert!(w.sign_message_proof(&changed.to_string()).is_err());
+    }
+    // Full is now a qualified domain, not an unknown-format refusal. Exercise
+    // the actual WASM boundary and verify the returned encoding in the full
+    // proof domain; malformed full fields must still fail closed.
+    let mut full = req.clone();
+    full["scheme"] = serde_json::json!("bip322-full");
+    let full_proof = w.sign_message_proof(&full.to_string()).unwrap();
+    assert!(full_proof.starts_with("ful"));
+    let parsed = serde_json::from_value(full.clone()).unwrap();
+    let facts =
+        zinc_core::message_signing::full::verify(&parsed, bitcoin::Network::Regtest, &full_proof)
+            .unwrap();
+    assert!(facts.selected_outputs.is_empty());
+    assert!(!facts.current_unspent_established);
+    full["txVersion"] = serde_json::json!(1);
+    assert!(w.sign_message_proof(&full.to_string()).is_err());
+    let duplicate = req.to_string().replacen('{', "{\"version\":1,", 1);
+    assert!(w.sign_message_proof(&duplicate).is_err());
+}
+
 // ---------------- crypto free functions ----------------
 
 #[wasm_bindgen_test]
@@ -291,4 +355,42 @@ fn payment_address_type_defaults_to_native_and_round_trips() {
     assert_eq!(w.get_payment_address_type(), "native");
     w.set_payment_address_type("nested").expect("set nested");
     assert_eq!(w.get_payment_address_type(), "nested");
+}
+
+#[wasm_bindgen_test]
+fn analysis_wasm_serializes_typed_findings_without_warning_text_authority() {
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
+        "../test-vectors/external-operation-plan-v1.json"
+    ))
+    .unwrap();
+    // Existing public non-secret vector; no new wallet material is introduced.
+    let w = ZincWasmWallet::new(
+        "bitcoin",
+        PHRASE,
+        Some("unified".into()),
+        None,
+        Some(0),
+        None,
+        None,
+    )
+    .unwrap();
+    let result: serde_json::Value = serde_json::from_str(
+        &w.analyze_psbt(vector["preparedPsbtBase64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let findings = result["findings"]
+        .as_array()
+        .expect("typed findings required");
+    assert!(findings
+        .iter()
+        .any(|f| f["code"] == "assets_unverified" && f["severity"] == "Warn"));
+    assert_eq!(result["assets_verified"], false);
+    assert!(findings
+        .iter()
+        .all(|f| f
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| ["code", "severity", "inputIndex"].contains(&key.as_str()))));
 }

@@ -36,15 +36,46 @@ pub const MAX_DISCOVERY_ACCOUNTS: u32 = 100;
 mod logging;
 
 // Core modules
+/// Backend-paginated Activity reads, separate from current-state sync.
+pub mod activity;
+mod ancestry;
 pub mod backend_error;
+pub mod backend_pacing;
 pub mod backend_receipt;
+mod bounded_review;
+pub use bounded_review::WalletBoundV1;
+pub mod activity_mempool;
 pub mod builder;
+pub mod cancellation;
+/// Authenticated provenance for clean pending CPFP outputs.
+pub mod cpfp;
 pub mod crypto;
+/// Current UTXO synchronization, separate from paginated Activity history.
+pub mod current_state;
+pub mod dapp_utxos;
+mod device_psbt_v2;
+#[cfg(any(target_arch = "wasm32", test))]
+mod discovery_activity_memo;
+/// Native, read-only Electrum notification ownership; never signing authority.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod electrum_notifications;
 pub mod error;
+pub mod external_batch;
+mod external_batch_transport;
+#[cfg(all(test, target_arch = "wasm32"))]
+mod external_batch_wasm_tests;
+#[cfg(test)]
+mod external_operation_tests;
+pub mod external_passes;
+#[cfg(test)]
+mod external_return_tests;
 /// Vendor-neutral capability negotiation for hardware and other external signers.
 pub mod external_signing;
+pub mod generic_offer;
 /// Transaction history models and wallet history helpers.
 pub mod history;
+/// Conservative session-only periodic refresh observations.
+pub mod idle_refresh;
 pub mod keys;
 /// Derivation-layout descriptions for multi-layout discovery.
 pub mod layout;
@@ -55,6 +86,7 @@ pub mod listing_nostr;
 /// Native Nostr relay publish/discovery transport for listing events.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod listing_relay;
+pub mod message_signing;
 /// Offer envelope models and deterministic offer hashing/signature helpers.
 pub mod offer;
 /// Offer acceptance safety checks and signing plan derivation.
@@ -68,8 +100,25 @@ pub mod offer_nostr;
 pub mod offer_relay;
 /// Ordinals data models, HTTP client, and protection analysis.
 pub mod ordinals;
+pub mod psbt_batch;
+mod public_account_keys;
+pub mod purchase;
+/// Restore-only group activity lookup, separate from every other chain read.
+pub mod restore_batch;
+mod review_authority;
+pub mod review_facts;
+pub mod sale;
+pub mod sale_package;
+mod sale_script;
 /// Signed pairing + sign-intent protocol primitives.
 pub mod sign_intent;
+pub mod signature_authorization;
+mod startup_diagnostics;
+pub mod sync_pair;
+#[cfg(any(target_arch = "wasm32", test))]
+mod sync_read_cancellation;
+mod wallet_watch_scope;
+pub mod work_admission;
 
 // Re-exports for convenience
 pub use backend_error::{
@@ -91,21 +140,24 @@ pub use builder::{
     InscriptionTransferConstructionSnapshot, InscriptionTransferFeeInputFact,
     InscriptionTransferInputFact, InscriptionTransferIntentDetails,
     InscriptionTransferIntentRequest, PaymentAddressType, ProfileMode, RuneTransferIntent,
-    RuneTransferResult, ScanPolicy, Seed64, SignOptions, SmartSendWithSalvageIntentDetails,
-    SmartSendWithSalvageIntentRequest, SyncRequestType, SyncSleeper, WalletBuilder, WalletKind,
-    ZincBalance, ZincPersistence, ZincSyncRequest, ZincWallet, ABSURD_FEE_RATE_SAT_VB,
-    ABSURD_FEE_SATS, MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
+    RuneTransferResult, ScanPolicy, Seed64, SignOptions, SigningAddressConstraintV1,
+    SmartSendWithSalvageIntentDetails, SmartSendWithSalvageIntentRequest, SyncRequestType,
+    SyncSleeper, WalletBuilder, WalletKind, ZincBalance, ZincPersistence, ZincSyncRequest,
+    ZincWallet, ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS, MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
 };
 pub use error::{ZincError, ZincResult};
+pub use external_passes::ExternalSigningDevicePassV1;
 pub use external_signing::{
     check_external_signer_compatibility_v2, classify_external_signing_output,
     derive_external_signing_plan_v2, derive_external_signing_requirements_v2,
     CapabilityRejectionCodeV2, CapabilityRejectionV2, ExternalSignerCapabilitiesV2,
     ExternalSignerCompatibilityV2, ExternalSignerInputPolicyV2, ExternalSignerLimitsV1,
-    ExternalSigningDerivationV1, ExternalSigningInputRequirementV2, ExternalSigningInputTypeV1,
-    ExternalSigningOutputTypeV1, ExternalSigningPlanInputV2, ExternalSigningPlanOutputV1,
-    ExternalSigningPlanV2, ExternalSigningRequirementsV2, PrepareExternalSigningErrorV2,
-    PreparedExternalSigningRequestV2, RequirementsDerivationError, EXTERNAL_SIGNING_SCHEMA_V2,
+    ExternalSigningDerivationV1, ExternalSigningDomainV1, ExternalSigningInputRequirementV2,
+    ExternalSigningInputTypeV1, ExternalSigningKeyTweakV1, ExternalSigningOperationPlanV1,
+    ExternalSigningOperationV1, ExternalSigningOutputTypeV1, ExternalSigningPlanInputV2,
+    ExternalSigningPlanOutputV1, ExternalSigningPlanV2, ExternalSigningRequirementsV2,
+    PrepareExternalSigningErrorV2, PreparedExternalSigningRequestV2, RequirementsDerivationError,
+    EXTERNAL_SIGNING_SCHEMA_V2,
 };
 pub use history::{TransactionPage, TxItem, MAX_TRANSACTION_PAGE_SIZE};
 pub use keys::{taproot_descriptors, DescriptorPair, ZincMnemonic};
@@ -126,7 +178,7 @@ pub use listing_relay::{
 };
 pub use offer::OfferEnvelopeV1;
 pub use offer_accept::{prepare_offer_acceptance, OfferAcceptancePlanV1};
-pub use offer_create::{CreateOfferRequest, OfferCreateResultV1};
+pub use offer_create::{CreateOfferRequest, OfferBuildResultV1, OfferCreateResultV1};
 pub use offer_nostr::{NostrOfferEvent, OFFER_EVENT_KIND};
 #[cfg(not(target_arch = "wasm32"))]
 pub use offer_relay::{NostrRelayClient, RelayPublishResult, RelayQueryOptions};
@@ -542,7 +594,7 @@ async fn fetch_addr_stats(
     let mut balance = 0u64;
     let mut has_history = false;
 
-    if let Ok(resp) = client.get(&url).send().await {
+    if let Ok(resp) = backend_pacing::send_background(client.get(&url)).await {
         if let Ok(json) = resp.json::<serde_json::Value>().await {
             let chain_stats = &json["chain_stats"];
             let mempool_stats = &json["mempool_stats"];
@@ -568,11 +620,12 @@ async fn fetch_addr_stats(
     // 2. Get Inscriptions from Ord
     let mut inscriptions = Vec::new();
     let ord_addr_url = format!("{ord_url}/address/{address}");
-    if let Ok(resp) = client
-        .get(&ord_addr_url)
-        .header("Accept", "application/json")
-        .send()
-        .await
+    if let Ok(resp) = backend_pacing::send_background(
+        client
+            .get(&ord_addr_url)
+            .header("Accept", "application/json"),
+    )
+    .await
     {
         if let Ok(json) = resp.json::<serde_json::Value>().await {
             // Handle different JSON structures: { "inscriptions": [...] } or direct array [...]
@@ -668,8 +721,10 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AccountDiscoveryProbeError {
     Deadline,
+    #[cfg(target_arch = "wasm32")]
+    RetiredScope,
     /// Retained for pure helper tests that do not construct a transport error.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     Backend,
     #[cfg(target_arch = "wasm32")]
     BackendFailure(BackendFailureV1),
@@ -695,7 +750,7 @@ async fn probe_esplora_address_activity(
     let request_timeout_ms = remaining_ms
         .min(f64::from(ACCOUNT_DISCOVERY_ADDRESS_REQUEST_TIMEOUT_MS))
         .ceil() as u32;
-    let request = client.get(&url).send();
+    let request = backend_pacing::send_background(client.get(&url));
     let timeout = gloo_timers::future::TimeoutFuture::new(request_timeout_ms.max(1));
     futures_util::pin_mut!(request);
     futures_util::pin_mut!(timeout);
@@ -835,21 +890,21 @@ struct AccountDiscoveryTracker {
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl AccountDiscoveryTracker {
-    fn record_probe(&mut self, account_index: u32, active: bool) -> Option<u32> {
+    fn record_probe(&mut self, account_index: u32, active: bool) -> u32 {
         self.scanned_accounts = self.scanned_accounts.saturating_add(1);
         if active {
-            let previous = self.discovered_count();
             self.max_active_index = Some(
                 self.max_active_index
                     .map_or(account_index, |current| current.max(account_index)),
             );
             self.current_gap = 0;
-            let next = self.discovered_count();
-            return (next > previous).then_some(next);
+        } else {
+            self.current_gap = self.current_gap.saturating_add(1);
         }
-
-        self.current_gap = self.current_gap.saturating_add(1);
-        None
+        // A completed empty probe is progress too. Consumers use the callback
+        // as an inactivity heartbeat while scanning the trailing unused gap;
+        // only the discovered count controls which accounts may be published.
+        self.discovered_count()
     }
 
     fn discovered_count(&self) -> u32 {
@@ -897,6 +952,7 @@ struct AccountDiscoveryResponseV1 {
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy)]
 enum ImportDiscoveryBranch {
+    Both,
     Taproot,
     Payment,
 }
@@ -1378,25 +1434,145 @@ enum WalletMaterial {
     Hardware { fingerprint: [u8; 4] },
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+/// Memory-only, backend-owned evidence for one restore discovery job.
+/// No balances, payloads, getters or externally writable evidence are exposed.
+pub struct ZincWasmImportProbeScope {
+    memo: Rc<RefCell<discovery_activity_memo::DiscoveryActivityMemo>>,
+}
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl ZincWasmImportProbeScope {
+    /// Fork a handle for one consuming async discovery call.
+    pub fn fork(&self) -> ZincWasmImportProbeScope {
+        Self {
+            memo: self.memo.clone(),
+        }
+    }
+    /// Retire every fork on cancellation, context transition or job completion.
+    pub fn retire(&self) {
+        self.memo.borrow_mut().retire();
+    }
+}
+
 #[wasm_bindgen]
 /// WASM-safe stateful wallet handle wrapping the core `ZincWallet`.
 pub struct ZincWasmWallet {
     inner: Rc<RefCell<ZincWallet>>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    sync_reads: sync_read_cancellation::SyncReadCancellation,
     material: WalletMaterial,
     state: Cell<WalletState>,
     vitality: u32,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VerifiedCleanCpfpAnchorTransport {
-    outpoint: String,
-    value: u64,
-    sat_ranges: Vec<(u64, u64)>,
+// Release a sync latch on every exit, including cancellation before apply.
+// A retired operation must never clear a newer account generation's latch.
+#[cfg(any(target_arch = "wasm32", test))]
+struct SyncLatchGuard {
+    inner: Rc<RefCell<ZincWallet>>,
+    generation: u64,
+}
+#[cfg(any(target_arch = "wasm32", test))]
+impl Drop for SyncLatchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut wallet) = self.inner.try_borrow_mut() {
+            if wallet.account_generation() == self.generation {
+                wallet.is_syncing = false;
+            }
+        }
+    }
 }
 
 #[wasm_bindgen]
 impl ZincWasmWallet {
+    /// Probe only an eligible periodic display refresh; uncertainty requires the existing full path.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = probeIdleRefresh)]
+    pub fn probe_idle_refresh_for_host(
+        &self,
+        esplora_url: String,
+        ord_url: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let capture = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy preparing idle refresh"))?
+            .capture_idle_refresh(&esplora_url, &ord_url);
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let Some(capture) = capture else {
+                return Ok(JsValue::FALSE);
+            };
+            let observed = match reads.run(capture.fetch()).await {
+                Ok(observed) => observed,
+                Err(_) => return Ok(JsValue::FALSE),
+            };
+            let unchanged = inner
+                .try_borrow_mut()
+                .map(|mut wallet| wallet.apply_idle_refresh_observation(observed))
+                .unwrap_or(false);
+            Ok(JsValue::from_bool(unchanged))
+        }))
+    }
+
+    /// Read-only account-scoped mempool hint; null requires the normal fresh path.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = probeActivityMempool)]
+    pub fn probe_activity_mempool_for_host(
+        &self,
+        esplora_url: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let capture = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy preparing mempool read"))?
+            .capture_activity_mempool(&esplora_url);
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let Some(capture) = capture else {
+                return Ok(JsValue::NULL);
+            };
+            let observed = match reads.run_display(capture.fetch()).await {
+                Ok(value) => value,
+                Err(_) => return Ok(JsValue::NULL),
+            };
+            let txids = inner
+                .try_borrow()
+                .ok()
+                .and_then(|wallet| wallet.activity_mempool_result(observed));
+            serde_wasm_bindgen::to_value(&txids)
+                .map_err(|_| JsValue::from_str("Invalid mempool hint"))
+        }))
+    }
+
+    /// Finalize a private pre-sync candidate only after sealed successful base and Ord applies.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = finishIdleRefresh)]
+    pub fn finish_idle_refresh_for_host(&self) -> Result<bool, JsValue> {
+        self.check_vitality()?;
+        self.inner
+            .try_borrow_mut()
+            .map(|mut wallet| wallet.finish_idle_refresh())
+            .map_err(|_| JsValue::from_str("Wallet busy finishing idle refresh"))
+    }
+
+    /// Retire periodic optimization evidence, without changing data or signing authority.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = clearIdleRefresh)]
+    pub fn clear_idle_refresh_for_host(&self) -> Result<(), JsValue> {
+        self.check_vitality()?;
+        self.inner
+            .try_borrow_mut()
+            .map(|mut wallet| wallet.clear_idle_refresh())
+            .map_err(|_| JsValue::from_str("Wallet busy clearing idle refresh"))
+    }
+
     /// Snapshot the chain generation before a trusted asynchronous transaction build.
     #[wasm_bindgen(js_name = chainStateGeneration)]
     pub fn chain_state_generation_for_host(&self) -> Result<String, JsValue> {
@@ -1409,36 +1585,38 @@ impl ZincWasmWallet {
             })
     }
 
-    /// Apply Singularity's clean-anchor proof before minting a CPFP signing intent.
-    #[wasm_bindgen(js_name = applyVerifiedCleanCpfpAnchor)]
-    pub fn apply_verified_clean_cpfp_anchor_for_host(
+    /// Refresh a pending anchor through Core. Unknown outputs require a clean
+    /// ancestry proof; already-classified protected outputs stay protected.
+    #[wasm_bindgen(js_name = refreshCpfpAnchor)]
+    pub async fn refresh_cpfp_anchor_for_host(
         &self,
-        proof: JsValue,
+        outpoint: String,
         expected_chain_generation: String,
+        ord_url: String,
+        esplora_url: String,
     ) -> Result<(), JsValue> {
         self.check_vitality()?;
-        let proof: VerifiedCleanCpfpAnchorTransport = serde_wasm_bindgen::from_value(proof)
-            .map_err(|_| JsValue::from_str("Invalid CPFP anchor proof"))?;
-        let outpoint = proof
-            .outpoint
+        let outpoint = outpoint
             .parse()
-            .map_err(|_| JsValue::from_str("Invalid CPFP anchor outpoint"))?;
-        let expected_chain_generation = expected_chain_generation
+            .map_err(|_| JsValue::from_str("cpfp.anchor_provenance_unavailable"))?;
+        let generation = expected_chain_generation
             .parse::<u64>()
-            .map_err(|_| JsValue::from_str("Invalid CPFP chain generation"))?;
+            .map_err(|_| JsValue::from_str("cpfp.anchor_stale"))?;
+        let capture = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (CPFP capture)"))?
+            .capture_cpfp_anchor(outpoint, generation)
+            .map_err(|error| JsValue::from_str(&error))?;
+        let proof = capture
+            .resolve(&ord_url, &esplora_url)
+            .await
+            .map_err(|error| JsValue::from_str(&error))?;
+        self.check_vitality()?;
         self.inner
             .try_borrow_mut()
-            .map_err(|error| {
-                JsValue::from_str(&format!(
-                    "Wallet busy (applyVerifiedCleanCpfpAnchor): {error}"
-                ))
-            })?
-            .apply_verified_clean_cpfp_anchor(
-                outpoint,
-                proof.value,
-                &proof.sat_ranges,
-                expected_chain_generation,
-            )
+            .map_err(|_| JsValue::from_str("Wallet busy (CPFP apply)"))?
+            .apply_verified_cpfp_anchor(proof)
             .map_err(|error| JsValue::from_str(&error))
     }
 
@@ -1455,6 +1633,8 @@ impl ZincWasmWallet {
             })?;
             inner.lock_private_material();
         }
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.sync_reads.cancel();
         zeroize::Zeroize::zeroize(&mut self.material);
         self.vitality = 0;
         Ok(())
@@ -1533,6 +1713,7 @@ impl ZincWasmWallet {
         payment_internal_desc: Option<String>,
         account_index: u32,
         persistence_json: Option<String>,
+        derivation_mode: Option<String>,
     ) -> Result<ZincWasmWallet, JsValue> {
         let network_enum = match network {
             "mainnet" | "bitcoin" => Network::Bitcoin,
@@ -1559,7 +1740,10 @@ impl ZincWasmWallet {
             None
         };
 
-        let mut builder = WalletBuilder::new(network_enum).with_account_index(account_index);
+        let derivation_mode = Self::parse_derivation_mode_label(derivation_mode.as_deref())?;
+        let mut builder = WalletBuilder::from_watch_only(network_enum)
+            .with_account_index(account_index)
+            .with_derivation_mode(derivation_mode);
 
         if let Some(p) = persistence {
             builder = builder.persistence(p);
@@ -1584,17 +1768,20 @@ impl ZincWasmWallet {
             payment_external_desc
         );
 
+        let scheme = wallet.scheme;
         Ok(ZincWasmWallet {
             inner: std::rc::Rc::new(std::cell::RefCell::new(wallet)),
             material: WalletMaterial::Hardware { fingerprint },
             state: std::cell::Cell::new(WalletState {
                 network: network_enum,
-                scheme: AddressScheme::Dual,
-                derivation_mode: DerivationMode::Account,
+                scheme,
+                derivation_mode,
                 payment_address_type: PaymentAddressType::NativeSegwit,
                 account_index,
             }),
             vitality: VITALITY_MAGIC,
+            #[cfg(any(target_arch = "wasm32", test))]
+            sync_reads: Default::default(),
         })
     }
 
@@ -1707,6 +1894,8 @@ impl ZincWasmWallet {
                 account_index: active_index,
             }),
             vitality: VITALITY_MAGIC,
+            #[cfg(any(target_arch = "wasm32", test))]
+            sync_reads: Default::default(),
         })
     }
 
@@ -1755,6 +1944,8 @@ impl ZincWasmWallet {
                 account_index: active_index,
             }),
             vitality: VITALITY_MAGIC,
+            #[cfg(any(target_arch = "wasm32", test))]
+            sync_reads: Default::default(),
         })
     }
 
@@ -1789,6 +1980,8 @@ impl ZincWasmWallet {
                 account_index: active_index,
             }),
             vitality: VITALITY_MAGIC,
+            #[cfg(any(target_arch = "wasm32", test))]
+            sync_reads: Default::default(),
         })
     }
 
@@ -1822,6 +2015,8 @@ impl ZincWasmWallet {
                 next_wallet.account_generation = inner.account_generation().wrapping_add(1);
                 *inner = next_wallet;
                 self.state.set(next_state);
+                #[cfg(any(target_arch = "wasm32", test))]
+                self.sync_reads.cancel();
                 Ok(())
             }
             Err(e) => Err(JsValue::from_str(&format!(
@@ -1935,6 +2130,75 @@ impl ZincWasmWallet {
         self.replace_wallet(next_wallet, next_state, "set_active_account")
     }
 
+    /// Restore an account's public snapshot using this handle's already-unlocked
+    /// seed owner. No secret material crosses the WASM boundary. The builder
+    /// checks descriptor identity and filters current-output snapshots by their
+    /// network/descriptors; restored data never restores chain/Ord authority.
+    /// Construction completes before replacement, so malformed snapshots leave
+    /// the source account intact. Replacement retires the old read generation.
+    /// Returns whether the target's descriptor-bound current state was restored.
+    pub fn set_active_account_with_persistence(
+        &self,
+        account_index: u32,
+        persistence_json: Option<String>,
+    ) -> Result<bool, JsValue> {
+        self.check_vitality()?;
+        let state = self.state_snapshot();
+        let WalletMaterial::MnemonicPhrase(phrase) = &self.material else {
+            return Err(JsValue::from_str(
+                "Account snapshot restore requires an unlocked seed wallet",
+            ));
+        };
+        if state.account_index == account_index {
+            return self
+                .inner
+                .try_borrow()
+                .map(|inner| inner.current_state.is_some())
+                .map_err(|e| JsValue::from_str(&format!("Wallet busy (account restore): {e}")));
+        }
+        let next_state = WalletState {
+            account_index,
+            ..state
+        };
+        if let Some(json) = persistence_json.as_deref() {
+            let snapshot: builder::ZincPersistence = serde_json::from_str(json)
+                .map_err(|_| JsValue::from_str("Invalid account snapshot"))?;
+            if snapshot
+                .taproot
+                .as_ref()
+                .and_then(|s| s.network)
+                .is_some_and(|n| n != next_state.network)
+                || snapshot
+                    .payment
+                    .as_ref()
+                    .and_then(|s| s.network)
+                    .is_some_and(|n| n != next_state.network)
+            {
+                return Err(JsValue::from_str("Account snapshot network mismatch"));
+            }
+        }
+        let next_wallet = Self::build_seed_wallet(
+            next_state.network,
+            phrase,
+            next_state.scheme,
+            next_state.derivation_mode,
+            next_state.payment_address_type,
+            next_state.account_index,
+            persistence_json.as_deref(),
+        )?;
+        if next_wallet.vault_wallet.network() != next_state.network
+            || next_wallet
+                .payment_wallet
+                .as_ref()
+                .is_some_and(|w| w.network() != next_state.network)
+        {
+            return Err(JsValue::from_str("Account snapshot network mismatch"));
+        }
+        let restored = next_wallet.current_state.is_some();
+        self.replace_wallet(next_wallet, next_state, "account restore")?;
+        Ok(restored)
+    }
+
     /// Change the network on the fly.
     pub fn set_network(&self, network_str: &str) -> Result<(), JsValue> {
         self.check_vitality()?;
@@ -2032,6 +2296,20 @@ impl ZincWasmWallet {
         let accounts = inner.get_accounts(count);
         Ok(serde_wasm_bindgen::to_value(&accounts)?)
     }
+    #[wasm_bindgen(js_name = getAccountRange)]
+    /// Bounded local identity derivation, independent of network discovery.
+    pub fn get_account_range(&self, start: u32, count: u32) -> Result<JsValue, JsValue> {
+        self.check_vitality()?;
+        let inner = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (getAccountRange)"))?;
+        let accounts = inner
+            .get_account_range(start, count)
+            .map_err(|error| JsValue::from_str(&error))?;
+        serde_wasm_bindgen::to_value(&accounts).map_err(Into::into)
+    }
+
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = probeHardwareAccounts)]
     /// High-performance parallel probing of hardware account ranges.
@@ -2191,6 +2469,20 @@ impl ZincWasmWallet {
 
     /// List all wallet UTXOs across keychains, annotated with inscription/rune info and an estimate
     /// of salvageable cardinal sats (for the Sparrow full-screen coin-control view).
+    #[wasm_bindgen(js_name = getDappUtxos)]
+    pub fn get_dapp_utxos(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::dapp_utxos::DappUtxoRequestV1::from_json(request_json)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let page = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("utxos.unavailable"))?
+            .dapp_cardinal_utxos(&request)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        serde_json::to_string(&page).map_err(|_| JsValue::from_str("utxos.unavailable"))
+    }
+
     #[wasm_bindgen(js_name = getUtxos)]
     pub fn get_utxos(&self) -> Result<JsValue, JsValue> {
         self.check_vitality()?;
@@ -2199,6 +2491,23 @@ impl ZincWasmWallet {
                 .map_err(|e| JsValue::from_str(&format!("Failed to serialize utxos: {e}"))),
             Err(e) => Err(JsValue::from_str(&format!("Wallet busy (get_utxos): {e}"))),
         }
+    }
+
+    /// Bounded read-only ownership queries against the active account index.
+    #[wasm_bindgen(js_name = getIndexedAddressOwnership)]
+    pub fn get_indexed_address_ownership(&self, addresses: JsValue) -> Result<JsValue, JsValue> {
+        self.check_vitality()?;
+        let addresses: Vec<String> = serde_wasm_bindgen::from_value(addresses)
+            .map_err(|_| JsValue::from_str("Invalid ownership address batch"))?;
+        let inner = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (get_indexed_address_ownership)"))?;
+        let owned = inner
+            .indexed_address_ownership(&addresses)
+            .map_err(|error| JsValue::from_str(&error))?;
+        serde_wasm_bindgen::to_value(&owned)
+            .map_err(|_| JsValue::from_str("Failed to serialize address ownership"))
     }
 
     /// Return address-level candidates for dApp payment/ordinals role selection.
@@ -2240,7 +2549,13 @@ impl ZincWasmWallet {
     pub fn get_rune_balances(&self) -> Result<JsValue, JsValue> {
         self.check_vitality()?;
         match self.inner.try_borrow() {
-            Ok(inner) => serde_wasm_bindgen::to_value(inner.rune_balances())
+            Ok(inner) => inner
+                .rune_balances_for_display()
+                .serialize(
+                    &serde_wasm_bindgen::Serializer::new()
+                        .serialize_maps_as_objects(true)
+                        .serialize_missing_as_null(true),
+                )
                 .map_err(|e| JsValue::from_str(&format!("Failed to serialize rune balances: {e}"))),
             Err(e) => Err(JsValue::from_str(&format!(
                 "Wallet busy (get_rune_balances): {e}"
@@ -2392,6 +2707,41 @@ impl ZincWasmWallet {
         }
     }
 
+    /// Fetch a backend-paginated Activity page without a full wallet scan.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = fetchTransactionPage)]
+    pub fn fetch_transaction_page(
+        &self,
+        esplora_url: String,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let pager = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .prepare_activity_page(&esplora_url, cursor.as_deref())
+            .map_err(|e| JsValue::from_str(&e))?;
+        let inner = self.inner.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let client = crate::builder::configured_esplora_client(&esplora_url)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            let (pager, mut page) = pager
+                .fetch(&client, limit)
+                .await
+                .map_err(|e| JsValue::from_str(&e))?;
+            let mut wallet = inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?;
+            wallet
+                .retain_activity_page(pager, &page)
+                .map_err(|e| JsValue::from_str(&e))?;
+            wallet.annotate_activity_page(&mut page);
+            serde_wasm_bindgen::to_value(&page).map_err(|e| JsValue::from_str(&e.to_string()))
+        }))
+    }
+
     /// Return first receive addresses/public keys for taproot/payment roles.
     ///
     /// In unified mode, `payment*` mirrors the same taproot branch.
@@ -2459,13 +2809,32 @@ impl ZincWasmWallet {
     }
 
     /// Retire an in-flight sync generation after the shell cancels or times out.
-    /// The network future may still resolve, but its apply step will fail stale.
+    /// Abort the owned network read as well as fencing its apply step. Already
+    /// dispatched server work cannot be recalled; no later queued read proceeds.
+    /// Shells enable this for profiles that never rotate addresses (Zinc-created
+    /// seeds and named single-address providers). See the Core method.
+    #[wasm_bindgen(js_name = setPrimaryAddressScope)]
+    pub fn set_primary_address_scope(&self, enabled: bool) -> Result<(), JsValue> {
+        self.check_vitality()?;
+        match self.inner.try_borrow_mut() {
+            Ok(mut inner) => {
+                inner.set_primary_address_scope(enabled);
+                Ok(())
+            }
+            Err(error) => Err(JsValue::from_str(&format!(
+                "Wallet busy (set_primary_address_scope): {error}"
+            ))),
+        }
+    }
+
     #[wasm_bindgen(js_name = retireSyncGeneration)]
     pub fn retire_sync_generation(&self) -> Result<(), JsValue> {
         self.check_vitality()?;
         match self.inner.try_borrow_mut() {
             Ok(mut inner) => {
                 inner.retire_inflight_sync();
+                #[cfg(any(target_arch = "wasm32", test))]
+                self.sync_reads.cancel();
                 Ok(())
             }
             Err(error) => Err(JsValue::from_str(&format!(
@@ -2476,13 +2845,25 @@ impl ZincWasmWallet {
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = sync)]
-    pub fn sync(&self, esplora_url: String) -> Result<js_sys::Promise, JsValue> {
+    pub fn sync(
+        &self,
+        esplora_url: String,
+        batch_outspends: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
         self.check_vitality()?;
-        use crate::builder::{configured_esplora_client, SyncRequestType};
-        use bdk_esplora::EsploraAsyncExt;
+        use crate::builder::configured_esplora_client;
 
+        let batch_outspends = batch_outspends.unwrap_or_else(|| {
+            esplora_url.trim_end_matches('/') == "https://esplora.zincwallet.app"
+        });
         let inner_rc = self.inner.clone();
+        let sync_reads = self.sync_reads.clone();
         let network = self.state_snapshot().network;
+        let requested_generation = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy preparing sync"))?
+            .account_generation();
 
         Ok(wasm_bindgen_futures::future_to_promise(async move {
             zinc_log_debug!(
@@ -2495,6 +2876,9 @@ impl ZincWasmWallet {
             let (sync_req, sync_generation, last_complete_tip, total_keychains) = {
                 match inner_rc.try_borrow_mut() {
                     Ok(mut inner) => {
+                        if inner.account_generation() != requested_generation {
+                            return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                        }
                         if !inner.try_begin_sync(js_sys::Date::now()) {
                             zinc_log_debug!(target: LOG_TARGET_WASM, "Sync already in progress, skipping.");
                             return Err(JsValue::from_str("Wallet Busy: Sync already in progress"));
@@ -2522,6 +2906,10 @@ impl ZincWasmWallet {
                 }
             };
 
+            let _sync_latch = SyncLatchGuard {
+                inner: inner_rc.clone(),
+                generation: sync_generation,
+            };
             let client = match configured_esplora_client(&esplora_url) {
                 Ok(c) => c,
                 Err(e) => {
@@ -2549,33 +2937,35 @@ impl ZincWasmWallet {
                 }
             };
 
-            // 2. Fetch (NO LOCK HELD)
-            let vault_update_res: Result<bdk_wallet::Update, BackendFailureV1> = match sync_req
-                .taproot
-            {
-                SyncRequestType::Full(req) => {
-                    zinc_log_info!(target: LOG_TARGET_WASM, "starting taproot full scan");
-                    client
-                        .full_scan(req, 20, 5)
-                        .await
-                        .map(|u| u.into())
-                        .map_err(|e| {
-                            zinc_log_debug!(target: LOG_TARGET_WASM, "Vault full scan failed: {:?}", e);
-                            BackendFailureV1::from_esplora(&e, BackendOperationV1::Sync)
-                        })
-                }
-                SyncRequestType::Incremental(req) => {
-                    zinc_log_info!(target: LOG_TARGET_WASM, "starting taproot incremental sync");
-                    client.sync(req, 1).await.map(|u| u.into()).map_err(|e| {
-                        zinc_log_debug!(target: LOG_TARGET_WASM, "Vault sync failed: {:?}", e);
-                        BackendFailureV1::from_esplora(&e, BackendOperationV1::Sync)
-                    })
-                }
-            };
-
-            let vault_update = match vault_update_res {
-                Ok(u) => u,
-                Err(e) => {
+            // The roles are independent reads. One cancellation owner covers
+            // the joined pair; neither update is published before both succeed.
+            let payment = sync_req.payment.map(|request| {
+                crate::current_state::fetch_esplora_with_policy(
+                    &client,
+                    request,
+                    &sync_req.active_scripts,
+                    20,
+                    5,
+                    batch_outspends,
+                )
+            });
+            let pair = sync_reads
+                .run(crate::sync_pair::fetch(
+                    crate::current_state::fetch_esplora_with_policy(
+                        &client,
+                        sync_req.taproot,
+                        &sync_req.active_scripts,
+                        20,
+                        5,
+                        batch_outspends,
+                    ),
+                    payment,
+                ))
+                .await
+                .map_err(|_| JsValue::from_str(SYNC_STALE_ERROR))?;
+            let (vault_update, payment_update) = match pair {
+                Ok(updates) => updates,
+                Err((error, completed)) => {
                     ZincWasmWallet::clear_syncing_if_generation_matches(&inner_rc, sync_generation);
                     if let Some(stale) = ZincWasmWallet::generation_mismatch_error(
                         &inner_rc,
@@ -2585,67 +2975,13 @@ impl ZincWasmWallet {
                         return Err(stale);
                     }
                     return Err(backend_scan_failure_to_js(
-                        e,
+                        error.backend_failure(),
                         last_complete_tip,
                         sync_generation,
-                        0,
+                        completed,
                         total_keychains,
                     ));
                 }
-            };
-
-            let payment_update: Option<bdk_wallet::Update> = if let Some(req_type) =
-                sync_req.payment
-            {
-                let update_res: Result<bdk_wallet::Update, BackendFailureV1> = match req_type {
-                    SyncRequestType::Full(req) => {
-                        zinc_log_info!(target: LOG_TARGET_WASM, "starting payment full scan");
-                        client
-                                .full_scan(req, 20, 5)
-                                .await
-                                .map(|u| u.into())
-                                .map_err(|e| {
-                                    zinc_log_debug!(target: LOG_TARGET_WASM, "Payment full scan failed: {:?}", e);
-                                    BackendFailureV1::from_esplora(&e, BackendOperationV1::Sync)
-                                })
-                    }
-                    SyncRequestType::Incremental(req) => {
-                        zinc_log_info!(
-                            target: LOG_TARGET_WASM,
-                            "starting payment incremental sync"
-                        );
-                        client.sync(req, 1).await.map(|u| u.into()).map_err(|e| {
-                                zinc_log_debug!(target: LOG_TARGET_WASM, "Payment sync failed: {:?}", e);
-                                BackendFailureV1::from_esplora(&e, BackendOperationV1::Sync)
-                            })
-                    }
-                };
-
-                match update_res {
-                    Ok(u) => Some(u),
-                    Err(e) => {
-                        ZincWasmWallet::clear_syncing_if_generation_matches(
-                            &inner_rc,
-                            sync_generation,
-                        );
-                        if let Some(stale) = ZincWasmWallet::generation_mismatch_error(
-                            &inner_rc,
-                            sync_generation,
-                            SYNC_STALE_ERROR,
-                        ) {
-                            return Err(stale);
-                        }
-                        return Err(backend_scan_failure_to_js(
-                            e,
-                            last_complete_tip,
-                            sync_generation,
-                            1,
-                            total_keychains,
-                        ));
-                    }
-                }
-            } else {
-                None
             };
             zinc_log_debug!(target: LOG_TARGET_WASM, "sync: chain client returned");
 
@@ -2658,7 +2994,7 @@ impl ZincWasmWallet {
                         }
                         zinc_log_debug!(target: LOG_TARGET_WASM, "sync: applying updates");
                         let res = inner
-                            .apply_sync(vault_update, payment_update)
+                            .apply_current_state(vault_update, payment_update)
                             .map_err(|e| {
                                 inner.is_syncing = false;
                                 zinc_log_error!(target: LOG_TARGET_WASM, "failed to apply sync");
@@ -2829,31 +3165,33 @@ impl ZincWasmWallet {
                         stop_reason = AccountDiscoveryStopReasonV1::Deadline;
                         break;
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, not(target_arch = "wasm32")))]
                     Err(AccountDiscoveryProbeError::Backend) => {
                         return Err(JsValue::from_str(
                             "Account discovery backend request failed",
                         ));
+                    }
+                    Err(AccountDiscoveryProbeError::RetiredScope) => {
+                        return Err(JsValue::from_str(SYNC_STALE_ERROR));
                     }
                     Err(AccountDiscoveryProbeError::BackendFailure(failure)) => {
                         return Err(backend_failure_to_js(&failure));
                     }
                 };
 
-                if let Some(discovered_count) = tracker.record_probe(account_index, has_activity) {
-                    if let Some(callback) = on_progress.as_ref() {
-                        let progress = AccountDiscoveryProgressV1 {
-                            version: ACCOUNT_DISCOVERY_SCHEMA_V1,
-                            scanned_account_index: account_index,
-                            discovered_count,
-                        };
-                        if let Ok(value) = serde_wasm_bindgen::to_value(&progress) {
-                            if callback.call1(&JsValue::UNDEFINED, &value).is_err() {
-                                zinc_log_warn!(
-                                    target: LOG_TARGET_WASM,
-                                    "discover_accounts progress callback failed"
-                                );
-                            }
+                let discovered_count = tracker.record_probe(account_index, has_activity);
+                if let Some(callback) = on_progress.as_ref() {
+                    let progress = AccountDiscoveryProgressV1 {
+                        version: ACCOUNT_DISCOVERY_SCHEMA_V1,
+                        scanned_account_index: account_index,
+                        discovered_count,
+                    };
+                    if let Ok(value) = serde_wasm_bindgen::to_value(&progress) {
+                        if callback.call1(&JsValue::UNDEFINED, &value).is_err() {
+                            zinc_log_warn!(
+                                target: LOG_TARGET_WASM,
+                                "discover_accounts progress callback failed"
+                            );
                         }
                     }
                 }
@@ -2888,6 +3226,27 @@ impl ZincWasmWallet {
     }
 
     #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = createImportProbeScope)]
+    pub fn create_import_probe_scope(
+        &self,
+        esplora_url: String,
+    ) -> Result<ZincWasmImportProbeScope, JsValue> {
+        self.check_vitality()?;
+        let wallet = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Recovery wallet busy"))?;
+        Ok(ZincWasmImportProbeScope {
+            memo: Rc::new(RefCell::new(
+                discovery_activity_memo::DiscoveryActivityMemo::new(
+                    discovery_activity_memo::context(&wallet),
+                    esplora_url,
+                ),
+            )),
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = discoverImportPath)]
     pub fn discover_import_path(
         &self,
@@ -2896,10 +3255,13 @@ impl ZincWasmWallet {
         account_gap_limit: u32,
         address_scan_depth: Option<u32>,
         timeout_ms: Option<u32>,
+        on_progress: Option<js_sys::Function>,
+        probe_scope: Option<ZincWasmImportProbeScope>,
     ) -> Result<js_sys::Promise, JsValue> {
         self.check_vitality()?;
 
         let branch = match branch_str {
+            "both" => ImportDiscoveryBranch::Both,
             "taproot" => ImportDiscoveryBranch::Taproot,
             "payment" => ImportDiscoveryBranch::Payment,
             _ => return Err(JsValue::from_str("Invalid import discovery branch")),
@@ -2923,6 +3285,18 @@ impl ZincWasmWallet {
             .clamp(1, MAX_IMPORT_ADDRESS_SCAN_DEPTH);
         let timeout_ms = timeout_ms.unwrap_or(45_000).clamp(1, MAX_IMPORT_TIMEOUT_MS);
         let branch_label = branch_str.to_string();
+        let inner = self.inner.clone();
+        let generation = inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (discoverImportPath)"))?
+            .account_generation();
+        let context = discovery_activity_memo::context(&inner.borrow());
+        let memo = probe_scope.map(|scope| scope.memo);
+        if let Some(memo) = &memo {
+            memo.borrow()
+                .validate(&context, &esplora_url, web_time::Instant::now())
+                .map_err(|_| JsValue::from_str(SYNC_STALE_ERROR))?;
+        }
 
         Ok(wasm_bindgen_futures::future_to_promise(async move {
             zinc_log_debug!(
@@ -2944,7 +3318,29 @@ impl ZincWasmWallet {
             let deadline_ms = start_ms + f64::from(timeout_ms);
             let mut stop_reason = ImportPathDiscoveryStopReasonV1::MaxAccounts;
 
+            let publish = |event: serde_json::Value| -> Result<(), JsValue> {
+                if inner
+                    .try_borrow()
+                    .map_err(|_| JsValue::from_str("Recovery wallet busy"))?
+                    .account_generation()
+                    != generation
+                {
+                    return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                }
+                if let Some(callback) = &on_progress {
+                    callback.call1(&JsValue::NULL, &serde_wasm_bindgen::to_value(&event)?)?;
+                }
+                Ok(())
+            };
             while account_index < MAX_IMPORT_ACCOUNTS {
+                if inner
+                    .try_borrow()
+                    .map_err(|_| JsValue::from_str("Recovery wallet busy"))?
+                    .account_generation()
+                    != generation
+                {
+                    return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                }
                 if js_sys::Date::now() >= deadline_ms {
                     zinc_log_warn!(
                         target: LOG_TARGET_WASM,
@@ -2969,42 +3365,101 @@ impl ZincWasmWallet {
                     .with_account_index(account_index);
 
                 let zwallet = builder.build().map_err(|e| JsValue::from_str(&e))?;
+                let ordinals_address = zwallet.peek_taproot_address(0).to_string();
+                let payment_address = zwallet
+                    .peek_payment_address(0)
+                    .map(|address| address.to_string())
+                    .unwrap_or_else(|| ordinals_address.clone());
+                publish(serde_json::json!({
+                    "version": 1, "kind": "identity", "index": account_index,
+                    "paymentAddress": payment_address, "ordinalsAddress": ordinals_address,
+                }))?;
                 let check_activity = |addr_str: String| {
                     let client = client.clone();
                     let url = format!("{}/address/{}", esplora_url, addr_str);
-                    async move { probe_esplora_address_activity(&client, url, deadline_ms).await }
+                    let memo = memo.clone();
+                    let context = context.clone();
+                    let backend = esplora_url.clone();
+                    let inner = inner.clone();
+                    async move {
+                        let current = || {
+                            inner
+                                .try_borrow()
+                                .ok()
+                                .is_some_and(|wallet| wallet.account_generation() == generation)
+                        };
+                        if !current() {
+                            return Err(AccountDiscoveryProbeError::RetiredScope);
+                        }
+                        if let Some(memo) = &memo {
+                            if let Some(activity) = memo
+                                .borrow()
+                                .lookup(&context, &backend, &addr_str, web_time::Instant::now())
+                                .map_err(|_| AccountDiscoveryProbeError::RetiredScope)?
+                            {
+                                return Ok(activity);
+                            }
+                        }
+                        let activity =
+                            probe_esplora_address_activity(&client, url, deadline_ms).await?;
+                        if !current() {
+                            return Err(AccountDiscoveryProbeError::RetiredScope);
+                        }
+                        if let Some(memo) = &memo {
+                            memo.borrow_mut()
+                                .record(
+                                    &context,
+                                    &backend,
+                                    addr_str,
+                                    activity,
+                                    web_time::Instant::now(),
+                                )
+                                .map_err(|_| AccountDiscoveryProbeError::RetiredScope)?;
+                        }
+                        Ok(activity)
+                    }
                 };
 
-                let first_active_address_index = first_active_receive_index_from_scan_strict(
-                    address_scan_depth,
-                    |address_index| {
-                        let branch_address = match branch {
-                            ImportDiscoveryBranch::Taproot => {
-                                Some(zwallet.peek_taproot_address(address_index).to_string())
+                let scan_depth = if derivation_mode == DerivationMode::Index {
+                    1
+                } else {
+                    address_scan_depth
+                };
+                let first_active_address_index =
+                    first_active_receive_index_from_scan_strict(scan_depth, |address_index| {
+                        let mut addresses = Vec::new();
+                        if matches!(
+                            branch,
+                            ImportDiscoveryBranch::Taproot | ImportDiscoveryBranch::Both
+                        ) {
+                            addresses.push(zwallet.peek_taproot_address(address_index).to_string());
+                        }
+                        if matches!(
+                            branch,
+                            ImportDiscoveryBranch::Payment | ImportDiscoveryBranch::Both
+                        ) && scheme == AddressScheme::Dual
+                        {
+                            if let Some(address) = zwallet.peek_payment_address(address_index) {
+                                addresses.push(address.to_string());
                             }
-                            ImportDiscoveryBranch::Payment => {
-                                if scheme == AddressScheme::Dual {
-                                    zwallet
-                                        .peek_payment_address(address_index)
-                                        .map(|addr| addr.to_string())
-                                } else {
-                                    None
+                        }
+                        let check_activity = &check_activity;
+                        async move {
+                            let mut failure = None;
+                            for address in addresses {
+                                if js_sys::Date::now() >= deadline_ms {
+                                    return Err(AccountDiscoveryProbeError::Deadline);
+                                }
+                                match check_activity(address).await {
+                                    Ok(true) => return Ok(true),
+                                    Ok(false) => {}
+                                    Err(error) => failure = Some(error),
                                 }
                             }
-                        };
-
-                        async {
-                            if js_sys::Date::now() >= deadline_ms {
-                                return Err(AccountDiscoveryProbeError::Deadline);
-                            }
-                            if let Some(address) = branch_address {
-                                return check_activity(address).await;
-                            }
-                            Ok(false)
+                            failure.map_or(Ok(false), Err)
                         }
-                    },
-                )
-                .await;
+                    })
+                    .await;
 
                 let first_active_address_index = match first_active_address_index {
                     Ok(index) => index,
@@ -3017,9 +3472,12 @@ impl ZincWasmWallet {
                         stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
                         break;
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, not(target_arch = "wasm32")))]
                     Err(AccountDiscoveryProbeError::Backend) => {
                         return Err(JsValue::from_str("Import discovery backend request failed"));
+                    }
+                    Err(AccountDiscoveryProbeError::RetiredScope) => {
+                        return Err(JsValue::from_str(SYNC_STALE_ERROR));
                     }
                     Err(AccountDiscoveryProbeError::BackendFailure(failure)) => {
                         return Err(backend_failure_to_js(&failure));
@@ -3036,6 +3494,12 @@ impl ZincWasmWallet {
                     current_gap += 1;
                 }
 
+                publish(serde_json::json!({
+                    "version": 1, "kind": "coverage", "scannedThrough": account_index,
+                    "trailingInactive": current_gap, "requiredGap": account_gap_limit,
+                    "complete": current_gap >= account_gap_limit,
+                    "firstActiveAddressIndex": first_active_address_index,
+                }))?;
                 scanned_accounts = scanned_accounts.saturating_add(1);
                 account_index = account_index
                     .checked_add(1)
@@ -3050,6 +3514,169 @@ impl ZincWasmWallet {
                 version: ACCOUNT_DISCOVERY_SCHEMA_V1,
                 active_accounts,
                 scanned_accounts,
+                complete,
+                stop_reason,
+            })
+            .map_err(|e| JsValue::from(e.to_string()))
+        }))
+    }
+
+    /// Restore-only batched scan for the wallet search. It shares no state with
+    /// `discoverImportPath`, keeps that method's response and progress contract,
+    /// and answers each account with one group lookup instead of per-address
+    /// stats, so address history length cannot slow or stall the search.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = discoverRestorePathBatched)]
+    pub fn discover_restore_path_batched(
+        &self,
+        branch_str: &str,
+        esplora_url: String,
+        account_gap_limit: u32,
+        address_scan_depth: u32,
+        timeout_ms: u32,
+        scope_str: &str,
+        on_progress: Option<js_sys::Function>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        if !restore_batch::restore_batch_lookup_supported(&esplora_url) {
+            return Err(JsValue::from_str(
+                "Batched restore lookup is not available for this backend",
+            ));
+        }
+        let branch = match branch_str {
+            "both" => ImportDiscoveryBranch::Both,
+            "taproot" => ImportDiscoveryBranch::Taproot,
+            "payment" => ImportDiscoveryBranch::Payment,
+            _ => return Err(JsValue::from_str("Invalid import discovery branch")),
+        };
+        let scope = restore_batch::RestoreActivityScope::parse(scope_str)
+            .ok_or_else(|| JsValue::from_str("Invalid restore lookup scope"))?;
+        let mnemonic = crate::keys::ZincMnemonic::parse(self.seed_phrase()?)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let seed = crate::builder::Seed64::from_array(*mnemonic.to_seed(""));
+        let state = self.state_snapshot();
+        let network = state.network;
+        let wallet_scheme = state.scheme;
+        let derivation_mode = state.derivation_mode;
+        let payment_address_type = state.payment_address_type;
+        const MAX_ACCOUNTS: u32 = 100;
+        const MAX_GAP_LIMIT: u32 = 100;
+        const MAX_ADDRESS_SCAN_DEPTH: u32 = 150;
+        const MAX_TIMEOUT_MS: u32 = 300_000;
+        let account_gap_limit = account_gap_limit.clamp(1, MAX_GAP_LIMIT);
+        let scan_depth = if derivation_mode == DerivationMode::Index {
+            1
+        } else {
+            address_scan_depth.clamp(1, MAX_ADDRESS_SCAN_DEPTH)
+        };
+        let deadline_ms = js_sys::Date::now() + f64::from(timeout_ms.clamp(1, MAX_TIMEOUT_MS));
+        let inner = self.inner.clone();
+        let generation = inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (discoverRestorePathBatched)"))?
+            .account_generation();
+
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let client = reqwest::Client::new();
+            let mut active_accounts = Vec::new();
+            let mut current_gap = 0;
+            let mut account_index: u32 = 0;
+            let mut stop_reason = ImportPathDiscoveryStopReasonV1::MaxAccounts;
+            let publish = |event: serde_json::Value| -> Result<(), JsValue> {
+                if inner
+                    .try_borrow()
+                    .map_err(|_| JsValue::from_str("Recovery wallet busy"))?
+                    .account_generation()
+                    != generation
+                {
+                    return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                }
+                if let Some(callback) = &on_progress {
+                    callback.call1(&JsValue::NULL, &serde_wasm_bindgen::to_value(&event)?)?;
+                }
+                Ok(())
+            };
+            while account_index < MAX_ACCOUNTS {
+                if current_gap >= account_gap_limit {
+                    stop_reason = ImportPathDiscoveryStopReasonV1::GapLimit;
+                    break;
+                }
+                let remaining_ms = deadline_ms - js_sys::Date::now();
+                if remaining_ms <= 0.0 {
+                    stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
+                    break;
+                }
+                let wallet = WalletBuilder::from_seed(network, seed.clone())
+                    .with_scheme(wallet_scheme)
+                    .with_derivation_mode(derivation_mode)
+                    .with_payment_address_type(payment_address_type)
+                    .with_account_index(account_index)
+                    .build()
+                    .map_err(|e| JsValue::from_str(&e))?;
+                let ordinals_address = wallet.peek_taproot_address(0).to_string();
+                let payment_address = wallet
+                    .peek_payment_address(0)
+                    .map(|address| address.to_string())
+                    .unwrap_or_else(|| ordinals_address.clone());
+                publish(serde_json::json!({
+                    "version": 1, "kind": "identity", "index": account_index,
+                    "paymentAddress": payment_address, "ordinalsAddress": ordinals_address,
+                }))?;
+                let mut addresses = Vec::new();
+                for address_index in 0..scan_depth {
+                    if matches!(
+                        branch,
+                        ImportDiscoveryBranch::Taproot | ImportDiscoveryBranch::Both
+                    ) {
+                        addresses.push(wallet.peek_taproot_address(address_index).to_string());
+                    }
+                    if matches!(
+                        branch,
+                        ImportDiscoveryBranch::Payment | ImportDiscoveryBranch::Both
+                    ) && wallet_scheme == AddressScheme::Dual
+                    {
+                        if let Some(address) = wallet.peek_payment_address(address_index) {
+                            addresses.push(address.to_string());
+                        }
+                    }
+                }
+                let timeout = restore_batch::RESTORE_BATCH_REQUEST_TIMEOUT
+                    .min(web_time::Duration::from_millis(remaining_ms.ceil() as u64));
+                let active = restore_batch::restore_group_has_activity(
+                    &client,
+                    &esplora_url,
+                    &addresses,
+                    scope,
+                    timeout,
+                )
+                .await
+                .map_err(|failure| backend_failure_to_js(&failure))?;
+                if active {
+                    // A group answer does not identify the address, and the
+                    // search only needs to know that the account was used.
+                    active_accounts.push(ImportPathAccountHit {
+                        index: account_index,
+                        first_active_address_index: 0,
+                    });
+                    current_gap = 0;
+                } else {
+                    current_gap += 1;
+                }
+                publish(serde_json::json!({
+                    "version": 1, "kind": "coverage", "scannedThrough": account_index,
+                    "trailingInactive": current_gap, "requiredGap": account_gap_limit,
+                    "complete": current_gap >= account_gap_limit,
+                }))?;
+                account_index += 1;
+            }
+            if current_gap >= account_gap_limit {
+                stop_reason = ImportPathDiscoveryStopReasonV1::GapLimit;
+            }
+            let complete = matches!(stop_reason, ImportPathDiscoveryStopReasonV1::GapLimit);
+            serde_wasm_bindgen::to_value(&ImportPathDiscoveryResponse {
+                version: ACCOUNT_DISCOVERY_SCHEMA_V1,
+                active_accounts,
+                scanned_accounts: account_index,
                 complete,
                 stop_reason,
             })
@@ -3093,226 +3720,84 @@ impl ZincWasmWallet {
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = syncOrdinals)]
-    pub fn sync_ordinals(&self, ord_url: String) -> Result<js_sys::Promise, JsValue> {
+    pub fn sync_ordinals(
+        &self,
+        ord_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
         self.check_vitality()?;
         let inner_rc = self.inner.clone();
+        let sync_reads = self.sync_reads.clone();
         let network = self.state_snapshot().network;
+        let requested_generation = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy preparing sync"))?
+            .account_generation();
 
         Ok(wasm_bindgen_futures::future_to_promise(async move {
             zinc_log_debug!(target: LOG_TARGET_WASM, "sync_ordinals start");
-            // 1. Collect info needed for sync (Borrow Read)
-            let (outpoints, wallet_height, sync_generation, chain_generation) = {
-                match inner_rc.try_borrow_mut() {
-                    Ok(mut inner) => {
-                        if !inner.try_begin_sync(js_sys::Date::now()) {
-                            zinc_log_debug!(target: LOG_TARGET_WASM, "Ord sync skipped: Wallet is busy syncing.");
-                            return Err(JsValue::from_str(
-                                "Wallet Busy: Operation already in progress",
-                            ));
-                        }
-                        zinc_log_debug!(target: LOG_TARGET_WASM, "sync_ordinals: collecting UTXO outpoints...");
-                        // Inscriptions/runes are UTXO-bound, so we bulk-query exactly our own outpoints
-                        // (POST /outputs) — one request instead of per-address + per-output round-trips.
-                        let ops = inner.collect_utxo_snapshots();
-                        zinc_log_debug!(target: LOG_TARGET_WASM, "sync_ordinals: collected {} outpoints", ops.len());
-                        // A wallet with zero outpoints but a non-empty inscription list is almost
-                        // certainly not chain-synced yet (fresh instance, failed/foreign changeset
-                        // load, mid-rescan) — resolving an empty outpoint list would "verify" an
-                        // empty ordinals state and wipe real inscriptions. Fail unverified instead
-                        // and let a later sync (after BDK has UTXOs) settle it.
-                        if ops.is_empty() && !inner.inscriptions.is_empty() {
-                            inner.ordinals_verified = false;
-                            inner.is_syncing = false;
-                            zinc_log_info!(target: LOG_TARGET_WASM,
-                                "sync_ordinals: wallet has no outpoints but {} known inscriptions; refusing empty verify",
-                                inner.inscriptions.len()
-                            );
-                            return Err(JsValue::from_str(
-                                "Ordinals sync skipped: wallet has no UTXOs yet (not chain-synced?)",
-                            ));
-                        }
-                        let height = inner.vault_wallet.local_chain().tip().height();
-                        (
-                            ops,
-                            height,
-                            inner.account_generation(),
-                            inner.chain_state_generation(),
-                        )
-                    }
-                    Err(e) => {
-                        zinc_log_debug!(target: LOG_TARGET_WASM, "sync_ordinals: FAILED TO BORROW INNER: {:?}", e);
-                        return Err(JsValue::from_str(&format!("Failed to borrow: {}", e)));
-                    }
+            // Capture trusted ownership once, without holding a borrow during IO.
+            let (context, sync_generation) = {
+                let mut inner = inner_rc
+                    .try_borrow_mut()
+                    .map_err(|_| JsValue::from_str("Wallet busy preparing Ord sync"))?;
+                if inner.account_generation() != requested_generation {
+                    return Err(JsValue::from_str(ORD_SYNC_STALE_ERROR));
                 }
+                if !inner.try_begin_sync(js_sys::Date::now()) {
+                    return Err(JsValue::from_str(
+                        "Wallet Busy: Operation already in progress",
+                    ));
+                }
+                (inner.ord_chain_context(), inner.account_generation())
             };
-
-            // 2. Perform Network IO (NO Borrow Held)
-            let client = crate::ordinals::OrdClient::new(ord_url.to_string());
-
-            // 2a. Check Lag
-            let ord_height = match client.get_indexing_height().await {
-                Ok(h) => h,
-                Err(e) => {
-                    zinc_log_debug!(target: LOG_TARGET_WASM, "Failed to get ord height: {:?}", e);
-                    ZincWasmWallet::clear_syncing_if_generation_matches(&inner_rc, sync_generation);
-                    if let Some(stale) = ZincWasmWallet::generation_mismatch_error(
-                        &inner_rc,
-                        sync_generation,
-                        ORD_SYNC_STALE_ERROR,
-                    ) {
-                        return Err(stale);
-                    }
-                    return Err(ord_scan_failure_to_js(e, sync_generation));
-                }
+            let _sync_latch = SyncLatchGuard {
+                inner: inner_rc.clone(),
+                generation: sync_generation,
             };
-
-            if ord_height < wallet_height.saturating_sub(2) {
-                // We need to set verified=false safely
-                zinc_log_debug!(target: LOG_TARGET_WASM, "sync_ordinals: Ord lagging, setting verified=false");
-                match inner_rc.try_borrow_mut() {
-                    Ok(mut inner) => {
-                        if inner.account_generation() != sync_generation {
-                            return Err(JsValue::from_str(ORD_SYNC_STALE_ERROR));
-                        }
-                        inner.ordinals_verified = false;
-                        inner.is_syncing = false;
-                    }
-                    Err(e) => {
-                        zinc_log_debug!(target: LOG_TARGET_WASM,
-                            "sync_ordinals: Failed to borrow mut for lag update: {}",
-                            e
-                        );
-                        ZincWasmWallet::clear_syncing_if_generation_matches(
-                            &inner_rc,
-                            sync_generation,
-                        );
-                    }
-                }
-                return Err(backend_scan_failure_to_js(
-                    BackendFailureV1::new(
-                        BackendDependencyV1::Ord,
-                        BackendOperationV1::BlockHeight,
-                        BackendFailureCategoryV1::Unavailable,
-                    )
-                    .with_upstream_code("index_lag"),
-                    None,
-                    sync_generation,
-                    0,
-                    1,
-                ));
-            }
-
-            // 2b. Restrict the bulk query to outpoints ord is guaranteed to have indexed:
-            // confirmed at a height ≤ ord's indexed height. Ord 404s the WHOLE bulk request
-            // when any requested outpoint is unknown to it, and the wallet always holds
-            // unknowable outpoints right after a send/inscribe (unconfirmed change/postage) or
-            // during ord's allowed 1-block lag — querying those wedged every ordinals sync
-            // for the entire pending window and blanked the artifacts UI.
-            // Excluded outpoints match the pre-bulk (address-based) semantics: mempool outputs
-            // were invisible to ord there too, and they get classified on a later sync once
-            // confirmed and indexed.
-            let total_outpoints = outpoints.len();
-            let mut pending_protection = std::collections::HashSet::<bitcoin::OutPoint>::new();
-            let queryable_utxos: Vec<(String, u64)> = outpoints
-                .into_iter()
-                .filter_map(
-                    |(op, confirmation_height, value_sats)| match confirmation_height {
-                        Some(height) if height <= ord_height => Some((op, value_sats)),
-                        _ => {
-                            if let Ok(outpoint) = op.parse() {
-                                pending_protection.insert(outpoint);
-                            }
-                            None
-                        }
-                    },
-                )
-                .collect();
-            let classified_outpoints = queryable_utxos
-                .iter()
-                .filter_map(|(outpoint, _)| outpoint.parse().ok())
-                .collect();
-            if queryable_utxos.len() < total_outpoints {
-                zinc_log_debug!(target: LOG_TARGET_WASM,
-                    "sync_ordinals: skipping {} outpoint(s) not yet indexable by ord (unconfirmed or above ord height {})",
-                    total_outpoints - queryable_utxos.len(),
-                    ord_height
-                );
-            }
-
-            // 2c. Resolve inscriptions + runes + protected outpoints in ONE bulk pass: a single
-            // `POST /outputs` over our own UTXO outpoints (batched/concurrent) yields inscription ids +
-            // runes + protected status, then per-inscription details are fetched in parallel. This
-            // replaces the old per-address + per-output round-trip storm (the "ages to populate" cause).
-            // Fails closed: any error (incl. an outpoint missing from the bulk response) aborts without
-            // marking ordinals verified, so a missing protected UTXO can't slip past the send-safety set.
-            zinc_log_debug!(target: LOG_TARGET_WASM, "sync_ordinals: resolving assets via bulk /outputs");
-            let resolved = match client.resolve_assets_for_utxos(&queryable_utxos).await {
-                Ok(r) => r,
-                Err(e) => {
-                    zinc_log_debug!(target: LOG_TARGET_WASM, "sync_ordinals: asset resolution failed: {:?}", e);
-                    match inner_rc.try_borrow_mut() {
-                        Ok(mut inner) => {
-                            if inner.account_generation() != sync_generation {
-                                return Err(JsValue::from_str(ORD_SYNC_STALE_ERROR));
-                            }
-                            inner.ordinals_verified = false;
-                            inner.is_syncing = false;
-                        }
-                        Err(_) => {
-                            ZincWasmWallet::clear_syncing_if_generation_matches(
-                                &inner_rc,
-                                sync_generation,
-                            );
-                        }
-                    }
-                    return Err(ord_scan_failure_to_js(e, sync_generation));
-                }
+            let client = crate::ordinals::OrdClient::new(ord_url.clone());
+            let client = if bulk_inscriptions == Some(true) {
+                client.with_bulk_inscriptions()
+            } else {
+                client
             };
-            let all_inscriptions = resolved.inscriptions;
-            let mut protected_outpoints = resolved.protected_outpoints;
-            protected_outpoints.extend(pending_protection);
-            let rare_sat_outpoints = resolved.rare_sat_outpoints;
-            let rune_balances = resolved.rune_balances;
-            let outpoint_runes = resolved.outpoint_runes;
-            let rune_infos = resolved.rune_infos;
-            zinc_log_debug!(target: LOG_TARGET_WASM,
-                "sync_ordinals: resolved {} inscriptions, {} protected outpoints, {} rune outpoints",
-                all_inscriptions.len(), protected_outpoints.len(), outpoint_runes.len()
-            );
-
-            // 3. Apply Update (Borrow Mut)
-            zinc_log_debug!(target: LOG_TARGET_WASM, "sync_ordinals: applying update (borrow mut)");
+            // One cancellation owner covers every dependent read and both metadata
+            // branches. A context switch drops the whole graph before publication.
+            let resolved = match sync_reads
+                .run(client.reconcile_chain_holdings(context))
+                .await
+                .map_err(|_| JsValue::from_str(ORD_SYNC_STALE_ERROR))?
             {
-                match inner_rc.try_borrow_mut() {
-                    Ok(mut inner) => {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Ok(mut inner) = inner_rc.try_borrow_mut() {
                         if inner.account_generation() != sync_generation {
                             return Err(JsValue::from_str(ORD_SYNC_STALE_ERROR));
                         }
-                        let c = inner
-                            .apply_complete_verified_ordinals_update_with_rare_sats(
-                                all_inscriptions,
-                                protected_outpoints,
-                                rune_balances,
-                                rare_sat_outpoints,
-                                outpoint_runes,
-                                rune_infos,
-                                classified_outpoints,
-                                chain_generation,
-                            )
-                            .map_err(|error| JsValue::from_str(&error))?;
-                        inner.is_syncing = false; // FINISHED
-                        c
-                    }
-                    Err(e) => {
-                        zinc_log_debug!(target: LOG_TARGET_WASM, "sync_ordinals: FAILED TO BORROW MUT: {:?}", e);
+                        inner.mark_ordinals_unverified();
+                        inner.is_syncing = false;
+                    } else {
                         ZincWasmWallet::clear_syncing_if_generation_matches(
                             &inner_rc,
                             sync_generation,
                         );
-                        return Err(JsValue::from_str(&format!("Failed to borrow mut: {}", e)));
                     }
+                    return Err(ord_scan_failure_to_js(error, sync_generation));
                 }
             };
+            let ord_height = resolved.indexed_height();
+            {
+                let mut inner = inner_rc
+                    .try_borrow_mut()
+                    .map_err(|_| JsValue::from_str("Wallet busy applying Ord sync"))?;
+                if inner.account_generation() != sync_generation {
+                    return Err(JsValue::from_str(ORD_SYNC_STALE_ERROR));
+                }
+                let applied = inner.apply_reconciled_ord_holdings(resolved);
+                inner.is_syncing = false;
+                applied.map_err(|error| JsValue::from_str(&error))?;
+            }
 
             let receipt = BackendSyncReceiptV1::complete(
                 network,
@@ -3328,6 +3813,69 @@ impl ZincWasmWallet {
     // ========================================================================
     // Send Flow
     // ========================================================================
+
+    /// Refresh original pending-payment inputs without publishing them as holdings.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = refreshCancellationInputs)]
+    pub fn refresh_cancellation_inputs(
+        &self,
+        original_txid: String,
+        ord_url: String,
+        esplora_url: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let original_txid = original_txid
+            .parse::<bitcoin::Txid>()
+            .map_err(|_| JsValue::from_str("Invalid cancellation target"))?;
+        let inner_rc = self.inner.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let (account, chain, needs_target) = {
+                let inner = inner_rc
+                    .try_borrow()
+                    .map_err(|_| JsValue::from_str("Wallet busy"))?;
+                (
+                    inner.account_generation(),
+                    inner.chain_state_generation(),
+                    inner.cancellation_input_snapshot(original_txid).is_err(),
+                )
+            };
+            if needs_target {
+                let client = crate::builder::configured_esplora_client(&esplora_url)
+                    .map_err(|error| JsValue::from_str(&error.to_string()))?;
+                let target =
+                    crate::cancellation::CancellationTargetRead::fetch(&client, original_txid)
+                        .await
+                        .map_err(|error| JsValue::from_str(&error))?;
+                inner_rc
+                    .try_borrow_mut()
+                    .map_err(|_| JsValue::from_str("Wallet busy"))?
+                    .retain_cancellation_target(target, account, chain)
+                    .map_err(|error| JsValue::from_str(&error))?;
+            }
+            let (snapshot, generation) = {
+                let inner = inner_rc.try_borrow().map_err(|_| {
+                    JsValue::from_str("Wallet busy during cancellation verification")
+                })?;
+                (
+                    inner
+                        .cancellation_input_snapshot(original_txid)
+                        .map_err(|error| JsValue::from_str(&error))?,
+                    inner.account_generation(),
+                )
+            };
+            let proof = snapshot
+                .verify(&ord_url)
+                .await
+                .map_err(|error| ord_scan_failure_to_js(error, generation))?;
+            let mut inner = inner_rc.try_borrow_mut().map_err(|_| {
+                JsValue::from_str("Wallet busy publishing cancellation verification")
+            })?;
+            inner
+                .apply_verified_cancellation_inputs(proof)
+                .map_err(|error| JsValue::from_str(&error))?;
+            Ok(JsValue::UNDEFINED)
+        }))
+    }
 
     fn create_psbt_with_transport(
         &self,
@@ -3584,8 +4132,501 @@ impl ZincWasmWallet {
         }
     }
 
-    /// Sign a PSBT using the wallet's internal keys.
-    /// Returns the signed PSBT as a base64-encoded string.
+    /// Authenticate foreign input facts without guessing marketplace intent.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareGenericPsbtReview)]
+    pub fn prepare_generic_psbt_review(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+        known_account_indices_json: Option<String>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.prepare_generic_psbt_review_for_signer(
+            entry_json,
+            ord_url,
+            esplora_url,
+            bulk_inscriptions,
+            known_account_indices_json,
+            false,
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareExternalGenericPsbtReview)]
+    pub fn prepare_external_generic_psbt_review(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+        known_account_indices_json: Option<String>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.prepare_generic_psbt_review_for_signer(
+            entry_json,
+            ord_url,
+            esplora_url,
+            bulk_inscriptions,
+            known_account_indices_json,
+            true,
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn prepare_generic_psbt_review_for_signer(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+        known_account_indices_json: Option<String>,
+        external: bool,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let known_account_indices: Vec<u32> = match known_account_indices_json {
+            Some(json) if json.len() <= 1024 => serde_json::from_str(&json)
+                .map_err(|_| JsValue::from_str("generic.invalid_review_accounts"))?,
+            None => Vec::new(),
+            _ => return Err(JsValue::from_str("generic.invalid_review_accounts")),
+        };
+        crate::review_facts::validate_review_account_indices(&known_account_indices)
+            .map_err(JsValue::from)?;
+        if entry_json.len() > crate::psbt_batch::MAX_BATCH_REQUEST_BYTES.saturating_sub(32) {
+            return Err(JsValue::from_str("Generic request exceeds size bound"));
+        }
+        let request_json = format!("{{\"version\":1,\"entries\":[{entry_json}]}}");
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(&request_json)
+            .map_err(JsValue::from)?;
+        let capture = {
+            let mut wallet = self
+                .inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?;
+            if external {
+                wallet.capture_external_generic_psbt_review(&request.entries[0])
+            } else {
+                wallet.capture_generic_psbt_review(&request.entries[0])
+            }
+        }
+        .map_err(JsValue::from)?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let ord = crate::ordinals::OrdClient::new(ord_url);
+            let ord = if bulk_inscriptions == Some(true) {
+                ord.with_bulk_inscriptions()
+            } else {
+                ord
+            };
+            let resolved = reads
+                .run(capture.resolve(&ord, &esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("generic.stale_review"))?
+                .map_err(|error| JsValue::from_str(&error.replacen("purchase.", "generic.", 1)))?;
+            let review = inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?
+                .apply_generic_psbt_review_with_accounts(resolved, &known_account_indices)
+                .map_err(JsValue::from)?;
+            serde_json::to_string(&review)
+                .map(JsValue::from)
+                .map_err(|_| JsValue::from_str("Generic review serialization failed"))
+        }))
+    }
+    #[wasm_bindgen(js_name = getGenericPsbtReview)]
+    pub fn get_generic_psbt_review(
+        &self,
+        entry_json: &str,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request_json = format!("{{\"version\":1,\"entries\":[{entry_json}]}}");
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(&request_json)
+            .map_err(JsValue::from)?;
+        let review = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .generic_psbt_review_for_sources(&request.entries[0], ord_url, esplora_url)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&review)
+            .map_err(|_| JsValue::from_str("Generic review serialization failed"))
+    }
+
+    /// Resolve purchase facts for the software signing profile.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = preparePurchaseReview)]
+    pub fn prepare_purchase_review(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.prepare_purchase_review_for_signer(
+            entry_json,
+            ord_url,
+            esplora_url,
+            bulk_inscriptions,
+            false,
+        )
+    }
+
+    /// Resolve the same facts for a public hardware profile. No signer is invoked.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareExternalPurchaseReview)]
+    pub fn prepare_external_purchase_review(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.prepare_purchase_review_for_signer(
+            entry_json,
+            ord_url,
+            esplora_url,
+            bulk_inscriptions,
+            true,
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn prepare_purchase_review_for_signer(
+        &self,
+        entry_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+        external: bool,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        if entry_json.len() > crate::psbt_batch::MAX_BATCH_REQUEST_BYTES.saturating_sub(32) {
+            return Err(JsValue::from_str("Purchase request exceeds size bound"));
+        }
+        let request_json = format!("{{\"version\":1,\"entries\":[{entry_json}]}}");
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(&request_json)
+            .map_err(JsValue::from)?;
+        let capture = {
+            let mut inner = self
+                .inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?;
+            if external {
+                inner.capture_external_purchase_review(&request.entries[0])
+            } else {
+                inner.capture_purchase_review(&request.entries[0])
+            }
+        }
+        .map_err(JsValue::from)?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let ord = crate::ordinals::OrdClient::new(ord_url);
+            let ord = if bulk_inscriptions == Some(true) {
+                ord.with_bulk_inscriptions()
+            } else {
+                ord
+            };
+            let resolved = reads
+                .run(capture.resolve(&ord, &esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("purchase.stale_review"))?
+                .map_err(JsValue::from)?;
+            let review = inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?
+                .apply_purchase_review(resolved)
+                .map_err(JsValue::from)?;
+            serde_json::to_string(&review)
+                .map(JsValue::from)
+                .map_err(|_| JsValue::from_str("Purchase serialization failed"))
+        }))
+    }
+
+    #[wasm_bindgen(js_name = requiresPsbtAuthorizationReview)]
+    pub fn requires_psbt_authorization_review(&self, request_json: &str) -> Result<bool, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        self.inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .signature_authorization_required(&request)
+            .map_err(JsValue::from)
+    }
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = preparePsbtAuthorizationReview)]
+    pub fn prepare_psbt_authorization_review(
+        &self,
+        request_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let capture = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .capture_signature_authorization_review(&request)
+            .map_err(JsValue::from)?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let ord = crate::ordinals::OrdClient::new(ord_url);
+            let ord = if bulk_inscriptions == Some(true) {
+                ord.with_bulk_inscriptions()
+            } else {
+                ord
+            };
+            let resolved = reads
+                .run(capture.resolve(&ord, &esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("authorization.stale_review"))?
+                .map_err(JsValue::from)?;
+            let review = inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?
+                .apply_signature_authorization_review(resolved)
+                .map_err(JsValue::from)?;
+            serde_json::to_string(&review)
+                .map(JsValue::from)
+                .map_err(|_| JsValue::from_str("Authorization serialization failed"))
+        }))
+    }
+    #[wasm_bindgen(js_name = getPsbtAuthorizationReview)]
+    pub fn get_psbt_authorization_review(
+        &self,
+        request_json: &str,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let review = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .signature_authorization_review_for_sources(&request, ord_url, esplora_url)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&review)
+            .map_err(|_| JsValue::from_str("Authorization serialization failed"))
+    }
+
+    /// Resolve the complete bounded sale package using configured observations.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareSaleReview)]
+    pub fn prepare_sale_review(
+        &self,
+        request_json: &str,
+        ord_url: String,
+        esplora_url: String,
+        bulk_inscriptions: Option<bool>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let capture = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .capture_sale_review(&request)
+            .map_err(JsValue::from)?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let ord = crate::ordinals::OrdClient::new(ord_url);
+            let ord = if bulk_inscriptions == Some(true) {
+                ord.with_bulk_inscriptions()
+            } else {
+                ord
+            };
+            let resolved = reads
+                .run(capture.resolve(&ord, &esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("sale.stale_review"))?
+                .map_err(JsValue::from)?;
+            let review = inner
+                .try_borrow_mut()
+                .map_err(|_| JsValue::from_str("Wallet busy"))?
+                .apply_sale_review(resolved)
+                .map_err(JsValue::from)?;
+            serde_json::to_string(&review)
+                .map(JsValue::from)
+                .map_err(|_| JsValue::from_str("Sale serialization failed"))
+        }))
+    }
+
+    #[wasm_bindgen(js_name = getSaleReview)]
+    pub fn get_sale_review(
+        &self,
+        request_json: &str,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let inner = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?;
+        if !inner
+            .sale_review_sources_match(&request, ord_url, esplora_url)
+            .map_err(JsValue::from)?
+        {
+            return Err(JsValue::from_str("sale.sources_changed"));
+        }
+        serde_json::to_string(&inner.get_sale_review(&request).map_err(JsValue::from)?)
+            .map_err(|_| JsValue::from_str("Sale serialization failed"))
+    }
+
+    #[wasm_bindgen(js_name = invalidateInteroperabilityReviews)]
+    pub fn invalidate_interoperability_reviews(&self) -> Result<(), JsValue> {
+        self.check_vitality()?;
+        self.inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .invalidate_interoperability_reviews();
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = getPurchaseReview)]
+    pub fn get_purchase_review(
+        &self,
+        entry_json: &str,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request_json = format!("{{\"version\":1,\"entries\":[{entry_json}]}}");
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(&request_json)
+            .map_err(JsValue::from)?;
+        let review = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .purchase_review_for_sources(&request.entries[0], ord_url, esplora_url)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&review)
+            .map_err(|_| JsValue::from_str("Purchase serialization failed"))
+    }
+
+    #[wasm_bindgen(js_name = preflightPsbtBatch)]
+    pub fn preflight_psbt_batch(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let plan = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .preflight_psbt_batch_plan(&request)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&plan).map_err(|_| JsValue::from_str("Plan serialization failed"))
+    }
+
+    /// Ids of batch entries that reveal an inscription from a plain commit in
+    /// the same batch. Hosts skip the backend generic review for exactly these
+    /// entries; Core reviews them from the wallet's own classification.
+    #[wasm_bindgen(js_name = batchRevealEntryIds)]
+    pub fn batch_reveal_entry_ids(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let ids = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .batch_reveal_entry_ids(&request)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&ids).map_err(|_| JsValue::from_str("Id serialization failed"))
+    }
+
+    /// Review-only external counterpart. A software review cannot be reused.
+    #[wasm_bindgen(js_name = preflightExternalPsbtBatch)]
+    pub fn preflight_external_psbt_batch(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let plan = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .preflight_external_psbt_batch_plan(&request)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&plan).map_err(|_| JsValue::from_str("Plan serialization failed"))
+    }
+
+    /// Check every entry against immutable adapter capabilities before device work.
+    #[wasm_bindgen(js_name = prepareExternalPsbtBatchSigningRequest)]
+    pub fn prepare_external_psbt_batch_signing_request(
+        &self,
+        request_json: &str,
+        capabilities_json: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let caps = crate::external_batch_transport::capabilities(capabilities_json)
+            .map_err(JsValue::from)?;
+        let prepared = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .prepare_external_psbt_batch_signing_request(&request, &caps)
+            .map_err(|error| {
+                serde_wasm_bindgen::to_value(&error)
+                    .unwrap_or_else(|_| JsValue::from_str("Device batch rejected"))
+            })?;
+        serde_json::to_string(&prepared)
+            .map_err(|_| JsValue::from_str("Device batch serialization failed"))
+    }
+
+    /// Reconstruct from the approved original and current sealed facts. A returned
+    /// device envelope never becomes authority and a late failure returns no batch.
+    #[wasm_bindgen(js_name = verifyExternalPsbtBatchSigningPasses)]
+    pub fn verify_external_psbt_batch_signing_passes(
+        &self,
+        request_json: &str,
+        returned_json: &str,
+        capabilities_json: &str,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let caps = crate::external_batch_transport::capabilities(capabilities_json)
+            .map_err(JsValue::from)?;
+        let returned =
+            crate::external_batch_transport::returns(returned_json).map_err(JsValue::from)?;
+        let verified = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .verify_external_psbt_batch_signing_passes(&request, &returned, &caps)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&verified)
+            .map_err(|_| JsValue::from_str("Device result serialization failed"))
+    }
+
+    #[wasm_bindgen(js_name = signPsbtBatch)]
+    pub fn sign_psbt_batch(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let request = crate::psbt_batch::PsbtBatchRequestV1::from_json(request_json)
+            .map_err(JsValue::from)?;
+        let results = self
+            .inner
+            .try_borrow_mut()
+            .map_err(|_| JsValue::from_str("Wallet busy"))?
+            .sign_psbt_batch(&request)
+            .map_err(JsValue::from)?;
+        serde_json::to_string(&results).map_err(|_| JsValue::from_str("Batch serialization failed"))
+    }
+
     #[wasm_bindgen(js_name = signPsbt)]
     pub fn sign_psbt(&self, psbt_base64: &str, options: JsValue) -> Result<String, JsValue> {
         self.check_vitality()?;
@@ -3897,6 +4938,39 @@ impl ZincWasmWallet {
     }
 
     /// Verify a PSBT signed externally by a hardware wallet.
+    #[wasm_bindgen(js_name = verifyExternalSigningPasses)]
+    pub fn verify_external_signing_passes(
+        &self,
+        canonical_psbt_base64: &str,
+        signed_passes: JsValue,
+        required_input_indices: JsValue,
+        finalize: bool,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        let passes: Vec<String> = serde_wasm_bindgen::from_value(signed_passes)
+            .map_err(|_| JsValue::from_str("Invalid device signing passes"))?;
+        let indices: Option<Vec<usize>> =
+            if required_input_indices.is_null() || required_input_indices.is_undefined() {
+                None
+            } else {
+                Some(
+                    serde_wasm_bindgen::from_value(required_input_indices)
+                        .map_err(|_| JsValue::from_str("Invalid required device input indices"))?,
+                )
+            };
+        self.inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (verifyExternalSigningPasses)"))?
+            .verify_external_signing_passes(
+                canonical_psbt_base64,
+                &passes,
+                indices.as_deref(),
+                finalize,
+            )
+            .map_err(JsValue::from)
+    }
+
+    /// Verify a PSBT signed externally by a hardware wallet.
     #[wasm_bindgen(js_name = verifyExternalSignedPsbt)]
     pub fn verify_external_signed_psbt(
         &self,
@@ -4010,6 +5084,112 @@ impl ZincWasmWallet {
     }
 
     /// Sign a message using the private key corresponding to the address.
+    /// Exact BIP-322 request JSON; no PSBT or secret crosses this boundary.
+    pub fn sign_message_proof(&self, request_json: &str) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        if request_json.len() > 32_768 {
+            return Err(JsValue::from_str("message.invalid_request"));
+        }
+        let request: crate::message_signing::Bip322MessageRequestV1 =
+            serde_json::from_str(request_json)
+                .map_err(|_| JsValue::from_str("message.invalid_request"))?;
+        let inner = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (sign_message_proof)"))?;
+        match &request {
+            crate::message_signing::Bip322MessageRequestV1::Simple(request) => {
+                inner.sign_message_simple(request)
+            }
+            crate::message_signing::Bip322MessageRequestV1::Full(request) => {
+                inner.sign_message_full(request)
+            }
+        }
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Prepare explicit disclosure facts without holding a wallet or wrapper
+    /// borrow across backend work. No secret material enters the future.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareMessageFundsProof)]
+    pub fn prepare_message_funds_proof(
+        &self,
+        request_json: &str,
+        esplora_url: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.message_funds_future(request_json, esplora_url, false)
+    }
+
+    /// Repeat the fresh UTXO observation after consent and before signing.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = signMessageFundsProof)]
+    pub fn sign_message_funds_proof(
+        &self,
+        request_json: &str,
+        esplora_url: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.message_funds_future(request_json, esplora_url, true)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn message_funds_future(
+        &self,
+        request_json: &str,
+        esplora_url: String,
+        sign: bool,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        if request_json.len() > 32_768 {
+            return Err(JsValue::from_str("message.invalid_request"));
+        }
+        let request: crate::message_signing::full::FullMessageRequestV1 =
+            serde_json::from_str(request_json)
+                .map_err(|_| JsValue::from_str("message.invalid_request"))?;
+        let capture = self
+            .inner
+            .try_borrow()
+            .map_err(|_| JsValue::from_str("Wallet busy (message_funds_proof)"))?
+            .capture_message_funds(&request)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let inner = self.inner.clone();
+        let reads = self.sync_reads.clone();
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            // A lock may occur before this future is first polled. Check that
+            // capture too, before registering a new cancellable read operation.
+            let current = {
+                let wallet = inner
+                    .try_borrow()
+                    .map_err(|_| JsValue::from_str("Wallet busy (message_funds_proof)"))?;
+                capture.is_current(&wallet)
+            };
+            if !current {
+                return Err(JsValue::from_str("message.funds_spent_or_stale"));
+            }
+            let resolved = reads
+                .run(capture.resolve(&esplora_url))
+                .await
+                .map_err(|_| JsValue::from_str("message.funds_spent_or_stale"))?
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            let wallet = inner
+                .try_borrow()
+                .map_err(|_| JsValue::from_str("Wallet busy (message_funds_proof)"))?;
+            if sign {
+                wallet
+                    .sign_message_funds_observed(&request, resolved, &esplora_url)
+                    .map(JsValue::from)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))
+            } else {
+                wallet
+                    .validate_message_funds_observed(&request, &resolved, &esplora_url)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                serde_json::to_string(resolved.observation())
+                    .map(JsValue::from)
+                    .map_err(|_| JsValue::from_str("message.invalid_proof"))
+            }
+        }))
+    }
+
+    /// Sign a legacy recoverable ECDSA message.
     /// Returns signature string (base64).
     pub fn sign_message(&self, address: &str, message: &str) -> Result<String, JsValue> {
         self.check_vitality()?;
@@ -4333,3 +5513,66 @@ impl ZincWasmWallet {
 // `tests/wasm_*.rs`.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub mod tests;
+
+// Execute the same selected-signature and batch invariants in actual WASM.
+#[cfg(all(test, target_arch = "wasm32"))]
+pub mod tests {
+    pub mod policy_refusals;
+    pub mod rune_display_wasm;
+    pub mod rune_transfer;
+    pub mod scoped_signing;
+    pub mod v3_funding;
+    pub mod wasm_wallet_state;
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod sync_latch_guard_tests {
+    use super::*;
+    use std::{
+        future::Future,
+        task::{Context, Poll},
+    };
+    fn wallet() -> Rc<RefCell<ZincWallet>> {
+        Rc::new(RefCell::new(
+            WalletBuilder::from_seed(
+                Network::Regtest,
+                crate::builder::Seed64::from_array([0; 64]),
+            )
+            .build()
+            .unwrap(),
+        ))
+    }
+    #[test]
+    fn cancelled_read_releases_current_latch_without_waiting_for_stale_timeout() {
+        let wallet = wallet();
+        assert!(wallet.borrow_mut().try_begin_sync(0.0));
+        let guard = SyncLatchGuard {
+            generation: wallet.borrow().account_generation(),
+            inner: wallet.clone(),
+        };
+        let owner = sync_read_cancellation::SyncReadCancellation::default();
+        let read = owner.run(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        futures_util::pin_mut!(read);
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        owner.cancel();
+        assert!(matches!(read.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        assert!(wallet.borrow_mut().try_begin_sync(1.0));
+    }
+    #[test]
+    fn old_completion_cannot_release_a_replacement_generation_latch() {
+        let wallet = wallet();
+        assert!(wallet.borrow_mut().try_begin_sync(0.0));
+        let guard = SyncLatchGuard {
+            generation: wallet.borrow().account_generation(),
+            inner: wallet.clone(),
+        };
+        wallet.borrow_mut().retire_inflight_sync();
+        assert!(wallet.borrow_mut().try_begin_sync(1.0));
+        drop(guard);
+        assert!(!wallet.borrow_mut().try_begin_sync(2.0));
+    }
+}

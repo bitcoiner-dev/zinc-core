@@ -102,69 +102,86 @@ mod tests {
     }
 
     #[test]
-    fn verified_clean_cpfp_anchor_reclassifies_only_the_current_unconfirmed_output() {
-        let mut wallet = unified();
-        let outpoint = fund(&mut wallet, &[(10_000, false)])[0];
-        let chain_generation = wallet.chain_state_generation();
-        wallet
-            .apply_verified_ordinals_update(
-                Vec::new(),
-                HashSet::new(),
-                Vec::new(),
-                HashSet::new(),
-                chain_generation,
-            )
-            .expect("current empty Ord snapshot");
-        assert!(wallet.inscribed_utxos.contains(&outpoint));
-        assert!(!wallet.classified_outpoints.contains(&outpoint));
-        let asset_generation = wallet.asset_data_generation();
-
-        wallet
-            .apply_verified_clean_cpfp_anchor(outpoint, 10_000, &[(100, 10_100)], chain_generation)
-            .expect("complete common-sat proof");
-
-        assert!(!wallet.inscribed_utxos.contains(&outpoint));
-        assert!(wallet.classified_outpoints.contains(&outpoint));
+    fn selected_index_receive_spks_are_queried_by_incremental_sync() {
+        // A UI-selected index may have no history during the initial scan. A
+        // later payment must still be queried without requiring a full rescan.
+        for scheme in [AddressScheme::Dual, AddressScheme::Unified] {
+            let mut wallet =
+                WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([0u8; 64]))
+                    .with_scheme(scheme)
+                    .with_derivation_mode(DerivationMode::Index)
+                    .with_account_index(7)
+                    .build()
+                    .unwrap();
+            for reset in [false, true] {
+                if reset {
+                    wallet.reset_sync_state().unwrap();
+                }
+                let mut branches = vec![(
+                    &wallet.vault_wallet,
+                    wallet.peek_taproot_address(0).script_pubkey(),
+                )];
+                if let Some(payment) = &wallet.payment_wallet {
+                    branches.push((
+                        payment,
+                        wallet.peek_payment_address(0).unwrap().script_pubkey(),
+                    ));
+                }
+                for (branch, selected) in branches {
+                    let mut request = branch.start_sync_with_revealed_spks_at(123).build();
+                    let scripts: Vec<_> = request
+                        .iter_spks_with_expected_txids()
+                        .map(|entry| entry.spk)
+                        .collect();
+                    assert!(scripts.contains(&selected), "selected receive address absent from incremental request after reset={reset}");
+                    assert!(scripts.contains(
+                        &branch
+                            .peek_address(KeychainKind::External, 0)
+                            .script_pubkey()
+                    ));
+                    assert_eq!(branch.derivation_index(KeychainKind::External), Some(0));
+                }
+            }
+            let persisted = serde_json::to_string(&wallet.export_changeset().unwrap()).unwrap();
+            let restored =
+                WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([0u8; 64]))
+                    .with_scheme(scheme)
+                    .with_derivation_mode(DerivationMode::Index)
+                    .with_account_index(7)
+                    .with_persistence(&persisted)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            assert_eq!(
+                restored
+                    .vault_wallet
+                    .derivation_index(KeychainKind::External),
+                Some(0)
+            );
+            if let Some(payment) = &restored.payment_wallet {
+                assert_eq!(payment.derivation_index(KeychainKind::External), Some(0));
+            }
+        }
+        // Account mode uses index zero inside a separate hardened account.
+        let account = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([0u8; 64]))
+            .with_scheme(AddressScheme::Dual)
+            .with_account_index(7)
+            .build()
+            .unwrap();
         assert_eq!(
-            wallet.asset_data_generation(),
-            asset_generation.wrapping_add(1)
+            account
+                .vault_wallet
+                .derivation_index(KeychainKind::External),
+            Some(0)
         );
-        assert!(wallet
-            .apply_verified_clean_cpfp_anchor(
-                outpoint,
-                10_000,
-                &[(100, 10_100)],
-                chain_generation.wrapping_add(1),
-            )
-            .unwrap_err()
-            .contains("Stale CPFP anchor proof"));
-    }
-
-    #[test]
-    fn verified_clean_cpfp_anchor_refuses_value_mismatch_and_rare_sats() {
-        let mut wallet = unified();
-        let outpoint = fund(&mut wallet, &[(10_000, false)])[0];
-        let chain_generation = wallet.chain_state_generation();
-        wallet
-            .apply_verified_ordinals_update(
-                Vec::new(),
-                HashSet::new(),
-                Vec::new(),
-                HashSet::new(),
-                chain_generation,
-            )
-            .expect("current empty Ord snapshot");
-
-        assert!(wallet
-            .apply_verified_clean_cpfp_anchor(outpoint, 9_999, &[(100, 10_099)], chain_generation,)
-            .unwrap_err()
-            .contains("value does not match"));
-        assert!(wallet
-            .apply_verified_clean_cpfp_anchor(outpoint, 10_000, &[(0, 10_000)], chain_generation,)
-            .unwrap_err()
-            .contains("protected rare sats"));
-        assert!(wallet.inscribed_utxos.contains(&outpoint));
-        assert!(!wallet.classified_outpoints.contains(&outpoint));
+        assert_eq!(
+            account
+                .payment_wallet
+                .as_ref()
+                .unwrap()
+                .derivation_index(KeychainKind::External),
+            Some(0)
+        );
     }
 
     #[test]
@@ -297,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn dapp_candidates_include_known_utxos_before_active_index() {
+    fn dapp_candidates_use_the_fixed_account_key() {
         let mut w = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([9u8; 64]))
             .with_scheme(AddressScheme::Unified)
             .with_derivation_mode(DerivationMode::Index)
@@ -359,9 +376,9 @@ mod tests {
             .dapp_address_candidates(Some(3))
             .into_iter()
             .find(|candidate| candidate.address == funded_address)
-            .expect("funded older address should be selectable");
+            .expect("funded account address should be selectable");
 
-        assert_eq!(funded.derivation_index, 2);
+        assert_eq!(funded.derivation_index, 5);
         assert_eq!(funded.clean_btc_sats, 42_000);
         assert!(funded.eligible_payment);
         assert!(w.sign_message(&funded.address, "connect").is_ok());

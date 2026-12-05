@@ -352,3 +352,100 @@ fn create_offer_rejects_payout_to_our_own_address() {
         "unexpected error: {err}"
     );
 }
+
+fn decode_psbt(base64_psbt: &str) -> Psbt {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64_psbt.as_bytes())
+        .expect("base64");
+    Psbt::deserialize(&bytes).expect("psbt decode")
+}
+
+#[test]
+fn build_offer_psbt_signs_nothing_and_matches_the_offer_layout() {
+    let mut wallet = funded_unified_wallet(true);
+    let request = sample_request(&wallet);
+
+    let built = wallet.build_offer_psbt(&request).expect("offer build");
+    let unsigned = decode_psbt(&built.psbt);
+
+    assert!(unsigned
+        .inputs
+        .iter()
+        .all(|input| !input_has_signature(input)));
+    assert_eq!(built.seller_input_index, 0);
+    assert_eq!(
+        unsigned.unsigned_tx.input[0].previous_output,
+        request.seller_outpoint
+    );
+    assert_eq!(
+        built.buyer_input_indices,
+        (1..unsigned.inputs.len()).collect::<Vec<_>>()
+    );
+    assert_eq!(built.seller_payout_address, request.seller_payout_address);
+    assert_eq!(built.postage_sats, request.seller_output_value_sats);
+    assert_eq!(built.ask_sats, request.ask_sats);
+    assert_eq!(
+        unsigned.unsigned_tx.output[0].value.to_sat(),
+        request.seller_output_value_sats
+    );
+    assert_eq!(
+        unsigned.unsigned_tx.output[1].value.to_sat(),
+        request.ask_sats + request.seller_output_value_sats
+    );
+
+    // The signed offer for the same request has the same seller input and
+    // the same two fixed outputs.
+    let created = wallet.create_offer(&request).expect("offer create");
+    let signed = decode_psbt(&created.psbt);
+    assert_eq!(signed.unsigned_tx.input[0], unsigned.unsigned_tx.input[0]);
+    assert_eq!(
+        signed.unsigned_tx.output[..2],
+        unsigned.unsigned_tx.output[..2]
+    );
+}
+
+#[test]
+fn reviewed_offer_build_can_be_signed_afterwards() {
+    let mut wallet = funded_unified_wallet(true);
+    let request = sample_request(&wallet);
+    let built = wallet.build_offer_psbt(&request).expect("offer build");
+    let reviewed = decode_psbt(&built.psbt);
+
+    let signed = wallet
+        .sign_psbt(
+            &built.psbt,
+            Some(crate::builder::SignOptions {
+                signing_addresses: None,
+                sign_inputs: Some(built.buyer_input_indices.clone()),
+                sighash: None,
+                finalize: true,
+            }),
+        )
+        .expect("sign reviewed offer");
+    let signed = decode_psbt(&signed);
+
+    // Signing changes no part of the transaction that was reviewed.
+    assert_eq!(signed.unsigned_tx, reviewed.unsigned_tx);
+    assert!(!input_has_signature(
+        &signed.inputs[built.seller_input_index]
+    ));
+    assert!(built
+        .buyer_input_indices
+        .iter()
+        .all(|index| input_has_signature(&signed.inputs[*index])));
+}
+
+#[test]
+fn build_offer_psbt_applies_the_same_refusals_as_create_offer() {
+    let mut unverified = funded_unified_wallet(false);
+    let request = sample_request(&unverified);
+    assert!(unverified.build_offer_psbt(&request).is_err());
+
+    let mut wallet = funded_unified_wallet(true);
+    let mut to_self = sample_request(&wallet);
+    to_self.seller_payout_address = wallet
+        .peek_payment_address(0)
+        .expect("payment address")
+        .to_string();
+    assert!(wallet.build_offer_psbt(&to_self).is_err());
+}

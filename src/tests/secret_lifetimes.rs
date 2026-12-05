@@ -74,6 +74,7 @@ fn locking_a_wallet_removes_live_signing_material() {
 }
 
 #[test]
+#[allow(deprecated)] // get_signers is still the proof that no signer is persisted.
 fn dual_seed_wallet_retains_only_public_descriptors_and_empty_signers() {
     let wallet = WalletBuilder::from_seed(
         Network::Regtest,

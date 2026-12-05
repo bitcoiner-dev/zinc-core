@@ -2,7 +2,134 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.13.0] - 2026-12-04
+
+### Offers, CPFP and restore
+- Add `build_offer_psbt` (and `ZincWallet::build_offer_psbt`), which builds the
+  buyer offer transaction without signing it, so a host can review it and
+  obtain approval before any signature exists. `create_offer` is unchanged and
+  now builds through the same code.
+- Resolve pending CPFP provenance inside Core with sealed context-bound proofs,
+  bounded reads, authenticated roots and conservative witness/rune restrictions.
+  Remove the host-authored clean-anchor range API; see `CPFP.md`.
+- Make proof-model witness alternatives and mutation controls affect pass/fail.
+- Add a separate restore-only `discoverRestorePathBatched` WASM export and
+  `restore_batch` group lookup for reviewed hosted `mempool/electrs` backends.
+  `discoverImportPath`, pacing and other chain reads are unchanged.
+
+### Generic signing interoperability
+- Sign inscription reveals in PSBT batches: one approved reveal leaf per input,
+  using the reveal signer's existing approval, planned as a script-path
+  operation and finalized. A reveal of a plain commit in the same batch is
+  reviewed from the wallet's own classification; `batchRevealEntryIds` names
+  those entries. Every other script path stays refused, and device batches,
+  purchases and sales still refuse script paths.
+- Return versioned Core-owned review facts and typed findings for exact batch
+  entries; classify informational incoming postage from authenticated sat flow
+  and actual commitments without English-warning or marketplace-name policy.
+  Expose specific bounded resolver blockers while retaining existing confirmed
+  parent, authority, asset-preservation and final-signing requirements.
+- Expose separate WASM hardware purchase review, batch planning, preparation and
+  original-request return verification with bounded JSON transport and lock
+  cancellation. Preserve Account defaults for existing hardware constructor calls
+  and accept explicit fixed-index mode; record the actual Unified/Dual scheme.
+  Shared public SDK vectors exercise the real compiled JavaScript exports. Host
+  orchestration and advanced sale/proof device domains require separate work.
+- Add Rust-only standard/purchase external batch preparation and original-request
+  return verification. Preflight all entries before dispatch; preserve per-entry
+  selection/finalization, canonical foreign records and sealed purchase amount
+  proofs; refuse incomplete, reordered or invalid late returns without a partial
+  callback result. Sale/proof device policies and host orchestration remain separate.
+- Add explicit Rust-only purchase/sale capture and batch planning for hardware
+  public profiles. Bind review authority to signer kind, network, derivation mode,
+  logical index and all installed public descriptors. Preserve current-source,
+  postage and exact-commitment checks and refuse hardware software-signing calls.
+  This review foundation does not enable marketplace device execution or proofs.
+- Give standard external signers exact per-policy ephemeral PSBT copies, including
+  lossless fixed-transaction v2 encoding for the Ledger SDK. Verify complete
+  device returns against original transaction fields and metadata, preserving
+  canonical foreign records and existing signatures. Public dapp input stays v0.
+- Bind standard external-signing preparation to exact script-matching key
+  operations, purpose/network paths, selected inputs, sighashes and canonical
+  PSBT/transaction hashes. Default device selection uses wallet ownership;
+  foreign output origins do not establish device change. Preserve canonical
+  foreign metadata and require separate qualification for other domains.
+- Sign only selected owned inputs with ALL/DEFAULT, retaining foreign partial
+  sighashes, signatures, witnesses and metadata. Scope finalization and external
+  result verification to approved inputs; authenticate all input amounts.
+- Add bounded versioned batches with per-entry input/key/path constraints,
+  Core-derived signing plans, exact request/state review binding and full
+  preflight before signing. No broadcast or partial result callback.
+- Add current, confirmed cardinal candidate pages for explicitly supplied owned
+  addresses. Hosts must enforce current connected-origin grants; these reads
+  neither reserve an output nor approve spending it.
+- Add sealed purchase evidence from configured Esplora and Ord sources, preserving
+  incoming inscription identity, coassets and complete foreign-input postage.
+  Expose exact item/lot/same-sat counts and mark payment roles unknown.
+- The current subset is standard descriptor key spends, PSBT v0, transaction
+  versions 1/2 and confirmed foreign parents. Generic scripts, unconfirmed
+  packages, seller partial signing and hardware batches are outside this slice.
+
+### Signing security
+- Authenticate supplied previous transactions against their outpoints and declared
+  outputs, including foreign, finalized and unselected inputs. Selected non-Taproot
+  wallet signing now requires authenticated amounts for every transaction input,
+  with the same policy used for external-signing preparation.
+- Reject contradictory supplied proofs during wallet review while preserving
+  witness-only multiparty requests when only Taproot wallet inputs are signed.
+
+### Dependency security
+- Require ctutils 0.4.4 or newer for the constant-time mask and 32-bit u128
+  comparison fixes, including consumers with their own lockfiles.
+- Require Tokio 1.53.3 or newer for its I/O-safety API correction. Existing
+  transport behavior and wallet/vault formats remain unchanged.
+- Raise the Rustls security floor to 0.23.46 for the October 14 advisories.
+- Resolve patched Rustls, Quinn Proto and Faster-Hex versions.
+- Enforce their minimum safe versions in dependency manifests as well as the
+  repository lockfile, so downstream consumers cannot retain affected versions
+  in their own lockfiles. The Quinn floor does not enable HTTP/3.
+- Require BDK Wallet 3.2.1. Unconfirmed transactions that spend wallet-owned
+  outputs are applied only when those inputs' signatures verify, so a chain
+  source cannot forge a pending spend of the wallet's coins. It also brings
+  BDK's signing fixes for PSBTs that mix Taproot and non-Taproot inputs and for
+  foreign UTXO amounts. Core already signs with temporary signer containers;
+  wallet-held keymaps, now deprecated, are only cleared on lock.
+- Require Quinn Proto 0.11.19 and lock Quinn UDP 0.5.16, Url 2.5.9 and Rustix
+  1.1.6 for current RustSec advisories; replace yanked Nostr and
+  Pin-Project-Lite releases. Refresh the other locked dependencies to their
+  latest compatible releases, including Rustls 0.23.48 and Tokio 1.54.1. Core
+  keeps the Ring TLS provider, which Rustls 0.23.48 deprecates.
+- Accept, with recorded reasons in `.cargo/audit.toml`, the advisories that
+  cannot be fixed within the Rust 1.88 MSRV: unmaintained `chrono` (locked,
+  never built) and the `heapless` 0.8 warnings from code that Faster-Hex 0.10
+  compiles out when `alloc` is on.
+
+### Packaging
+- Replace workspace-only Esplora overrides with explicit `zinc-esplora-client`
+  and `zinc-bdk-esplora` packages, both initially version 0.1.0. Consumers no
+  longer need to reproduce hidden `[patch]` entries. These are Zinc-maintained
+  forks with upstream notices retained, not official upstream releases.
+- Both helpers are async-only. Upstream's blocking Esplora client, BDK's
+  blocking `EsploraExt` and their Minreq HTTP backend are not included; Core
+  never used them.
+- Use published BDK Chain 0.23.4 and Core 0.6.4 for the reorg-eviction and full
+  revealed-range scan fixes. The adapter derives from BDK Esplora 0.22.3.
+- The helper packages are published before Core 0.13.0, which depends on their
+  exact versions.
+
+### Build checks
+- Restore clean formatting and strict Clippy checks; keep native Tokio/mock-server
+  test helpers out of the WASM test build. Wallet policy remains unchanged.
+
+### Compatibility
+- Direct consumers of Core's Esplora-typed APIs must use `zinc-esplora-client`
+  instead of the upstream `esplora-client` package; their Rust types differ.
+  Ordinary consumers of Core's wallet API need only the Core dependency.
+- Hosts that build their own updates for `CurrentStateUpdate::from_complete_read`
+  must include the prevouts of foreign inputs (`TxUpdate::txouts`). Otherwise a
+  pending Taproot spend with foreign inputs, such as a purchase, cannot be
+  verified and is not shown until it confirms. Core's Esplora reads already
+  include them.
 
 ### Added
 - Add `BackendFailureV1`, a versioned data-only schema for Esplora and Ord

@@ -106,6 +106,7 @@ mod tests {
             .sign_psbt(
                 unsigned_b64,
                 Some(SignOptions {
+                    signing_addresses: None,
                     sign_inputs: None,
                     sighash: None,
                     finalize: false,
@@ -119,6 +120,108 @@ mod tests {
             .decode(b64_str)
             .unwrap();
         Psbt::deserialize(&raw).unwrap()
+    }
+
+    #[test]
+    fn rejects_unknown_owned_outpoints_on_both_signing_boundaries() {
+        use bdk_wallet::miniscript::psbt::PsbtExt;
+        for index in [0, 100_000] {
+            for selected in [None, Some(vec![0])] {
+                let (mut wallet, encoded) = setup();
+                let mut psbt = decode(&encoded);
+                let descriptor = wallet
+                    .vault_wallet
+                    .public_descriptor(KeychainKind::External)
+                    .at_derivation_index(index)
+                    .unwrap();
+                let script = descriptor
+                    .derived_descriptor(wallet.vault_wallet.secp_ctx())
+                    .unwrap()
+                    .script_pubkey();
+                psbt.unsigned_tx.input[0].previous_output.txid = Txid::from_byte_array([42; 32]);
+                psbt.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey = script;
+                psbt.update_input_with_descriptor(0, &descriptor).unwrap();
+                let unknown = b64(&psbt.serialize());
+                let options = Some(SignOptions {
+                    signing_addresses: None,
+                    sign_inputs: selected,
+                    sighash: None,
+                    finalize: false,
+                });
+                let native = wallet.sign_psbt(&unknown, options.clone()).unwrap_err();
+                let external = wallet
+                    .prepare_external_sign_psbt(&unknown, options)
+                    .unwrap_err();
+                assert!(native.contains("not classified"), "{native}");
+                assert!(external.contains("not classified"), "{external}");
+                // The same current snapshot still permits the classified input.
+                assert!(wallet.sign_psbt(&encoded, None).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_owned_key_with_caller_supplied_taproot_tree() {
+        use bdk_wallet::miniscript::psbt::PsbtExt;
+        let (mut wallet, encoded) = setup();
+        let mut psbt = decode(&encoded);
+        let descriptor = wallet
+            .vault_wallet
+            .public_descriptor(KeychainKind::External)
+            .at_derivation_index(100_000)
+            .unwrap();
+        psbt.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey = descriptor
+            .derived_descriptor(wallet.vault_wallet.secp_ctx())
+            .unwrap()
+            .script_pubkey();
+        psbt.update_input_with_descriptor(0, &descriptor).unwrap();
+        let root = bitcoin::taproot::TapNodeHash::from_byte_array([1; 32]);
+        psbt.inputs[0].tap_merkle_root = Some(root);
+        psbt.inputs[0].witness_utxo.as_mut().unwrap().script_pubkey = ScriptBuf::new_p2tr(
+            wallet.vault_wallet.secp_ctx(),
+            psbt.inputs[0].tap_internal_key.unwrap(),
+            Some(root),
+        );
+        psbt.unsigned_tx.input[0].previous_output.txid = Txid::from_byte_array([42; 32]);
+        let unknown = b64(&psbt.serialize());
+        assert!(wallet
+            .sign_psbt(&unknown, None)
+            .unwrap_err()
+            .contains("not classified"));
+        assert!(wallet
+            .prepare_external_sign_psbt(&unknown, None)
+            .unwrap_err()
+            .contains("not classified"));
+    }
+
+    #[test]
+    fn rejects_selected_unknown_owned_input_in_mixed_psbt_but_allows_known_only_selection() {
+        let (mut wallet, encoded) = setup();
+        let mut psbt = decode(&encoded);
+        let mut unknown = psbt.unsigned_tx.input[0].clone();
+        unknown.previous_output.txid = Txid::from_byte_array([42; 32]);
+        psbt.unsigned_tx.input.push(unknown);
+        psbt.inputs.push(psbt.inputs[0].clone());
+        psbt.unsigned_tx.output[0].value = Amount::from_sat(99_000);
+        let mixed = b64(&psbt.serialize());
+        assert!(wallet
+            .sign_psbt(&mixed, None)
+            .unwrap_err()
+            .contains("not classified"));
+        assert!(wallet
+            .prepare_external_sign_psbt(&mixed, None)
+            .unwrap_err()
+            .contains("not classified"));
+        let options = Some(SignOptions {
+            signing_addresses: None,
+            sign_inputs: Some(vec![0]),
+            sighash: None,
+            finalize: false,
+        });
+        let signed = decode(&wallet.sign_psbt(&mixed, options.clone()).unwrap());
+        assert!(signed.inputs[0].tap_key_sig.is_some());
+        assert!(signed.inputs[1].tap_key_sig.is_none());
+        assert!(wallet.prepare_external_sign_psbt(&mixed, options).is_ok());
     }
 
     // ---------- prepare_external_sign_psbt ----------
@@ -145,6 +248,7 @@ mod tests {
     fn prepare_external_rejects_out_of_bounds_sign_index() {
         let (w, unsigned) = setup();
         let opts = SignOptions {
+            signing_addresses: None,
             sign_inputs: Some(vec![5]),
             sighash: None,
             finalize: false,
@@ -159,6 +263,7 @@ mod tests {
     fn prepare_external_rejects_duplicate_sign_index() {
         let (w, unsigned) = setup();
         let opts = SignOptions {
+            signing_addresses: None,
             sign_inputs: Some(vec![0, 0]),
             sighash: None,
             finalize: false,
@@ -174,6 +279,7 @@ mod tests {
         let (w, unsigned) = setup();
         // 0x83 = SIGHASH_SINGLE | ANYONECANPAY — disallowed.
         let opts = SignOptions {
+            signing_addresses: None,
             sign_inputs: None,
             sighash: Some(0x83),
             finalize: false,
@@ -477,14 +583,67 @@ mod tests {
 
         let sign_error = wallet.sign_psbt(&unsigned, None).unwrap_err();
         assert!(
-            sign_error.contains("would burn inscription"),
+            crate::review_facts::parse_review_blocked_error(&sign_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::InscriptionBurn),
             "{sign_error}"
         );
         let prepare_error = wallet
             .prepare_external_sign_psbt(&unsigned, None)
             .unwrap_err();
         assert!(
-            prepare_error.contains("would burn inscription"),
+            crate::review_facts::parse_review_blocked_error(&prepare_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::InscriptionBurn),
+            "{prepare_error}"
+        );
+    }
+
+    #[test]
+    fn signing_and_external_preparation_reject_nonzero_op_return_inscription_burn() {
+        use crate::ordinals::types::{Inscription, Satpoint};
+
+        let (mut wallet, unsigned) = setup();
+        let mut psbt = decode(&unsigned);
+        psbt.unsigned_tx.output[0].script_pubkey = ScriptBuf::new_op_return([]);
+        let outpoint = psbt.unsigned_tx.input[0].previous_output;
+        let op_return_psbt = b64(&psbt.serialize());
+
+        wallet
+            .apply_verified_ordinals_update(
+                vec![Inscription {
+                    id: "op-return-burn-test-inscription".to_string(),
+                    number: 1,
+                    satpoint: Satpoint {
+                        outpoint,
+                        offset: 0,
+                    },
+                    content_type: None,
+                    value: Some(50_000),
+                    content_length: None,
+                    timestamp: None,
+                }],
+                [outpoint].into_iter().collect(),
+                Vec::new(),
+                [outpoint].into_iter().collect(),
+                wallet.chain_state_generation(),
+            )
+            .unwrap();
+
+        let sign_error = wallet.sign_psbt(&op_return_psbt, None).unwrap_err();
+        assert!(
+            crate::review_facts::parse_review_blocked_error(&sign_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::InscriptionBurn),
+            "{sign_error}"
+        );
+        let prepare_error = wallet
+            .prepare_external_sign_psbt(&op_return_psbt, None)
+            .unwrap_err();
+        assert!(
+            crate::review_facts::parse_review_blocked_error(&prepare_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::InscriptionBurn),
             "{prepare_error}"
         );
     }
@@ -509,7 +668,9 @@ mod tests {
             setup_with_values(2_000_000, 2_000_000 - absurd_fee);
         let software_error = software_wallet.sign_psbt(&software_psbt, None).unwrap_err();
         assert!(
-            software_error.contains("absurd mining fee"),
+            crate::review_facts::parse_review_blocked_error(&software_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::FeePolicyExceeded),
             "{software_error}"
         );
 
@@ -518,7 +679,9 @@ mod tests {
             .prepare_external_sign_psbt(&external_psbt, None)
             .unwrap_err();
         assert!(
-            external_error.contains("absurd mining fee"),
+            crate::review_facts::parse_review_blocked_error(&external_error)
+                .is_some_and(|reason| reason.code
+                    == crate::review_facts::ReviewBlockedCodeV1::FeePolicyExceeded),
             "{external_error}"
         );
     }
@@ -776,6 +939,7 @@ mod tests {
         let mut next = dummy_tx(25_000, existing.txout.script_pubkey, 2);
         next.input[0].previous_output = existing.outpoint;
         let mut graph = TxGraph::<ConfirmationBlockTime>::default();
+        let next = crate::tests::sign_owned_spend(&wallet, next);
         let next_txid = next.compute_txid();
         let _ = graph.insert_tx(next);
         let _ = graph.insert_seen_at(next_txid, 2_000);

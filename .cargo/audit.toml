@@ -1,0 +1,21 @@
+# Advisories accepted for `cargo audit --deny warnings` (see RELEASING.md).
+# Re-check each entry before every release; remove it once it can be fixed.
+[advisories]
+ignore = [
+    # chrono is unmaintained. It is only an optional dependency of serde_with
+    # (via ordinals) whose chrono feature is off: locked, never built.
+    "RUSTSEC-2026-0543",
+    # heapless 0.8 unsoundness. faster-hex 0.10 declares heapless only for builds
+    # without its `alloc` feature; Cargo cannot gate that target-table dependency
+    # on a feature, so heapless is built but unused (zinc-core and nostr enable
+    # `alloc`). Every fixed faster-hex release needs Rust 1.95, above the 1.88 MSRV.
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+]
