@@ -565,7 +565,7 @@ mod tests {
     fn endpoint_policy_rejects_plaintext_remote_credentials_and_hidden_paths() {
         for input in [
             "tcp://example.org:50001",
-            "tcp://docker.lan:60001",
+            "tcp://electrum.lan:60001",
             "ssl://user:pass@example.org:50002",
             "ssl://example.org:50002/path",
             "ssl://example.org:50002?q=secret",
