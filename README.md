@@ -9,8 +9,8 @@
 <h1 align="center">zinc-core</h1>
 
 <p align="center">
-  Bitcoin and Ordinals wallet engine for Rust and WebAssembly, used by the
-  <a href="https://zincwallet.app">Zinc wallet</a>.
+  Bitcoin, Ordinals and Runes wallet engine, powering
+  <a href="https://zincwallet.app">Zinc</a>.
 </p>
 
 <p align="center">
