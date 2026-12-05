@@ -3436,7 +3436,7 @@ version = "0.13.0"
 dependencies = [
  "aes-gcm",
  "argon2",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bdk_chain",
  "bdk_wallet",
  "bip39",
