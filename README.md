@@ -91,9 +91,6 @@ Key capabilities:
 
 ## Installation
 
-Version 0.13.0 is an unreleased candidate. Until publication, build this workspace
-from source; the registry dependency below describes the intended release.
-
 ```toml
 [dependencies]
 zinc-core = "0.13.0"

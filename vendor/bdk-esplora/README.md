@@ -1,7 +1,6 @@
 # Zinc BDK Esplora adapter
 
-This is the Zinc-maintained `zinc-bdk-esplora` package, version 0.1.0 (unreleased
-candidate). Upstream documentation is retained below for API context. Install
+This is the Zinc-maintained `zinc-bdk-esplora` package, version 0.1.0. Upstream documentation is retained below for API context. Install
 this package explicitly to use it with Zinc Core 0.13.0:
 
 ```toml
@@ -10,7 +9,7 @@ bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0" }
 
 See [Zinc changes](ZINC-PATCH.md) for provenance, differences and test setup.
 The upstream installation and release instructions below refer to upstream,
-not to this candidate.
+not to this package.
 
 ---
 

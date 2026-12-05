@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+All notable changes to this project will be documented in this file.
 
+## [0.13.0] - 2026-12-04
+
+### Offers, CPFP and restore
 - Add `build_offer_psbt` (and `ZincWallet::build_offer_psbt`), which builds the
   buyer offer transaction without signing it, so a host can review it and
   obtain approval before any signature exists. `create_offer` is unchanged and
@@ -14,11 +17,13 @@
   `restore_batch` group lookup for reviewed hosted `mempool/electrs` backends.
   `discoverImportPath`, pacing and other chain reads are unchanged.
 
-All notable changes to this project will be documented in this file.
-
-## [Unreleased]
-
 ### Generic signing interoperability
+- Sign inscription reveals in PSBT batches: one approved reveal leaf per input,
+  using the reveal signer's existing approval, planned as a script-path
+  operation and finalized. A reveal of a plain commit in the same batch is
+  reviewed from the wallet's own classification; `batchRevealEntryIds` names
+  those entries. Every other script path stays refused, and device batches,
+  purchases and sales still refuse script paths.
 - Return versioned Core-owned review facts and typed findings for exact batch
   entries; classify informational incoming postage from authenticated sat flow
   and actual commitments without English-warning or marketplace-name policy.
@@ -65,8 +70,6 @@ All notable changes to this project will be documented in this file.
   versions 1/2 and confirmed foreign parents. Generic scripts, unconfirmed
   packages, seller partial signing and hardware batches are outside this slice.
 
-## [0.13.0] - Unreleased candidate
-
 ### Signing security
 - Authenticate supplied previous transactions against their outpoints and declared
   outputs, including foreign, finalized and unselected inputs. Selected non-Taproot
@@ -82,18 +85,24 @@ All notable changes to this project will be documented in this file.
   transport behavior and wallet/vault formats remain unchanged.
 - Raise the Rustls security floor to 0.23.46 for the October 14 advisories;
   both native Core and the optional blocking helper enforce the patched floor.
-- Resolve patched Rustls, Quinn Proto and Faster-Hex versions without advisory
-  suppression. The helper blocking TLS backend no longer uses Rustls 0.21 or
-  WebPKI 0.101.
+- Resolve patched Rustls, Quinn Proto and Faster-Hex versions. The helper
+  blocking TLS backend no longer uses Rustls 0.21 or WebPKI 0.101.
 - Enforce their minimum safe versions in dependency manifests as well as the
   repository lockfile, so downstream consumers cannot retain affected versions
   in their own lockfiles. The Quinn floor does not enable HTTP/3.
 - Add the named `zinc-minreq` helper for a TLS-only compatibility backport. Its
   client-local crypto provider preserves the host's process-wide selection;
   Minreq 2 HTTP/status/header/proxy behavior is retained. Upstream ISC notices
-  are preserved. The package remains unpublished with the other helpers.
+  are preserved.
 - Keep the sanitized backend-error envelope compatible when consumers also
   enable the helper's blocking features.
+- Lock Quinn Proto 0.11.19, Quinn UDP 0.5.16, Url 2.5.9 and Rustix 1.1.6 for
+  current RustSec advisories, and replace yanked Nostr and Pin-Project-Lite
+  releases.
+- Accept, with recorded reasons in `deny.toml` and `.cargo/audit.toml`, the
+  advisories that cannot be fixed within the Rust 1.88 MSRV: unmaintained
+  `pin-utils` (dev-only) and `chrono` (locked, never built), and the `heapless`
+  0.8 warnings from code that Faster-Hex 0.10 compiles out when `alloc` is on.
 
 ### Packaging
 - Replace workspace-only Esplora overrides with explicit `zinc-esplora-client`
@@ -102,8 +111,8 @@ All notable changes to this project will be documented in this file.
   forks with upstream notices retained, not official upstream releases.
 - Use published BDK Chain 0.23.4 and Core 0.6.4 for the reorg-eviction and full
   revealed-range scan fixes. The adapter derives from BDK Esplora 0.22.3.
-- The dependency packages must be published before Core 0.13.0. No packages or
-  source tags have been published as part of preparing this candidate.
+- The helper packages are published before Core 0.13.0, which depends on their
+  exact versions.
 
 ### Build checks
 - Restore clean formatting and strict Clippy checks; keep native Tokio/mock-server

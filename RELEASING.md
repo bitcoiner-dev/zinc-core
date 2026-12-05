@@ -1,11 +1,11 @@
 # Release preparation
 
-The 0.13.0 candidate is local and unpublished. These commands build and verify
-artifacts; they do not publish crates or create a GitHub release.
+These commands build and verify artifacts; they do not publish crates or create
+a GitHub release.
 
 ## Package layout
 
-| Package | Candidate version | Role |
+| Package | Version | Role |
 | --- | --- | --- |
 | zinc-minreq | 0.1.0 | Blocking HTTP compatibility with a patched, client-local Rustls provider |
 | zinc-esplora-client | 0.1.0 | Esplora client with Zinc request admission and current-state APIs |
@@ -52,7 +52,7 @@ available from the registry, verify the next package against that registry.
 Verify a new native and WASM consumer with no local paths or patch overrides.
 Publish matching source and checksum artifacts to GitHub only after those checks.
 
-This candidate has sanitized local Git history. A local metadata rewrite does
-not remove old attribution from existing public copies. Resolve how to introduce
-the sanitized history before moving any existing public branch or tag. Preserve
-third-party copyright and contribution notices.
+The public default branch rejects force pushes, so release commits must reach it
+as fast-forwards. Commit as the project identity, check new history for personal
+names, emails and local paths before pushing it, and preserve third-party
+copyright and contribution notices.
