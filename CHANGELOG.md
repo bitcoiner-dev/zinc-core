@@ -70,6 +70,20 @@ All notable changes to this project will be documented in this file.
   versions 1/2 and confirmed foreign parents. Generic scripts, unconfirmed
   packages, seller partial signing and hardware batches are outside this slice.
 
+### Experimental
+These APIs are public in 0.13.0 but are still being qualified across native,
+WASM and application hosts; their contracts may change in a minor release.
+- PSBT batch requests: `PsbtBatchRequestV1`, `preflight_psbt_batch_plan`,
+  `sign_psbt_batch` and their WASM exports (described above).
+- Add BIP-322 simple message proofs: `ZincWallet::sign_message_simple` and
+  `message_signing::verify_simple`, with WASM `sign_message_proof`. Only P2WPKH
+  and BIP86 P2TR key-path proofs are supported; official CC0 vectors are in
+  `assets/bip322/`. The legacy `sign_message` API is unchanged.
+- Add fixed-consideration sale and offer request reviews on the batch contract,
+  bound to current classification and confirmed, unspent prevouts from the
+  configured Esplora and Ord sources. Signing never broadcasts or proves
+  settlement.
+
 ### Signing security
 - Authenticate supplied previous transactions against their outpoints and declared
   outputs, including foreign, finalized and unselected inputs. Selected non-Taproot

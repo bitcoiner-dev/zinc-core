@@ -20,6 +20,12 @@
 //!
 //! Additional examples are available in `examples/`:
 //! `wallet_setup`, `sync_and_balance`, and `psbt_sign_audit`.
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/v0.13.0/assets/zinc-icon.svg"
+)]
+#![doc(
+    html_favicon_url = "https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/v0.13.0/assets/zinc-icon.svg"
+)]
 
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_arch = "wasm32", test))]

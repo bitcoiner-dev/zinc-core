@@ -7901,7 +7901,7 @@ impl ZincWallet {
         Ok(foreign > 0)
     }
 
-    /// Entry ids [`Self::in_batch_reveal`] reviews locally. Hosts skip the
+    /// Entry ids that the wallet reviews locally as batch reveals. Hosts skip the
     /// backend generic review for exactly these entries, and use the wallet's
     /// own analysis for their display.
     pub fn batch_reveal_entry_ids(
