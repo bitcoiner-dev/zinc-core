@@ -35,23 +35,9 @@ async-https-rustls = [
     "async",
     "esplora-client/async-https-rustls",
 ]
-blocking = ["esplora-client/blocking"]
-blocking-https = [
-    "blocking",
-    "esplora-client/blocking-https",
-]
-blocking-https-native = [
-    "blocking",
-    "esplora-client/blocking-https-native",
-]
-blocking-https-rustls = [
-    "blocking",
-    "esplora-client/blocking-https-rustls",
-]
 default = [
     "std",
     "async-https",
-    "blocking-https",
 ]
 std = ["bdk_core/std"]
 tokio = ["esplora-client/tokio"]

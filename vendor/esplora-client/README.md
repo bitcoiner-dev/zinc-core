@@ -7,6 +7,9 @@ this package explicitly to use it with Zinc Core 0.13.0:
 esplora-client = { package = "zinc-esplora-client", version = "=0.1.0" }
 ```
 
+This package is async-only: upstream's blocking client, its `blocking*`
+features and its Minreq HTTP backend are not included.
+
 See [Zinc changes](ZINC-PATCH.md) for provenance, differences and test setup.
 The upstream installation and release instructions below refer to upstream,
 not to this package.

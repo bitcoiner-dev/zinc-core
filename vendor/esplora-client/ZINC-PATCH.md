@@ -1,8 +1,8 @@
 # Zinc Esplora extensions
 
 Source: crates.io `esplora-client` 0.12.3, MIT (LICENSE retained).
-The retained fork changes the async client, API types and blocking compatibility
-surface. This is more than a transport hook; review the complete fork before
+The retained fork changes the async client and API types, and removes the
+blocking client. This is more than a transport hook; review the complete fork before
 replacing it with a published upstream version.
 
 The runtime `Sleeper` gains default no-op before-request/after-response hooks.
@@ -22,15 +22,12 @@ working. Core and `zinc-bdk-esplora` depend explicitly on this package. Consumer
 do not need a `[patch]` table. It is a Zinc-maintained fork, not an official
 Esplora Client release.
 
-Upstream authors and the MIT notice are retained. The inherited in-crate
-regtest suite is available via explicit `cargo test -p zinc-esplora-client --lib`
-with `BITCOIND_EXE` and `ELECTRS_EXE` supplied by the caller. It is excluded from
-automatic workspace library tests, and binary-download dependency features are
-disabled. Core's mock-server contracts exercise Zinc's extensions without those
-daemons. No production implementation was changed to introduce the new package.
+Upstream authors and the MIT notice are retained. Core's mock-server contracts
+exercise Zinc's extensions without Bitcoin or Electrs daemons. No production implementation was changed to introduce the new package.
 
-The blocking HTTP client now uses the explicitly named `zinc-minreq` package
-under its existing `minreq` dependency alias. Its Rustls backend is updated to
-patched releases with a client-local crypto provider. Minreq 2 request/status/
-proxy behavior is retained; the named package has a distinct Rust type identity.
-See ../minreq/ZINC-PATCH.md for exact source provenance and the TLS-only patch.
+The fork is async-only. Upstream's blocking client (`BlockingClient`,
+`Builder::build_blocking`, the `Error::Minreq` variant and the `blocking*`
+features) and its Minreq HTTP dependency are removed; Core uses only the async
+client. The inherited daemon-based test suite compared the blocking and async
+clients, so it is removed with them, together with its `electrsd` and
+`lazy_static` dev-dependencies.

@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 //! # Stop Gap
 //!
-//! [`EsploraExt::full_scan`] takes in a `stop_gap` input which is defined as the maximum number of
+//! [`EsploraAsyncExt::full_scan`] takes in a `stop_gap` input which is defined as the maximum number of
 //! consecutive unused script pubkeys to scan transactions for before stopping.
 //!
 //! For example, with a `stop_gap` of 3, `full_scan` will keep scanning until it encounters 3
@@ -14,11 +14,10 @@
 //!
 //! A `stop_gap` of 0 will be treated as a `stop_gap` of 1.
 //!
-//! # Async
+//! # Async only
 //!
-//! Just like how [`EsploraExt`] extends the functionality of an
-//! [`esplora_client::BlockingClient`], [`EsploraAsyncExt`] is the async version which extends
-//! [`esplora_client::AsyncClient`].
+//! [`EsploraAsyncExt`] extends [`esplora_client::AsyncClient`]. Zinc's package does not include
+//! upstream's blocking `EsploraExt`.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use bdk_core::bitcoin::{Amount, OutPoint, TxOut, Txid};
@@ -26,11 +25,6 @@ use bdk_core::{BlockId, ConfirmationBlockTime, TxUpdate};
 use esplora_client::TxStatus;
 
 pub use esplora_client;
-
-#[cfg(feature = "blocking")]
-mod blocking_ext;
-#[cfg(feature = "blocking")]
-pub use blocking_ext::*;
 
 #[cfg(feature = "async")]
 mod async_ext;

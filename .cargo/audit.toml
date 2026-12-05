@@ -2,9 +2,6 @@
 # Re-check each entry before every release; remove it once it can be fixed.
 [advisories]
 ignore = [
-    # pin-utils is unmaintained. Only reached through electrsd, a dev-dependency
-    # for the opt-in Esplora daemon tests; not built for any published crate.
-    "RUSTSEC-2026-0441",
     # chrono is unmaintained. It is only an optional dependency of serde_with
     # (via ordinals) whose chrono feature is off: locked, never built.
     "RUSTSEC-2026-0543",

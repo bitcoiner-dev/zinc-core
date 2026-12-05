@@ -12,9 +12,7 @@ all-features = true
 [advisories]
 # Keep in step with .cargo/audit.toml, which also lists advisories that
 # cargo-deny does not report for this workspace.
-ignore = [
-    { id = "RUSTSEC-2026-0441", reason = "pin-utils is unmaintained; it is reached only through electrsd, a dev-dependency for the opt-in Esplora daemon tests, and is not built for any published crate" },
-]
+ignore = []
 
 [licenses]
 allow = [

@@ -83,19 +83,11 @@ All notable changes to this project will be documented in this file.
   comparison fixes, including consumers with their own lockfiles.
 - Require Tokio 1.53.3 or newer for its I/O-safety API correction. Existing
   transport behavior and wallet/vault formats remain unchanged.
-- Raise the Rustls security floor to 0.23.46 for the October 14 advisories;
-  both native Core and the optional blocking helper enforce the patched floor.
-- Resolve patched Rustls, Quinn Proto and Faster-Hex versions. The helper
-  blocking TLS backend no longer uses Rustls 0.21 or WebPKI 0.101.
+- Raise the Rustls security floor to 0.23.46 for the October 14 advisories.
+- Resolve patched Rustls, Quinn Proto and Faster-Hex versions.
 - Enforce their minimum safe versions in dependency manifests as well as the
   repository lockfile, so downstream consumers cannot retain affected versions
   in their own lockfiles. The Quinn floor does not enable HTTP/3.
-- Add the named `zinc-minreq` helper for a TLS-only compatibility backport. Its
-  client-local crypto provider preserves the host's process-wide selection;
-  Minreq 2 HTTP/status/header/proxy behavior is retained. Upstream ISC notices
-  are preserved.
-- Keep the sanitized backend-error envelope compatible when consumers also
-  enable the helper's blocking features.
 - Require BDK Wallet 3.2.1. Unconfirmed transactions that spend wallet-owned
   outputs are applied only when those inputs' signatures verify, so a chain
   source cannot forge a pending spend of the wallet's coins. It also brings
@@ -106,17 +98,20 @@ All notable changes to this project will be documented in this file.
   1.1.6 for current RustSec advisories; replace yanked Nostr and
   Pin-Project-Lite releases. Refresh the other locked dependencies to their
   latest compatible releases, including Rustls 0.23.48 and Tokio 1.54.1. Core
-  and `zinc-minreq` keep the Ring TLS provider, which Rustls 0.23.48 deprecates.
-- Accept, with recorded reasons in `deny.toml` and `.cargo/audit.toml`, the
-  advisories that cannot be fixed within the Rust 1.88 MSRV: unmaintained
-  `pin-utils` (dev-only) and `chrono` (locked, never built), and the `heapless`
-  0.8 warnings from code that Faster-Hex 0.10 compiles out when `alloc` is on.
+  keeps the Ring TLS provider, which Rustls 0.23.48 deprecates.
+- Accept, with recorded reasons in `.cargo/audit.toml`, the advisories that
+  cannot be fixed within the Rust 1.88 MSRV: unmaintained `chrono` (locked,
+  never built) and the `heapless` 0.8 warnings from code that Faster-Hex 0.10
+  compiles out when `alloc` is on.
 
 ### Packaging
 - Replace workspace-only Esplora overrides with explicit `zinc-esplora-client`
   and `zinc-bdk-esplora` packages, both initially version 0.1.0. Consumers no
   longer need to reproduce hidden `[patch]` entries. These are Zinc-maintained
   forks with upstream notices retained, not official upstream releases.
+- Both helpers are async-only. Upstream's blocking Esplora client, BDK's
+  blocking `EsploraExt` and their Minreq HTTP backend are not included; Core
+  never used them.
 - Use published BDK Chain 0.23.4 and Core 0.6.4 for the reorg-eviction and full
   revealed-range scan fixes. The adapter derives from BDK Esplora 0.22.3.
 - The helper packages are published before Core 0.13.0, which depends on their

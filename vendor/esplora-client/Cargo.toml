@@ -47,28 +47,7 @@ async-https-rustls-manual-roots = [
     "async",
     "reqwest/rustls-tls-manual-roots",
 ]
-blocking = [
-    "minreq",
-    "minreq/proxy",
-]
-blocking-https = [
-    "blocking",
-    "minreq/https",
-]
-blocking-https-bundled = [
-    "blocking",
-    "minreq/https-bundled",
-]
-blocking-https-native = [
-    "blocking",
-    "minreq/https-native",
-]
-blocking-https-rustls = [
-    "blocking",
-    "minreq/https-rustls",
-]
 default = [
-    "blocking",
     "async",
     "async-https",
     "tokio",
@@ -100,13 +79,6 @@ package = "hex-conservative"
 [dependencies.log]
 version = "^0.4"
 
-[dependencies.minreq]
-package = "zinc-minreq"
-version = "=0.1.0"
-path = "../minreq"
-features = ["json-using-serde"]
-optional = true
-
 [dependencies.reqwest]
 version = "0.12"
 features = ["json", "stream"]
@@ -126,15 +98,6 @@ default-features = false
 version = "1"
 features = ["time"]
 optional = true
-
-[dev-dependencies.electrsd]
-version = "0.33.0"
-features = [
-    "legacy",
-]
-
-[dev-dependencies.lazy_static]
-version = "1.4.0"
 
 [dev-dependencies.tokio]
 version = "1.20.1"
