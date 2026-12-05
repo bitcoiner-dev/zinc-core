@@ -141,7 +141,9 @@ async fn run_case(case: &str) {
         psbt.inputs[0].sighash_type = Some(bitcoin::EcdsaSighashType::All.into());
         psbt.inputs[1].sighash_type = Some(bitcoin::EcdsaSighashType::All.into());
     }
-    psbt.inputs[3].redeem_script = original.inputs[1].redeem_script.clone();
+    psbt.inputs[3]
+        .redeem_script
+        .clone_from(&original.inputs[1].redeem_script);
     psbt.inputs[2].sighash_type = Some(bitcoin::TapSighashType::SinglePlusAnyoneCanPay.into());
     psbt.inputs[2].tap_scripts.insert(
         spend
@@ -254,9 +256,7 @@ async fn run_case(case: &str) {
     }
     let applied = wallet.apply_generic_psbt_review(resolved.unwrap());
     if case == "wrong-selector" {
-        let error = applied
-            .err()
-            .expect("foreign input selector must fail after parent resolution");
+        let error = applied.expect_err("foreign input selector must fail after parent resolution");
         assert_eq!(
             error,
             "Security Violation: Requested input #2 is not owned by this wallet"

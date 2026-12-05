@@ -379,7 +379,10 @@ async fn connect(endpoint: &NotificationEndpoint) -> Result<Box<dyn Socket>, Not
     if !endpoint.tls {
         return Ok(Box::new(stream));
     }
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let roots = webpki_roots::TLS_SERVER_ROOTS
+        .iter()
+        .cloned()
+        .collect::<rustls::RootCertStore>();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

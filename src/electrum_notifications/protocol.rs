@@ -273,7 +273,7 @@ fn header_status(value: &Value) -> Result<(u64, bitcoin::BlockHash), Notificatio
     let height = value
         .get("height")
         .and_then(Value::as_u64)
-        .filter(|height| *height <= u64::from(u32::MAX))
+        .filter(|height| u32::try_from(*height).is_ok())
         .ok_or(NotificationFailure::Protocol)?;
     Ok((
         height,

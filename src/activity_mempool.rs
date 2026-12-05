@@ -74,7 +74,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<String>, ()> {
                 || row
                     .get("status")
                     .and_then(|s| s.get("confirmed"))
-                    .and_then(|v| v.as_bool())
+                    .and_then(serde_json::Value::as_bool)
                     != Some(false)
             {
                 return Err(());

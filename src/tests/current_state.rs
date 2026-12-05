@@ -924,7 +924,7 @@ async fn cached_funding_body_uses_fresh_utxo_confirmation_evidence() {
             server.mock("GET", path.as_str())
                 .match_header("cache-control", "no-cache, no-store")
                 .with_body(json!({
-                    "chain_stats":{"tx_count":1,"funded_txo_count":2,"funded_txo_sum":950000,"spent_txo_count":1,"spent_txo_sum":900000},
+                    "chain_stats":{"tx_count":1,"funded_txo_count":2,"funded_txo_sum":950_000,"spent_txo_count":1,"spent_txo_sum":900_000},
                     "mempool_stats":{"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,"spent_txo_count":0,"spent_txo_sum":0}
                 }).to_string()).expect(1).create_async().await,
             server.mock("GET", format!("{path}/utxo").as_str())
@@ -936,7 +936,7 @@ async fn cached_funding_body_uses_fresh_utxo_confirmation_evidence() {
                 .with_header("cache-control", "public, max-age=157784630")
                 .with_body(json!({
                     "txid":reported_id,"version":2,"locktime":0,
-                    "vin":[{"txid":tx.input[0].previous_output.txid,"vout":0,"prevout":{"scriptpubkey":"","value":951000},
+                    "vin":[{"txid":tx.input[0].previous_output.txid,"vout":0,"prevout":{"scriptpubkey":"","value":951_000},
                         "scriptsig":"","sequence":tx.input[0].sequence.to_consensus_u32(),"is_coinbase":false}],
                     "vout":encoded_outputs,
                     "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,"status":cached
@@ -1006,7 +1006,7 @@ async fn funding_body_cache_preserves_proxy_auth_and_opaque_transport() {
     let body = json!({
         "txid":tx.compute_txid(),"version":2,"locktime":0,
         "vin":[{"txid":tx.input[0].previous_output.txid,"vout":0,
-            "prevout":{"scriptpubkey":"","value":951000},"scriptsig":"",
+            "prevout":{"scriptpubkey":"","value":951_000},"scriptsig":"",
             "sequence":tx.input[0].sequence.to_consensus_u32(),"is_coinbase":false}],
         "vout":tx.output.iter().map(|o|json!({"scriptpubkey":o.script_pubkey.to_hex_string(),"value":o.value.to_sat()})).collect::<Vec<_>>(),
         "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,"status":{"confirmed":false}

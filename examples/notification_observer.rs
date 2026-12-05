@@ -1,5 +1,5 @@
 //! Read-only native notification test peer. Input is bounded JSON lines:
-//! {"generation":1,"scripts":["<public script hex>"]}, or null to retire.
+//! `{"generation":1,"scripts":["<public script hex>"]}`, or `null` to retire.
 //! The endpoint is an explicit argument; no default provider is contacted.
 //! Output contains transport state only, never scripts, keys or server payloads.
 

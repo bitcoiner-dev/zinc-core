@@ -224,7 +224,7 @@ mod tests {
             Err(ScopeError::CoverageLimit)
         );
         let repeated =
-            std::iter::repeat(ScriptBuf::from_bytes(vec![0x51])).take(MAX_INPUT_SCRIPTS + 1);
+            std::iter::repeat_n(ScriptBuf::from_bytes(vec![0x51]), MAX_INPUT_SCRIPTS + 1);
         assert_eq!(
             WatchScope::from_scripts(1, Network::Regtest, repeated),
             Err(ScopeError::CoverageLimit)

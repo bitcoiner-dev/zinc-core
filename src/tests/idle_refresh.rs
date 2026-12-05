@@ -212,13 +212,13 @@ async fn probe(wallet: &mut ZincWallet, server: &mut mockito::Server, bad: &str)
                 tip_body.clone().into_bytes()
             }
         })
-        .expect(if bad == "malformed-tip" {
-            1
-        } else if bad == "ord-ahead" || bad == "ord-behind" {
-            1
-        } else {
-            2
-        })
+        .expect(
+            if bad == "malformed-tip" || bad == "ord-ahead" || bad == "ord-behind" {
+                1
+            } else {
+                2
+            },
+        )
         .create_async()
         .await;
     let ord_read = server
@@ -755,7 +755,7 @@ async fn pending_transaction_eviction_requires_fresh_reconciliation_before_any_s
     assert!(wallet
         .capture_idle_refresh(&server.url(), &server.url())
         .is_none());
-    let _ = wallet
+    wallet
         .vault_wallet
         .apply_evicted_txs([(pending_id, crate::builder::wasm_now_secs())]);
     apply_base(&mut wallet, Some(&server.url()), tx.as_ref(), true);
