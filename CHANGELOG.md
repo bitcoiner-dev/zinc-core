@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Documentation
+- Use absolute image URLs for the README logo. crates.io rewrites only the
+  `<img>` fallback of a `<picture>`, so the relative `<source>` paths showed a
+  broken image on the 0.13.0 crate page.
+
 ## [0.13.0] - 2026-12-04
 
 ### Offers, CPFP and restore

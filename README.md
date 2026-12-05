@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/zinc-mark-flat.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/zinc-mark-flat-light.svg">
-    <img src="./assets/zinc-mark-flat-light.svg" alt="Zinc" width="120">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/main/assets/zinc-mark-flat.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/main/assets/zinc-mark-flat-light.svg">
+    <img src="https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/main/assets/zinc-mark-flat-light.svg" alt="Zinc" width="120">
   </picture>
 </p>
 
