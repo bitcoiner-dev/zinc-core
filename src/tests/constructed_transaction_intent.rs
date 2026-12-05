@@ -354,7 +354,10 @@ mod tests {
         let original = decode(&encoded);
         let original_txid = original.unsigned_tx.compute_txid();
         let mut graph = TxGraph::<ConfirmationBlockTime>::default();
-        let _ = graph.insert_tx(original.unsigned_tx.clone());
+        let _ = graph.insert_tx(crate::tests::sign_owned_spend(
+            &wallet,
+            original.unsigned_tx.clone(),
+        ));
         let _ = graph.insert_seen_at(original_txid, 2_000);
         wallet
             .payment_wallet

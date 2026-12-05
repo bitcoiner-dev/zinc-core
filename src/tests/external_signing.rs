@@ -939,6 +939,7 @@ mod tests {
         let mut next = dummy_tx(25_000, existing.txout.script_pubkey, 2);
         next.input[0].previous_output = existing.outpoint;
         let mut graph = TxGraph::<ConfirmationBlockTime>::default();
+        let next = crate::tests::sign_owned_spend(&wallet, next);
         let next_txid = next.compute_txid();
         let _ = graph.insert_tx(next);
         let _ = graph.insert_seen_at(next_txid, 2_000);

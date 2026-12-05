@@ -2152,13 +2152,19 @@ impl ZincWallet {
             master_xprv.private_key.non_secure_erase();
         }
 
-        self.vault_wallet
-            .set_keymap(KeychainKind::External, Default::default());
-        self.vault_wallet
-            .set_keymap(KeychainKind::Internal, Default::default());
-        if let Some(payment_wallet) = &mut self.payment_wallet {
-            payment_wallet.set_keymap(KeychainKind::External, Default::default());
-            payment_wallet.set_keymap(KeychainKind::Internal, Default::default());
+        // bdk_wallet 3.2 deprecates wallet-held keymaps but still stores them;
+        // keep clearing them while the API exists. Signing never reads them:
+        // it uses temporary signer containers (`sign_with_temporary_signers`).
+        #[allow(deprecated)]
+        {
+            self.vault_wallet
+                .set_keymap(KeychainKind::External, Default::default());
+            self.vault_wallet
+                .set_keymap(KeychainKind::Internal, Default::default());
+            if let Some(payment_wallet) = &mut self.payment_wallet {
+                payment_wallet.set_keymap(KeychainKind::External, Default::default());
+                payment_wallet.set_keymap(KeychainKind::Internal, Default::default());
+            }
         }
 
         self.kind = WalletKind::WatchAddress(watched_address);

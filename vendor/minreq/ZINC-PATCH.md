@@ -22,7 +22,11 @@ those contracts and still needs an explicit provider when combined with Core.
 The named crate has a distinct Rust type identity from upstream Minreq;
 consumers of raw request/error types must use this package under the alias.
 
-Rustls requires at least 0.23.45 and WebPKI at least 0.103.13. Native certificate
+Rustls requires at least 0.23.46 and WebPKI at least 0.103.16. Native certificate
 loading and root dependencies are migrated accordingly. The package uses Zinc's
 Rust 1.88 floor. Original upstream source and documentation otherwise remain
 unchanged; this patch is not a general HTTP-client security audit.
+
+Rustls 0.23.48 deprecates the Ring provider because it has no post-quantum key
+exchange. This client keeps Ring, with the deprecation allowed where it is
+selected; moving to another provider is a separate, reviewed change.

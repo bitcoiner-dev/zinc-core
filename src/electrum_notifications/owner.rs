@@ -383,6 +383,9 @@ async fn connect(endpoint: &NotificationEndpoint) -> Result<Box<dyn Socket>, Not
         .iter()
         .cloned()
         .collect::<rustls::RootCertStore>();
+    // rustls 0.23.48 deprecates the ring provider because it lacks post-quantum
+    // key exchange. Moving to another provider is a separate, reviewed change.
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

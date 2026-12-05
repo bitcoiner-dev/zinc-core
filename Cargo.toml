@@ -51,7 +51,7 @@ log = "0.4"
 web-time = "1.1.0"
 
 # BDK & Bitcoin
-bdk_wallet = "3.1.0"
+bdk_wallet = "3.2.1"
 bdk_chain = "0.23.4"
 bitcoin = { version = "0.32", default-features = false, features = ["secp-lowmemory", "secp-recovery", "std"] }
 ordinals = "0.0.15"
@@ -89,7 +89,7 @@ rustls-webpki = { version = "0.103.16", default-features = false }
 webpki-roots = "1.0.10"
 # This floor does not enable Reqwest HTTP/3. It also protects consumers that
 # activate that transport through feature unification in their own workspace.
-quinn-proto = { version = "0.11.18", default-features = false }
+quinn-proto = { version = "0.11.19", default-features = false }
 bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0", path = "vendor/bdk-esplora", default-features = false, features = ["async-https-rustls"] }
 esplora-client = { package = "zinc-esplora-client", version = "=0.1.0", path = "vendor/esplora-client", default-features = false, features = ["async-https-rustls"] }
 reqwest = { version = "0.12.5", default-features = false, features = ["json", "rustls-tls", "stream"] }

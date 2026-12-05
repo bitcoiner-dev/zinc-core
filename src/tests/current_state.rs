@@ -349,7 +349,7 @@ fn bdk_selects_replacement_without_forgetting_original_spend() {
     wallet
         .apply_current_state(update(&wallet, &tx, &[0]), None)
         .unwrap();
-    let original = spending(&tx);
+    let original = crate::tests::sign_owned_spend(&wallet, spending(&tx));
     let mut pending = update(&wallet, &tx, &[]);
     pending.update.tx_update.txs.push(original.clone().into());
     pending
@@ -363,6 +363,7 @@ fn bdk_selects_replacement_without_forgetting_original_spend() {
     let mut replacement = original.clone();
     replacement.output[0].value = Amount::from_sat(48_000);
     replacement.output[0].script_pubkey = wallet.peek_taproot_address(0).script_pubkey();
+    let replacement = crate::tests::sign_owned_spend(&wallet, replacement);
     let mut replaced = update(&wallet, &tx, &[]);
     replaced
         .update
@@ -391,6 +392,47 @@ fn bdk_selects_replacement_without_forgetting_original_spend() {
     assert_eq!(wallet.list_utxos().len(), 1);
     assert_eq!(wallet.get_raw_balance().total().to_sat(), 48_000);
     assert!(!wallet.asset_state_is_current());
+}
+
+#[test]
+fn forged_unconfirmed_spend_of_owned_output_is_rejected() {
+    // A chain source can return an unsigned or forged transaction spending the
+    // wallet's coins. bdk_wallet rejects unconfirmed spends of owned outputs
+    // whose signatures do not verify, so it can neither hide the coin nor
+    // displace a real spend; the same spend is accepted once validly signed.
+    let mut wallet = wallet();
+    let tx = funding(&wallet);
+    wallet
+        .apply_current_state(update(&wallet, &tx, &[0]), None)
+        .unwrap();
+    let forged = spending(&tx);
+    let mut pending = update(&wallet, &tx, &[0]);
+    pending.update.tx_update.txs.push(forged.clone().into());
+    pending
+        .update
+        .tx_update
+        .seen_ats
+        .insert((forged.compute_txid(), 1001));
+    wallet.apply_current_state(pending, None).unwrap();
+    assert!(wallet
+        .vault_wallet
+        .tx_graph()
+        .get_tx(forged.compute_txid())
+        .is_none());
+    assert!(!monitored_transactions(&wallet).contains(&forged.compute_txid()));
+    assert_eq!(wallet.get_raw_balance().total().to_sat(), 50_000);
+
+    let signed = crate::tests::sign_owned_spend(&wallet, forged);
+    let mut pending = update(&wallet, &tx, &[]);
+    pending.update.tx_update.txs.push(signed.clone().into());
+    pending
+        .update
+        .tx_update
+        .seen_ats
+        .insert((signed.compute_txid(), 1002));
+    wallet.apply_current_state(pending, None).unwrap();
+    assert!(monitored_transactions(&wallet).contains(&signed.compute_txid()));
+    assert_eq!(wallet.get_raw_balance().total().to_sat(), 0);
 }
 
 #[test]
@@ -439,7 +481,7 @@ fn bdk_retains_pending_spend_across_restart_then_reconciles_eviction() {
     wallet
         .apply_current_state(update(&wallet, &tx, &[0]), None)
         .unwrap();
-    let spend = spending(&tx);
+    let spend = crate::tests::sign_owned_spend(&wallet, spending(&tx));
     let mut pending = update(&wallet, &tx, &[]);
     pending.update.tx_update.txs.push(spend.clone().into());
     pending

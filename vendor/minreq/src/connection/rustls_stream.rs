@@ -41,6 +41,9 @@ static CONFIG: std::sync::LazyLock<Result<Arc<ClientConfig>, rustls::Error>> =
 fn client_config(root_certificates: RootCertStore) -> Result<Arc<ClientConfig>, rustls::Error> {
     // Keep provider selection local to this client. Consumers may enable more
     // than one Rustls provider or install their own process-wide default.
+    // rustls 0.23.48 deprecates the ring provider because it lacks post-quantum
+    // key exchange. Moving to another provider is a separate, reviewed change.
+    #[allow(deprecated)]
     let config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()?
@@ -97,6 +100,7 @@ mod tests {
             rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let der = cert.der().clone();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+        #[allow(deprecated)] // Test server only; see client_config.
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

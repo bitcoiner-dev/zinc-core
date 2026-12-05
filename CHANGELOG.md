@@ -96,9 +96,17 @@ All notable changes to this project will be documented in this file.
   are preserved.
 - Keep the sanitized backend-error envelope compatible when consumers also
   enable the helper's blocking features.
-- Lock Quinn Proto 0.11.19, Quinn UDP 0.5.16, Url 2.5.9 and Rustix 1.1.6 for
-  current RustSec advisories, and replace yanked Nostr and Pin-Project-Lite
-  releases.
+- Require BDK Wallet 3.2.1. Unconfirmed transactions that spend wallet-owned
+  outputs are applied only when those inputs' signatures verify, so a chain
+  source cannot forge a pending spend of the wallet's coins. It also brings
+  BDK's signing fixes for PSBTs that mix Taproot and non-Taproot inputs and for
+  foreign UTXO amounts. Core already signs with temporary signer containers;
+  wallet-held keymaps, now deprecated, are only cleared on lock.
+- Require Quinn Proto 0.11.19 and lock Quinn UDP 0.5.16, Url 2.5.9 and Rustix
+  1.1.6 for current RustSec advisories; replace yanked Nostr and
+  Pin-Project-Lite releases. Refresh the other locked dependencies to their
+  latest compatible releases, including Rustls 0.23.48 and Tokio 1.54.1. Core
+  and `zinc-minreq` keep the Ring TLS provider, which Rustls 0.23.48 deprecates.
 - Accept, with recorded reasons in `deny.toml` and `.cargo/audit.toml`, the
   advisories that cannot be fixed within the Rust 1.88 MSRV: unmaintained
   `pin-utils` (dev-only) and `chrono` (locked, never built), and the `heapless`
@@ -122,6 +130,11 @@ All notable changes to this project will be documented in this file.
 - Direct consumers of Core's Esplora-typed APIs must use `zinc-esplora-client`
   instead of the upstream `esplora-client` package; their Rust types differ.
   Ordinary consumers of Core's wallet API need only the Core dependency.
+- Hosts that build their own updates for `CurrentStateUpdate::from_complete_read`
+  must include the prevouts of foreign inputs (`TxUpdate::txouts`). Otherwise a
+  pending Taproot spend with foreign inputs, such as a purchase, cannot be
+  verified and is not shown until it confirms. Core's Esplora reads already
+  include them.
 
 ### Added
 - Add `BackendFailureV1`, a versioned data-only schema for Esplora and Ord

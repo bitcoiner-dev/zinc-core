@@ -261,6 +261,12 @@ impl CurrentStateUpdate {
     /// Adapter boundary for non-HTTP transports. The caller must have completed
     /// every requested script read. Core still checks each claimed output
     /// against its funding transaction and canonical owned state on apply.
+    ///
+    /// Include the prevouts of every input of the update's transactions in
+    /// `update.tx_update.txouts`. An unconfirmed spend of a wallet-owned output
+    /// is applied only when its signatures verify, and a Taproot signature
+    /// commits to all prevouts, so a pending spend with foreign inputs whose
+    /// prevouts are missing is not shown until it confirms.
     pub fn from_complete_read(
         update: bdk_wallet::Update,
         outputs: BTreeMap<OutPoint, TxOut>,

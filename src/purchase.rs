@@ -3649,7 +3649,9 @@ mod tests {
                     bdk_wallet::KeychainKind::External,
                     bdk_wallet::KeychainKind::Internal,
                 ] {
-                    assert!(branch.get_signers(chain).ids().is_empty());
+                    #[allow(deprecated)] // Still the proof that no signer is persisted.
+                    let signers = branch.get_signers(chain);
+                    assert!(signers.ids().is_empty());
                 }
             }
             let original = entry.psbt.clone();
