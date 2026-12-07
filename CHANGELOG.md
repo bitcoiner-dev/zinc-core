@@ -4,6 +4,61 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Architecture & Crate Organization (0.14.0)
+- **Workspace split (`crates/zinc-core-wasm`):** Moved all `wasm-bindgen`
+  exports, `ZincWasmWallet`, browser/extension discovery helpers, and WASM
+  integration tests into the workspace-internal `crates/zinc-core-wasm` crate
+  (`publish = false`). Native `zinc-core` is now a pure-Rust `rlib` crate with
+  zero `wasm-bindgen`, `js-sys`, `web-sys`, `serde-wasm-bindgen`, or
+  `console_error_panic_hook` dependencies and `#![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]`.
+  Build WASM bundles with
+  `wasm-pack build crates/zinc-core-wasm --target web --release --out-name zinc_core`.
+- **Module decomposition & signer encapsulation:**
+  - Replaced monolithic `src/builder.rs` with domain modules under `src/wallet/`
+    (`builder`, `accounts`, `companion`, `sync`, `tx/{bitcoin,buyer_offer,coin_control,fees,intents,runes}`)
+    and `src/signing/` (`psbt`, `external_ops`, `message_ops`). `pub use wallet as builder;`
+    remains available for ergonomic migration.
+  - Split `src/purchase.rs` into `src/review/{purchase,generic}` and extracted
+    large inline test suites into sibling `tests.rs` files.
+  - Isolated private-key custody behind `keys::signer::WalletSigner` (`src/keys/signer.rs`)
+    so no other module can read `master_xprv` directly; `keys` and `vault`
+    promote clean native names (`generate_wallet`, `validate_mnemonic`,
+    `derive_address`, `generate_vault_key_hex`, `encrypt_wallet_with_key`,
+    `decrypt_wallet_with_key`, `encrypt_secret_with_key`, `decrypt_secret_with_key`,
+    `create_password_verifier`, `verify_password`) without `_internal` suffixes.
+  - Decoupled `startup_diagnostics` via a pure-Rust `OnceLock` sink and broke
+    the `idle_refresh` ↔ `electrum_notifications` circular dependency via
+    `wallet_watch_scope::WatchScope`.
+  - Unified UNIX timestamp acquisition via `web_time::SystemTime` and removed
+    unused `log`, `tracing-wasm`, `web-sys`, and `tokio-tungstenite` dependencies.
+
+### Cargo Features (Breaking for optional surfaces)
+- Added granular Cargo features to `zinc-core` (default: `["network", "vault"]`):
+  - `network` (default): async Esplora/Ord clients, mempool probes, and online
+    review resolvers. Disabling default features yields an offline/air-gapped
+    core with zero HTTP, TLS, or async runtime dependencies.
+  - `vault` (default): version-3 AES-GCM / Argon2 encryption helpers.
+  - `electrum-notifications` (opt-in): native read-only Electrum TLS
+    notification observer (`rustls`, `tokio-rustls`).
+  - `sign-intent` (opt-in): Linked-Agents signed pairing and sign-intent
+    protocol primitives (`nostr` NIP-44). Also opt-in in `crates/zinc-core-wasm`,
+    keeping the canonical production WASM build free of `nostr` and Linked-Agents
+    exports. `ZincWallet::get_pairing_secret_key_hex` remains available in core
+    without requiring `sign-intent`.
+
+### Removed (Breaking)
+- Removed the unwired legacy decentralized Nostr listing and offer stack
+  (`listing`, `listing_nostr`, `listing_relay`, `offer`, `offer_accept`,
+  `offer_create`, `offer_nostr`, `offer_relay`, `tokio-tungstenite`, and the 6
+  unused WASM listing exports: `createListing`, `prepareListingSaleSignature`,
+  `signListingSalePsbt`, `signListingCoordinatorPsbt`, `finalizeListingSale`,
+  `createListingPurchase`). These removed exports and opt-in `sign-intent`
+  exports are enforced as absent in default production WASM builds by
+  `scripts/audit-wasm-exports.mjs`.
+- Preserved and streamlined the unsigned ord-compatible buyer-offer PSBT builder
+  as `ZincWallet::build_buyer_offer_psbt(&BuyerOfferPsbtRequest) -> Result<OfferBuildResultV1, ZincError>`
+  (under `wallet::tx::buyer_offer`).
+
 ### Documentation
 - Use absolute image URLs for the README logo. crates.io rewrites only the
   `<img>` fallback of a `<picture>`, so the relative `<source>` paths showed a

@@ -10,10 +10,11 @@ Thanks for helping improve `zinc-core`.
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p zinc-core
-cargo check --no-default-features
-cargo check --features debug
-cargo clippy -p zinc-core --all-targets --all-features -- -D warnings
+cargo test -p zinc-core --all-features
+cargo test -p zinc-core-wasm --lib --all-features
+cargo check -p zinc-core --no-default-features
+cargo check -p zinc-core --features debug
+cargo clippy -p zinc-core -p zinc-core-wasm --all-targets --all-features -- -D warnings
 cargo doc -p zinc-core --no-deps
 cargo package --workspace --locked
 ```
@@ -21,9 +22,11 @@ cargo package --workspace --locked
 WASM changes also require a wasm-capable clang and:
 
 ```bash
-wasm-pack test --node . --test wasm_test --test wasm_account_test --test wasm_contract_test
-wasm-pack build --target web --release --out-dir target/wasm-audit
+wasm-pack test --node crates/zinc-core-wasm --test wasm_test --test wasm_account_test --test wasm_contract_test
+wasm-pack test --node crates/zinc-core-wasm --features sign-intent --test wasm_test --test wasm_account_test --test wasm_contract_test
+wasm-pack build crates/zinc-core-wasm --target web --release --out-dir ../../target/wasm-audit --out-name zinc_core
 node scripts/audit-wasm-exports.mjs target/wasm-audit/zinc_core_bg.wasm
+node scripts/test-activity-mempool-wasm.mjs target/wasm-audit
 ```
 
 ## Pull Requests

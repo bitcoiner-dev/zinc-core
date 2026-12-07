@@ -1,7 +1,7 @@
 //! Keys module for mnemonic, seed, descriptor, and isolated signer handling.
 //!
 //! This module wraps BDK's key management with Ordinals-aware constraints and
-//! isolates raw private key material behind [`signer::WalletSigner`].
+//! isolates raw private key material behind `signer::WalletSigner`.
 
 mod derivation;
 mod mnemonic;

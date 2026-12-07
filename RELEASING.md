@@ -9,7 +9,8 @@ a GitHub release.
 | --- | --- | --- |
 | zinc-esplora-client | 0.1.0 | Async-only Esplora client with Zinc request admission and current-state APIs |
 | zinc-bdk-esplora | 0.1.0 | Async-only BDK adapter using the same explicitly named client |
-| zinc-core | 0.13.0 | Wallet engine |
+| zinc-core | 0.14.0 | Pure-Rust wallet engine (`rlib`) |
+| zinc-core-wasm | 0.14.0 | Workspace-internal `wasm-bindgen` adapter (`publish = false`) |
 
 The helpers retain their upstream licenses and document differences in their
 `ZINC-PATCH.md` files. They do not replace upstream crates globally. Normal
@@ -24,10 +25,13 @@ verification. Run from a clean checkout:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy -p zinc-core --locked --all-targets --all-features -- -D warnings
-cargo test -p zinc-core --locked
+cargo clippy -p zinc-core -p zinc-core-wasm --locked --all-targets --all-features -- -D warnings
+cargo test -p zinc-core --locked --all-features
+cargo test -p zinc-core-wasm --locked --lib --all-features
 cargo check --workspace --locked --all-features
+cargo check -p zinc-core --locked --no-default-features
 cargo audit --deny warnings
+cargo +1.88.0 check -p zinc-core --locked --lib --no-default-features
 cargo +1.88.0 check -p zinc-core --locked --lib --all-features
 cargo package --workspace --locked
 ```

@@ -43,7 +43,26 @@
 
 ```toml
 [dependencies]
-zinc-core = "0.13.0"
+zinc-core = "0.14.0"
+```
+
+### Cargo Features
+
+| Feature | Default | Purpose |
+| --- | --- | --- |
+| `network` | Yes | Async Esplora and Ord HTTP/sync clients, mempool probes, and online review resolvers |
+| `vault` | Yes | Version-3 key-based AES-GCM / Argon2 wallet and secret encryption helpers |
+| `electrum-notifications` | No | Native read-only Electrum TLS notification observer (`rustls`, `tokio-rustls`) |
+| `sign-intent` | No | Opt-in Linked-Agents signed pairing and sign-intent protocol primitives (`nostr` NIP-44) |
+| `debug` | No | Extra diagnostic logging |
+
+Offline or air-gapped hosts can disable default features to strip all HTTP, TLS,
+async runtime, vault, and Nostr dependencies while retaining wallet state,
+derivation, PSBT construction, Ordinal Shield, Runestone simulation, and signing:
+
+```toml
+[dependencies]
+zinc-core = { version = "0.14.0", default-features = false }
 ```
 
 Core uses published BDK crates plus the explicitly named `zinc-esplora-client`
@@ -101,6 +120,16 @@ ESPLORA_URL=https://mempool.space/api \
 - `psbt_sign_audit.rs`: Ordinal Shield analysis over a sample PSBT
 
 ## WASM Integration Notes
+
+WebAssembly bindings live in the separate workspace crate
+[`crates/zinc-core-wasm`](./crates/zinc-core-wasm/README.md) (`publish = false`),
+keeping `zinc-core` itself free of `wasm-bindgen`, `js-sys`, and `web-sys`.
+Build the canonical JS/WASM bundle with:
+
+```bash
+wasm-pack build crates/zinc-core-wasm --target web --release \
+  --out-dir ../../pkg --out-name zinc_core
+```
 
 WASM exports include:
 - **Stateless helpers**: `validate_mnemonic`, `derive_address`, `generate_vault_key`,
@@ -177,8 +206,10 @@ prevout, and fee policy without an intent-specific exception.
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy -p zinc-core --all-targets --all-features -- -D warnings
-cargo test -p zinc-core --locked
+cargo clippy -p zinc-core -p zinc-core-wasm --all-targets --all-features -- -D warnings
+cargo test -p zinc-core --locked --all-features
+cargo test -p zinc-core-wasm --locked --lib --all-features
+cargo check -p zinc-core --locked --no-default-features
 cargo doc -p zinc-core --no-deps
 ```
 
