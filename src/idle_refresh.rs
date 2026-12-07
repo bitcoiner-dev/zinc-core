@@ -97,7 +97,7 @@ pub struct NotificationReconciliationCapture {
     ord_serial: u64,
     esplora: String,
     ord: String,
-    scope: crate::electrum_notifications::WatchScope,
+    scope: crate::wallet_watch_scope::WatchScope,
 }
 
 /// Session-only state known after a coherent display refresh. It expires on
@@ -124,7 +124,7 @@ impl ZincWallet {
             ord_serial: self.idle_refresh.ord_serial,
             esplora: esplora.trim_end_matches('/').to_owned(),
             ord: ord.trim_end_matches('/').to_owned(),
-            scope: crate::electrum_notifications::WatchScope::from_wallet(self, 0).ok()?,
+            scope: crate::wallet_watch_scope::WatchScope::from_wallet(self, 0).ok()?,
         })
     }
 
@@ -142,7 +142,7 @@ impl ZincWallet {
             || current.invalidation_epoch != capture.invalidation_epoch
             || current.base_serial <= capture.base_serial
             || current.ord_serial <= capture.ord_serial
-            || crate::electrum_notifications::WatchScope::from_wallet(self, 0)
+            || crate::wallet_watch_scope::WatchScope::from_wallet(self, 0)
                 .ok()
                 .as_ref()
                 != Some(&capture.scope)

@@ -61,20 +61,10 @@ pub(crate) async fn broadcast_esplora_transaction<S: esplora_client::Sleeper>(
 /// `FullScanRequest::builder()` (the parameterless variant) calls
 /// `std::time::UNIX_EPOCH.elapsed()` internally, which panics on
 /// `wasm32-unknown-unknown` with "time not implemented on this platform".
-/// This helper provides the same value via `js_sys::Date::now()` on WASM
-/// and the standard library on native targets.
+/// This helper uses `web_time::SystemTime`, which delegates to `Date.now()`
+/// on WASM and `std::time::SystemTime` on native targets.
 pub(crate) fn wasm_now_secs() -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        (js_sys::Date::now() / 1000.0) as u64
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::UNIX_EPOCH
-            .elapsed()
-            .unwrap_or_default()
-            .as_secs()
-    }
+    now_unix()
 }
 
 fn verify_external_input_signatures(psbt: &Psbt, input_index: usize) -> Result<(), String> {
@@ -1165,18 +1155,10 @@ pub(crate) fn configured_esplora_client(
 
 /// Return the current UNIX epoch seconds for the active target.
 pub fn now_unix() -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        (js_sys::Date::now() / 1000.0) as u64
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    }
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Represents the cryptographic identity of the wallet.
