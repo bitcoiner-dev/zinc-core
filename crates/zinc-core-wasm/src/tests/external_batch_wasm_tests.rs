@@ -19,7 +19,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 fn vectors() -> Vec<Value> {
     let v: Value = serde_json::from_str(include_str!(
-        "../../test-vectors/native-device-batches-v1.json"
+        "../../../../test-vectors/native-device-batches-v1.json"
     ))
     .unwrap();
     let cases = v["cases"].as_array().unwrap().clone();

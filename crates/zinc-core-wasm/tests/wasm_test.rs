@@ -8,7 +8,7 @@
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_test::*;
-use zinc_core::*;
+use zinc_core_wasm::*;
 
 // Run under Node (no browser/webdriver dependency). Re-add
 // `wasm_bindgen_test_configure!(run_in_browser)` only if a headless browser is wired up.

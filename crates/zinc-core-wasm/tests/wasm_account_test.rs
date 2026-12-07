@@ -2,7 +2,7 @@
 
 use wasm_bindgen::JsValue;
 use wasm_bindgen_test::*;
-use zinc_core::ZincWasmWallet;
+use zinc_core_wasm::ZincWasmWallet;
 
 #[wasm_bindgen_test]
 fn indexed_ownership_is_read_only_account_scoped_and_revoked_on_lock() {

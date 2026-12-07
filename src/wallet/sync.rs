@@ -25,7 +25,8 @@ fn serialize_ord_error(error: crate::ordinals::OrdError) -> String {
 
 /// Broadcast one exact transaction and reconcile only outcomes that may have
 /// occurred after the upstream accepted it. No second broadcast is performed.
-pub(crate) async fn broadcast_esplora_transaction<S: esplora_client::Sleeper>(
+#[doc(hidden)]
+pub async fn broadcast_esplora_transaction<S: esplora_client::Sleeper>(
     client: &esplora_client::AsyncClient<S>,
     tx: &Transaction,
 ) -> Result<bitcoin::Txid, BackendFailureV1> {
@@ -127,7 +128,8 @@ pub type SyncSleeper = TokioSleeper;
 const ESPLORA_INTERNAL_MAX_RETRIES: usize = 0;
 const ESPLORA_REQUEST_TIMEOUT_SECS: u64 = 20;
 
-pub(crate) fn configured_esplora_client(
+#[doc(hidden)]
+pub fn configured_esplora_client(
     esplora_url: &str,
 ) -> Result<esplora_client::AsyncClient<SyncSleeper>, esplora_client::Error> {
     esplora_client::Builder::new(esplora_url.trim_end_matches('/'))

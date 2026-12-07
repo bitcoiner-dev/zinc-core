@@ -99,6 +99,7 @@ pub fn redacted_field(name: &str, value: &str) -> String {
     format!("{name}={}", redact_identifier(value))
 }
 
+#[allow(unused_macros)]
 macro_rules! zinc_log_error {
     (target: $target:expr, $($arg:tt)+) => {{
         if $crate::logging::should_log($crate::logging::LogLevel::Error) {
@@ -110,6 +111,7 @@ macro_rules! zinc_log_error {
     };
 }
 
+#[allow(unused_macros)]
 macro_rules! zinc_log_warn {
     (target: $target:expr, $($arg:tt)+) => {{
         if $crate::logging::should_log($crate::logging::LogLevel::Warn) {
@@ -143,6 +145,7 @@ macro_rules! zinc_log_debug {
     };
 }
 
+#[allow(unused_macros)]
 macro_rules! zinc_log_trace {
     (target: $target:expr, $($arg:tt)+) => {{
         if $crate::logging::should_log($crate::logging::LogLevel::Trace) {

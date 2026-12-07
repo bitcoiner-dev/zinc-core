@@ -366,26 +366,6 @@ fn taproot_all_proof_is_valid_but_spend_transaction_and_annex_are_not_simple_pro
     assert!(serde_json::from_value::<SimpleMessageRequestV1>(json).is_err());
 }
 
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen_test::wasm_bindgen_test]
-fn wasm_message_proof_busy_and_watch_handles_fail_without_panicking() {
-    let address = wallet(0).peek_taproot_address(0).to_string();
-    let w = crate::ZincWasmWallet::new_watch_address("regtest", &address, None, None).unwrap();
-    let request = serde_json::to_string(&request(address, "")).unwrap();
-    let guard = w.inner.try_borrow_mut().unwrap();
-    let error = w
-        .sign_message_proof(&request)
-        .unwrap_err()
-        .as_string()
-        .unwrap();
-    assert_eq!(error, "Wallet busy (sign_message_proof)");
-    drop(guard);
-    assert!(
-        w.sign_message_proof(&request).is_err(),
-        "watch handles cannot sign"
-    );
-}
-
 fn nested_request(address: String, message: &str) -> SimpleMessageRequestV1 {
     let mut req = request(address, message);
     req.scheme = SimpleProofScheme::Bip322P2shP2wpkh;

@@ -5,10 +5,7 @@ pub mod builder_depth;
 pub mod builder_planning;
 pub mod companion_routine;
 pub mod constructed_transaction_intent;
-pub mod discovery_scan;
 pub mod dual_send_signing;
-#[cfg(all(test, target_arch = "wasm32"))]
-pub mod external_batch_wasm_tests;
 pub mod external_operation_tests;
 pub mod external_return_tests;
 pub mod external_signing;
@@ -39,7 +36,6 @@ pub mod sign_intent;
 pub mod signing;
 pub mod utxo_list;
 pub mod vault_keystore;
-pub mod wasm_wallet_state;
 pub mod watch_and_xpub;
 
 pub mod index_account_scope;

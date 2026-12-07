@@ -12,22 +12,31 @@ fn test_wasm_rune_balances_keep_plain_objects_and_resolved_null_parents() {
     ).unwrap();
     {
         let mut inner = wallet.inner.try_borrow_mut().unwrap();
-        inner.rune_balances = vec![
-            RuneBalance {
-                rune: "TEST•RUNE".into(),
-                amount: "17".into(),
-                divisibility: Some(0),
-                symbol: None,
-                id: Some("100:2".into()),
-            },
-            RuneBalance {
-                rune: "UNKNOWN".into(),
-                amount: "3".into(),
-                divisibility: Some(0),
-                symbol: None,
-                id: None,
-            },
-        ];
+        let chain_gen = inner.chain_state_generation();
+        inner
+            .apply_verified_ordinals_update(
+                Vec::new(),
+                std::collections::HashSet::new(),
+                vec![
+                    RuneBalance {
+                        rune: "TEST•RUNE".into(),
+                        amount: "17".into(),
+                        divisibility: Some(0),
+                        symbol: None,
+                        id: Some("100:2".into()),
+                    },
+                    RuneBalance {
+                        rune: "UNKNOWN".into(),
+                        amount: "3".into(),
+                        divisibility: Some(0),
+                        symbol: None,
+                        id: None,
+                    },
+                ],
+                std::collections::HashSet::new(),
+                chain_gen,
+            )
+            .unwrap();
         inner.cache_rune_infos([RuneInfo {
             id: "100:2".into(),
             spaced_rune: "TEST•RUNE".into(),

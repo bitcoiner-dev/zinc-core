@@ -293,7 +293,6 @@ pub fn after_response(url: &str, status: u16, retry_after: Option<&str>) {
 /// Non-blocking admission for shell HTTP requests. Zero admits exactly one
 /// request; a positive value is a delay to wait before asking again (not a
 /// reservation). Shells pass origins only, through their existing trusted RPC.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn backend_request_delay(url: &str) -> u32 {
     let origin = origin(url);
     origin.reap_shell();
@@ -316,14 +315,12 @@ pub fn backend_request_delay(url: &str) -> u32 {
 
 /// Persistent background admission for shell presentation reads. IDs identify
 /// only local queue entries, not wallets. Zero refuses a full queue; no bypass.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn backend_request_begin(url: &str) -> u32 {
     begin_shell_request(url, Priority::Background)
 }
 
 /// Selected-screen reads share the same origin budget and cooldown. Fairness
 /// still gives a queued background reader a turn after three foreground grants.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn backend_request_begin_foreground(url: &str) -> u32 {
     begin_shell_request(url, Priority::Foreground)
 }
@@ -354,7 +351,6 @@ fn begin_shell_request(url: &str, priority: Priority) -> u32 {
 }
 /// `u32::MAX` means expired/unknown: callers fail the attempt, never requeue or
 /// replay it automatically. Positive delay keeps the same FIFO position.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn backend_request_poll(url: &str, id: u32) -> u32 {
     let origin = origin(url);
     origin.reap_shell();
@@ -384,7 +380,6 @@ pub fn backend_request_poll(url: &str, id: u32) -> u32 {
         wait.min(SHELL_POLL).as_millis().saturating_add(1) as u32
     }
 }
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn backend_request_cancel(url: &str, id: u32) {
     origin(url)
         .shell
@@ -394,7 +389,6 @@ pub fn backend_request_cancel(url: &str, id: u32) {
         .remove(&id);
 }
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn backend_response_observed(url: &str, status: u16, retry_after: Option<String>) {
     after_response(url, status, retry_after.as_deref());
 }

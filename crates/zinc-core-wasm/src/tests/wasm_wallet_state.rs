@@ -31,19 +31,27 @@ mod tests {
         let original_address = wallet.inner.borrow().peek_taproot_address(0);
         {
             let mut core = wallet.inner.borrow_mut();
-            core.vault_wallet
-                .reveal_addresses_to(bdk_wallet::KeychainKind::External, 7)
-                .for_each(drop);
-            core.current_state = Some(
-                serde_json::from_value(serde_json::json!({
-                    "identity": core.current_state_identity(), "outputs": {}, "active_scripts": []
-                }))
-                .expect("public snapshot"),
-            );
-            core.ordinals_verified = true;
-            core.ordinals_metadata_complete = true;
+            for _ in 0..7 {
+                core.next_taproot_address().expect("reveal");
+            }
+            let chain_gen = core.chain_state_generation();
+            core.apply_verified_ordinals_update(
+                Vec::new(),
+                std::collections::HashSet::new(),
+                Vec::new(),
+                std::collections::HashSet::new(),
+                chain_gen,
+            )
+            .expect("ordinals update");
         }
-        let persistence = wallet.export_changeset().expect("snapshot");
+        let mut persisted: serde_json::Value =
+            serde_json::from_str(&wallet.export_changeset().expect("snapshot")).expect("json");
+        persisted["current_state"] = serde_json::json!({
+            "identity": wallet.inner.borrow().current_state_identity(),
+            "outputs": {},
+            "active_scripts": []
+        });
+        let persistence = persisted.to_string();
         let old_generation = wallet.inner.borrow().account_generation();
         assert!(!wallet
             .set_active_account_with_persistence(1, None)
@@ -62,37 +70,32 @@ mod tests {
         let core = wallet.inner.borrow();
         assert_eq!(core.peek_taproot_address(0), original_address);
         assert_eq!(
-            core.vault_wallet
-                .spk_index()
-                .last_revealed_index(bdk_wallet::KeychainKind::External),
-            Some(7)
+            core.get_revealed_addresses(bdk_wallet::KeychainKind::External)
+                .len(),
+            8
         );
         assert_eq!(core.account_generation(), old_generation + 2);
-        assert!(!core.ordinals_verified);
-        assert!(!core.ordinals_metadata_complete);
-        assert!(core.chain_observed_at_unix.is_none());
-        assert!(core.ordinals_verified_generation.is_none());
-        assert!(core.classified_outpoints.is_empty());
+        assert!(!core.ordinals_verified());
+        assert!(!core.ordinals_metadata_complete());
+        assert!(core.has_current_state());
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn test_account_snapshot_restore_ignores_foreign_identity_and_noops_stably() {
         let wallet = create_wallet();
-        {
-            let mut core = wallet.inner.borrow_mut();
-            core.current_state = Some(
-                serde_json::from_value(serde_json::json!({
-                    "identity": core.current_state_identity(), "outputs": {}, "active_scripts": []
-                }))
-                .expect("public snapshot"),
-            );
-        }
-        let foreign = wallet.export_changeset().expect("snapshot");
+        let mut persisted: serde_json::Value =
+            serde_json::from_str(&wallet.export_changeset().expect("snapshot")).expect("json");
+        persisted["current_state"] = serde_json::json!({
+            "identity": wallet.inner.borrow().current_state_identity(),
+            "outputs": {},
+            "active_scripts": []
+        });
+        let foreign = persisted.to_string();
         assert!(!wallet
             .set_active_account_with_persistence(1, Some(foreign))
             .expect("switch"));
-        assert!(wallet.inner.borrow().current_state.is_none());
+        assert!(!wallet.inner.borrow().has_current_state());
         let generation = wallet.inner.borrow().account_generation();
         assert!(!wallet
             .set_active_account_with_persistence(1, Some("invalid noop snapshot".into()))

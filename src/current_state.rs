@@ -36,7 +36,8 @@ impl CurrentStateSnapshot {
 }
 
 impl ZincWallet {
-    pub(crate) fn current_state_identity(&self) -> String {
+    #[doc(hidden)]
+    pub fn current_state_identity(&self) -> String {
         let describe = |wallet: &bdk_wallet::Wallet| {
             format!(
                 "{}:{}:{}",

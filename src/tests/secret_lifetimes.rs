@@ -3,8 +3,7 @@
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    decrypt_secret_with_key_internal, encrypt_secret_with_key_internal,
-    generate_vault_key_internal, DecryptResponse, WalletMaterial, WalletResult,
+    decrypt_secret_with_key, encrypt_secret_with_key, generate_vault_key_hex, WalletResult,
 };
 use crate::{keys::ZincMnemonic, Network, WalletBuilder};
 use bdk_wallet::KeychainKind;
@@ -14,20 +13,14 @@ fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 #[test]
 fn mnemonic_result_owners_zeroize_automatically() {
     assert_zeroize_on_drop::<WalletResult>();
-    assert_zeroize_on_drop::<DecryptResponse>();
 }
 
 #[test]
 fn decrypted_secret_preserves_zeroizing_ownership() {
-    let key = generate_vault_key_internal();
-    let encrypted = encrypt_secret_with_key_internal("sensitive plaintext", &key).unwrap();
-    let decrypted: Zeroizing<String> = decrypt_secret_with_key_internal(&encrypted, &key).unwrap();
+    let key = generate_vault_key_hex();
+    let encrypted = encrypt_secret_with_key("sensitive plaintext", &key).unwrap();
+    let decrypted: Zeroizing<String> = decrypt_secret_with_key(&encrypted, &key).unwrap();
     assert_eq!(decrypted.as_str(), "sensitive plaintext");
-}
-
-#[test]
-fn stateful_wallet_material_zeroizes_automatically() {
-    assert_zeroize_on_drop::<WalletMaterial>();
 }
 
 #[test]

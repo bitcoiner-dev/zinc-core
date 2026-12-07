@@ -1174,60 +1174,6 @@ fn typed_review_unselected_owned_ecdsa_zero_is_not_default() {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen_test::wasm_bindgen_test]
-fn typed_review_public_wasm_wrapper_preserves_actual_stale_marker() {
-    use crate::{
-        DerivationMode, PaymentAddressType, WalletMaterial, WalletState, ZincWasmWallet,
-        VITALITY_MAGIC,
-    };
-    use std::{
-        cell::{Cell, RefCell},
-        rc::Rc,
-    };
-    let (mut wallet, entry, foreign) = generic_fixture(AddressScheme::Dual);
-    let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
-    wallet
-        .apply_generic_psbt_review(generic_resolved(capture, foreign, true))
-        .unwrap();
-    let handle = ZincWasmWallet {
-        inner: Rc::new(RefCell::new(wallet)),
-        sync_reads: Default::default(),
-        material: WalletMaterial::Hardware {
-            fingerprint: [0; 4],
-        },
-        state: Cell::new(WalletState {
-            network: bitcoin::Network::Regtest,
-            scheme: AddressScheme::Dual,
-            derivation_mode: DerivationMode::Account,
-            payment_address_type: PaymentAddressType::NativeSegwit,
-            account_index: 0,
-        }),
-        vitality: VITALITY_MAGIC,
-    };
-    let entry_json = serde_json::to_string(&entry).unwrap();
-    assert!(handle
-        .get_generic_psbt_review(&entry_json, "https://ord.test", "https://chain.test")
-        .is_ok());
-    let thrown = handle
-        .get_generic_psbt_review(&entry_json, "https://different.test", "https://chain.test")
-        .unwrap_err();
-    let text = thrown
-        .as_string()
-        .expect("actual public wrapper string error");
-    let parsed = crate::review_facts::parse_review_blocked_error(&text)
-        .expect("closed marker survives JsValue");
-    assert_eq!(
-        parsed.code,
-        crate::review_facts::ReviewBlockedCodeV1::ReviewStale
-    );
-    assert_eq!(
-        parsed.ownership,
-        crate::review_facts::ReviewInputOwnershipV1::Unknown
-    );
-    assert_eq!(parsed.input_index, None);
-}
-
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn typed_review_actual_foreign_modes_never_mask_unknown_bits() {

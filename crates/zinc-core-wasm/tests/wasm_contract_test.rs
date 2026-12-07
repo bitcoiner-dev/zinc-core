@@ -7,7 +7,7 @@
 
 use wasm_bindgen::JsValue;
 use wasm_bindgen_test::*;
-use zinc_core::{
+use zinc_core_wasm::{
     decrypt_secret_with_key, decrypt_wallet_with_key, derive_address, encrypt_secret_with_key,
     encrypt_wallet_with_key, generate_vault_key, validate_mnemonic, ZincWasmWallet,
 };
@@ -360,7 +360,7 @@ fn payment_address_type_defaults_to_native_and_round_trips() {
 #[wasm_bindgen_test]
 fn analysis_wasm_serializes_typed_findings_without_warning_text_authority() {
     let vector: serde_json::Value = serde_json::from_str(include_str!(
-        "../test-vectors/external-operation-plan-v1.json"
+        "../../../test-vectors/external-operation-plan-v1.json"
     ))
     .unwrap();
     // Existing public non-secret vector; no new wallet material is introduced.

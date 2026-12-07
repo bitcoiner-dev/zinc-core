@@ -17,11 +17,11 @@ pub use companion::{
     InscriptionTransferConstructionSnapshot, InscriptionTransferFeeInputFact,
     InscriptionTransferInputFact,
 };
-#[cfg(target_arch = "wasm32")]
-pub(crate) use sync::broadcast_esplora_transaction;
+pub(crate) use sync::wasm_now_secs;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sync::TokioSleeper;
-pub(crate) use sync::{configured_esplora_client, wasm_now_secs};
+#[doc(hidden)]
+pub use sync::{broadcast_esplora_transaction, configured_esplora_client};
 pub use sync::{now_unix, SyncSleeper};
 #[cfg(target_arch = "wasm32")]
 pub use sync::{WasmSleep, WasmSleeper};
@@ -662,6 +662,31 @@ impl ZincWallet {
         self.vault_wallet.network()
     }
 
+    /// Return the Bitcoin network bound to the optional payment wallet, if present.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn payment_network(&self) -> Option<Network> {
+        self.payment_wallet.as_ref().map(Wallet::network)
+    }
+
+    /// Update the monotonic account generation counter after an atomic handle replacement.
+    #[doc(hidden)]
+    pub fn set_account_generation(&mut self, generation: u64) {
+        self.account_generation = generation;
+    }
+
+    /// Return the active address scheme (`Unified` or `Dual`).
+    #[must_use]
+    pub fn scheme(&self) -> AddressScheme {
+        self.scheme
+    }
+
+    /// Return whether a current-state UTXO snapshot has been restored or applied.
+    #[must_use]
+    pub fn has_current_state(&self) -> bool {
+        self.current_state.is_some()
+    }
+
     /// Return whether a sync operation is currently in progress.
     #[must_use]
     pub fn is_syncing(&self) -> bool {
@@ -672,8 +697,8 @@ impl ZincWallet {
     /// progress. A latch older than [`SYNC_LATCH_STALE_MS`] is treated as abandoned (its
     /// future was dropped by the caller or is stuck on a dead connection) and taken over,
     /// so a single hung sync cannot permanently block all future syncs.
-    #[allow(dead_code)]
-    pub(crate) fn try_begin_sync(&mut self, now_ms: f64) -> bool {
+    #[doc(hidden)]
+    pub fn try_begin_sync(&mut self, now_ms: f64) -> bool {
         if self.is_syncing {
             let held_for_ms = now_ms - self.sync_latch_started_at_ms;
             if held_for_ms < SYNC_LATCH_STALE_MS {
@@ -688,6 +713,31 @@ impl ZincWallet {
         self.is_syncing = true;
         self.sync_latch_started_at_ms = now_ms;
         true
+    }
+
+    /// Release the advisory sync latch held by an async host adapter.
+    #[doc(hidden)]
+    pub fn release_sync_latch(&mut self) {
+        self.is_syncing = false;
+    }
+
+    /// Consume and return the one-shot full-rescan flag.
+    #[doc(hidden)]
+    pub fn take_force_next_full(&mut self) -> bool {
+        std::mem::take(&mut self.force_next_full)
+    }
+
+    /// Return the immutable public descriptor context string used to scope restore-only memos.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn discovery_context_key(&self) -> String {
+        format!(
+            "{}:{:?}:{:?}:{}",
+            self.vault_wallet.network(),
+            self.scheme,
+            self.derivation_mode,
+            self.vault_wallet.public_descriptor(KeychainKind::External)
+        )
     }
 
     /// Return whether ordinals protection data is verified.

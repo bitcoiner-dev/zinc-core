@@ -187,7 +187,8 @@ impl ResolvedFundsProof {
     }
 }
 impl FundsProofCapture {
-    pub(crate) fn is_current(&self, wallet: &crate::builder::ZincWallet) -> bool {
+    #[doc(hidden)]
+    pub fn is_current(&self, wallet: &crate::builder::ZincWallet) -> bool {
         self.network == wallet.network()
             && self.identity == wallet.current_state_identity()
             && self.generation == wallet.dapp_read_generation

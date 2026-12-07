@@ -8,16 +8,8 @@ use web_time::Instant;
 const MAX_PROBES: usize = 4096;
 const MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
-pub(crate) fn context(wallet: &crate::ZincWallet) -> String {
-    format!(
-        "{}:{:?}:{:?}:{}",
-        wallet.vault_wallet.network(),
-        wallet.scheme,
-        wallet.derivation_mode,
-        wallet
-            .vault_wallet
-            .public_descriptor(bdk_wallet::KeychainKind::External)
-    )
+pub(crate) fn context(wallet: &zinc_core::ZincWallet) -> String {
+    wallet.discovery_context_key()
 }
 
 pub(crate) struct DiscoveryActivityMemo {

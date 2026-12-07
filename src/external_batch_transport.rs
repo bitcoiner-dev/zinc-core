@@ -11,7 +11,7 @@ use std::{fmt, marker::PhantomData};
 const MAX_CAPABILITIES_BYTES: usize = 64 * 1024;
 const MAX_RETURNS_BYTES: usize = 16 * 1024 * 1024 + 4096;
 
-pub(crate) fn capabilities(json: &str) -> Result<ExternalSignerCapabilitiesV2, String> {
+pub fn capabilities(json: &str) -> Result<ExternalSignerCapabilitiesV2, String> {
     let invalid = || "Invalid signer capabilities".to_string();
     if json.len() > MAX_CAPABILITIES_BYTES {
         return Err(invalid());
@@ -64,7 +64,7 @@ struct ReturnEntry {
     signed_passes: Bounded<String, 8>,
 }
 
-pub(crate) fn returns(json: &str) -> Result<Vec<ExternalPsbtBatchEntryReturnV1>, String> {
+pub fn returns(json: &str) -> Result<Vec<ExternalPsbtBatchEntryReturnV1>, String> {
     let invalid = || "Invalid device batch returns".to_string();
     if json.len() > MAX_RETURNS_BYTES {
         return Err(invalid());

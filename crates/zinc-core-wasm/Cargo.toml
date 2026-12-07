@@ -1,0 +1,71 @@
+[package]
+name = "zinc-core-wasm"
+version = "0.14.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "WebAssembly (wasm-bindgen) bindings for zinc-core"
+readme = "README.md"
+repository = "https://github.com/bitcoiner-dev/zinc-core"
+homepage = "https://zincwallet.app"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+debug = ["zinc-core/debug"]
+
+[dependencies]
+zinc-core = { path = "../.." }
+wasm-bindgen = "=0.2.118"
+wasm-bindgen-futures = "=0.4.68"
+serde-wasm-bindgen = "0.6"
+console_error_panic_hook = "0.1"
+js-sys = "=0.3.95"
+getrandom = { version = "0.2", features = ["js"] }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+hex = "0.4.3"
+base64 = "0.22"
+zeroize = { version = "1.8", features = ["derive"] }
+web-time = "1.1.0"
+futures-util = "0.3.32"
+tracing = "0.1"
+reqwest = { version = "0.12.5", default-features = false, features = ["json", "stream"] }
+bitcoin = { version = "0.32", default-features = false, features = ["secp-lowmemory", "secp-recovery", "std"] }
+bdk_wallet = "3.2.1"
+
+[target.wasm32-unknown-unknown.dependencies]
+gloo-timers = { version = "0.3.0", features = ["futures"] }
+
+[dev-dependencies]
+wasm-bindgen-test = "=0.3.68"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1.53.3", features = ["rt", "macros"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+default_trait_access = "allow"
+fn_params_excessive_bools = "allow"
+implicit_hasher = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+items_after_statements = "allow"
+needless_pass_by_value = "allow"
+struct_excessive_bools = "allow"
+too_many_arguments = "allow"
+too_many_lines = "allow"
+todo = "deny"
+unimplemented = "deny"

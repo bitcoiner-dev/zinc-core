@@ -3386,7 +3386,7 @@ dependencies = [
 
 [[package]]
 name = "zinc-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3395,14 +3395,12 @@ dependencies = [
  "bdk_wallet",
  "bip39",
  "bitcoin",
- "console_error_panic_hook",
  "ctutils",
  "faster-hex",
  "futures-util",
  "getrandom 0.2.17",
  "gloo-timers",
  "hex",
- "js-sys",
  "mockito",
  "nostr",
  "ordinals",
@@ -3412,21 +3410,45 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "serde",
- "serde-wasm-bindgen",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
- "wasm-bindgen",
- "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "web-time",
  "webpki-roots 1.0.12",
  "zeroize",
  "zinc-bdk-esplora",
  "zinc-esplora-client",
+]
+
+[[package]]
+name = "zinc-core-wasm"
+version = "0.14.0"
+dependencies = [
+ "base64 0.22.1",
+ "bdk_wallet",
+ "bitcoin",
+ "console_error_panic_hook",
+ "futures-util",
+ "getrandom 0.2.17",
+ "gloo-timers",
+ "hex",
+ "js-sys",
+ "reqwest",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-time",
+ "zeroize",
+ "zinc-core",
 ]
 
 [[package]]
