@@ -8,7 +8,7 @@ use crate::{
     create_password_verifier_internal, crypto, decrypt_secret_with_key_internal,
     decrypt_wallet_with_key_internal, encrypt_secret_with_key_internal,
     encrypt_wallet_with_key_internal, generate_vault_key, generate_vault_key_internal,
-    parse_vault_key_hex, verify_password_internal,
+    vault::parse_vault_key_hex, verify_password_internal,
 };
 use zeroize::Zeroizing;
 

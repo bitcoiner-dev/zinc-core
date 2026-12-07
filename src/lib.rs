@@ -51,11 +51,19 @@ pub mod backend_receipt;
 mod bounded_review;
 pub use bounded_review::WalletBoundV1;
 pub mod activity_mempool;
-pub mod builder;
+/// Core wallet runtime, builder, accounts, Companion snapshots, sync, and tx construction.
+pub mod wallet;
+pub use wallet as builder;
 pub mod cancellation;
 /// Authenticated provenance for clean pending CPFP outputs.
 pub mod cpfp;
-pub mod crypto;
+/// Sealed dApp and marketplace PSBT review engine.
+pub mod review;
+/// Signing boundary: PSBT signing, external/hardware verification, and message signing.
+pub mod signing;
+/// Version-3 vault encryption and password verification.
+pub mod vault;
+pub use vault::crypto;
 /// Current UTXO synchronization, separate from paginated Activity history.
 pub mod current_state;
 pub mod dapp_utxos;
@@ -212,7 +220,6 @@ pub use sign_intent::{
 
 // Re-export bitcoin types we use
 pub use bdk_wallet::bitcoin::Network;
-use bdk_wallet::KeychainKind;
 
 #[cfg(target_arch = "wasm32")]
 fn backend_failure_to_js(failure: &BackendFailureV1) -> JsValue {
@@ -257,183 +264,42 @@ fn ord_scan_failure_to_js(error: ordinals::OrdError, operation_generation: u64) 
 }
 
 // ============================================================================
-// Core Logic (Pure Rust)
+// Core Logic (Pure Rust) — compatibility aliases for 0.13.x; canonical APIs
+// live in `crate::keys` and `crate::vault`.
 // ============================================================================
 
 #[doc(hidden)]
-/// Mnemonic material returned by wallet generation/decryption helpers.
-#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
-pub struct WalletResult {
-    /// Full normalized BIP-39 mnemonic phrase.
-    pub phrase: String,
-    /// Phrase split into individual words.
-    pub words: Vec<String>,
-}
-
-fn wallet_result_from_mnemonic(mnemonic: &ZincMnemonic) -> WalletResult {
-    let mut phrase = zeroize::Zeroizing::new(mnemonic.phrase());
-    let mut words = zeroize::Zeroizing::new(mnemonic.words());
-    WalletResult {
-        phrase: std::mem::take(&mut *phrase),
-        words: std::mem::take(&mut *words),
-    }
-}
-
-fn decrypted_utf8(
-    mut plaintext: zeroize::Zeroizing<Vec<u8>>,
-) -> Result<zeroize::Zeroizing<String>, ZincError> {
-    match String::from_utf8(std::mem::take(&mut *plaintext)) {
-        Ok(value) => Ok(zeroize::Zeroizing::new(value)),
-        Err(error) => {
-            let message = format!("Invalid UTF-8: {}", error.utf8_error());
-            let _invalid_bytes = zeroize::Zeroizing::new(error.into_bytes());
-            Err(ZincError::SerializationError(message))
-        }
-    }
-}
-
-impl std::fmt::Debug for WalletResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WalletResult")
-            .field("phrase", &"[REDACTED]")
-            .field("words", &"[REDACTED]")
-            .finish()
-    }
-}
+pub use crate::keys::WalletResult;
 
 #[doc(hidden)]
-/// Generate a new mnemonic-backed wallet result for native Rust callers.
-pub fn generate_wallet_internal(word_count: u8) -> Result<WalletResult, ZincError> {
-    let mnemonic = ZincMnemonic::generate(word_count)?;
-    Ok(wallet_result_from_mnemonic(&mnemonic))
-}
+pub use crate::keys::generate_wallet as generate_wallet_internal;
 
 #[doc(hidden)]
-/// Validate whether `phrase` is a syntactically valid BIP-39 mnemonic.
-pub fn validate_mnemonic_internal(phrase: &str) -> bool {
-    ZincMnemonic::parse(phrase).is_ok()
-}
+pub use crate::keys::validate_mnemonic as validate_mnemonic_internal;
 
 #[doc(hidden)]
-/// Derive the first external Taproot address from a mnemonic on `network`.
-pub fn derive_address_internal(phrase: &str, network: Network) -> Result<String, ZincError> {
-    let mnemonic = ZincMnemonic::parse(phrase)?;
-    let descriptors = crate::keys::taproot_descriptors(&mnemonic, network)?;
-
-    let wallet = bdk_wallet::Wallet::create(
-        descriptors.external.to_string(),
-        descriptors.internal.to_string(),
-    )
-    .network(network)
-    .create_wallet_no_persist()
-    .map_err(|e| ZincError::BdkError(e.to_string()))?;
-
-    let address = wallet.peek_address(KeychainKind::External, 0);
-    Ok(address.address.to_string())
-}
-
-/// Parse a 64-char hex string into the 32-byte data encryption key used by version-3 vaults.
-fn parse_vault_key_hex(key_hex: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, ZincError> {
-    let key_hex = key_hex.trim();
-    if key_hex.len() != 64 {
-        return Err(ZincError::EncryptionError(format!(
-            "vault key must be 32 bytes (64 hex chars), got {} hex chars",
-            key_hex.len()
-        )));
-    }
-
-    let mut key = zeroize::Zeroizing::new([0u8; 32]);
-    hex::decode_to_slice(key_hex, &mut *key)
-        .map_err(|e| ZincError::EncryptionError(format!("vault key is not valid hex: {e}")))?;
-    Ok(key)
-}
+pub use crate::keys::derive_address as derive_address_internal;
 
 #[doc(hidden)]
-/// Generate a fresh random 256-bit vault data encryption key, hex-encoded for keystore storage.
-pub fn generate_vault_key_internal() -> zeroize::Zeroizing<String> {
-    let key = crypto::generate_vault_key();
-    zeroize::Zeroizing::new(hex::encode(&key[..]))
-}
+pub use crate::vault::generate_vault_key_hex as generate_vault_key_internal;
 
 #[doc(hidden)]
-/// Encrypt a mnemonic under a hardware-keystore data encryption key (hex), producing a v3 vault.
-pub fn encrypt_wallet_with_key_internal(
-    mnemonic: &str,
-    key_hex: &str,
-) -> Result<String, ZincError> {
-    let key = parse_vault_key_hex(key_hex)?;
-    let m = ZincMnemonic::parse(mnemonic)?;
-    let phrase = zeroize::Zeroizing::new(m.phrase());
-    let encrypted = crypto::encrypt_with_key(phrase.as_bytes(), &key)?;
-    serde_json::to_string(&encrypted).map_err(|e| ZincError::SerializationError(e.to_string()))
-}
+pub use crate::vault::encrypt_wallet_with_key as encrypt_wallet_with_key_internal;
 
 #[doc(hidden)]
-/// Decrypt a v3 vault with the hardware-keystore data encryption key (hex) and recover the mnemonic.
-pub fn decrypt_wallet_with_key_internal(
-    encrypted_json: &str,
-    key_hex: &str,
-) -> Result<WalletResult, ZincError> {
-    let key = parse_vault_key_hex(key_hex)?;
-    let encrypted: crypto::EncryptedVault = serde_json::from_str(encrypted_json)
-        .map_err(|e| ZincError::SerializationError(e.to_string()))?;
-    let phrase = decrypted_utf8(crypto::decrypt_with_key(&encrypted, &key)?)?;
-
-    let mnemonic = ZincMnemonic::parse(&phrase)?;
-    Ok(wallet_result_from_mnemonic(&mnemonic))
-}
+pub use crate::vault::decrypt_wallet_with_key as decrypt_wallet_with_key_internal;
 
 #[doc(hidden)]
-/// Encrypt arbitrary UTF-8 secret material under a version-3 data encryption key.
-pub fn encrypt_secret_with_key_internal(secret: &str, key_hex: &str) -> Result<String, ZincError> {
-    let key = parse_vault_key_hex(key_hex)?;
-    let encrypted = crypto::encrypt_with_key(secret.as_bytes(), &key)?;
-    serde_json::to_string(&encrypted).map_err(|e| ZincError::SerializationError(e.to_string()))
-}
+pub use crate::vault::encrypt_secret_with_key as encrypt_secret_with_key_internal;
 
 #[doc(hidden)]
-/// Decrypt version-3 arbitrary UTF-8 secret material with its data encryption key.
-pub fn decrypt_secret_with_key_internal(
-    encrypted_json: &str,
-    key_hex: &str,
-) -> Result<zeroize::Zeroizing<String>, ZincError> {
-    let key = parse_vault_key_hex(key_hex)?;
-    let encrypted: crypto::EncryptedVault = serde_json::from_str(encrypted_json)
-        .map_err(|e| ZincError::SerializationError(e.to_string()))?;
-    decrypted_utf8(crypto::decrypt_with_key(&encrypted, &key)?)
-}
+pub use crate::vault::decrypt_secret_with_key as decrypt_secret_with_key_internal;
 
 #[doc(hidden)]
-/// Create an Argon2id verifier for an app password. This authenticates a local UI gate only; it
-/// never encrypts wallet or profile material and is not a vault key.
-pub fn create_password_verifier_internal(password: &str) -> Result<String, ZincError> {
-    use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
-    use argon2::Argon2;
-
-    if password.is_empty() {
-        return Err(ZincError::EncryptionError(
-            "app password must not be empty".to_string(),
-        ));
-    }
-    let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
-        .map_err(|e| ZincError::EncryptionError(e.to_string()))
-}
+pub use crate::vault::create_password_verifier as create_password_verifier_internal;
 
 #[doc(hidden)]
-/// Verify an app password against its Argon2id verifier.
-pub fn verify_password_internal(verifier: &str, password: &str) -> Result<bool, ZincError> {
-    use argon2::password_hash::{PasswordHash, PasswordVerifier};
-    use argon2::Argon2;
-
-    let parsed =
-        PasswordHash::new(verifier).map_err(|e| ZincError::SerializationError(e.to_string()))?;
-    Ok(Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok())
-}
+pub use crate::vault::verify_password as verify_password_internal;
 
 // ============================================================================
 // WASM Bindings

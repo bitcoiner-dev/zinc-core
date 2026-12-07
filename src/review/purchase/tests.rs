@@ -1,6 +1,7 @@
 use super::*;
 use crate::builder::AddressScheme;
 use crate::ordinals::types::{Inscription, Satpoint};
+use crate::review::generic::{prepare_generic_fixture_reviews, GenericPsbtReviewV1};
 use crate::tests::scoped_signing::{
     batch_entry, decode, encode, ready_utxos, setup, setup_versioned, verify_selected,
 };
@@ -485,14 +486,10 @@ fn account_mismatch_fixture_for_mode(
         bitcoin::transaction::Version::TWO,
         1_000,
     );
-    let crate::WalletKind::Seed { master_xprv } = &owner.kind else {
-        unreachable!()
-    };
+    let seed_kind = owner.signer.clone_seed_kind().unwrap();
     // Reuse the scoped-signing fixture identity; no new seed/key fixture.
     let mut wallet = crate::WalletBuilder::new(bitcoin::Network::Regtest)
-        .kind(crate::WalletKind::Seed {
-            master_xprv: *master_xprv,
-        })
+        .kind(seed_kind)
         .with_scheme(scheme)
         .with_derivation_mode(derivation_mode)
         .with_payment_address_type(payment_type)
@@ -2050,15 +2047,21 @@ fn mutate_external_profile(wallet: &mut ZincWallet, case: usize) {
         0 => wallet.account_index += 1,
         1 => wallet.derivation_mode = crate::DerivationMode::Index,
         2 => {
-            let crate::WalletKind::Hardware { fingerprint, .. } = &mut wallet.kind else {
-                panic!("hardware fixture")
-            };
-            fingerprint[0] ^= 1;
+            assert!(
+                wallet
+                    .signer
+                    .mutate_hardware_fingerprint_for_test(|fingerprint| fingerprint[0] ^= 1),
+                "hardware fixture"
+            );
         }
         3 => wallet.payment_wallet = None,
         4 => wallet.asset_data_generation += 1,
         5 => wallet.chain_observed_at_unix = Some(0),
-        6 => wallet.kind = crate::WalletKind::WatchAddress(wallet.peek_taproot_address(0)),
+        6 => wallet
+            .signer
+            .set_kind_for_test(crate::WalletKind::WatchAddress(
+                wallet.peek_taproot_address(0),
+            )),
         7 => wallet.is_syncing = true,
         _ => unreachable!(),
     }

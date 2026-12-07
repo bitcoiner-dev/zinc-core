@@ -247,10 +247,12 @@ fn script_fixture_profile(
         (script, LeafVersion::TapScript),
     );
     if origins {
-        let WalletKind::Seed { master_xprv } = &wallet.kind else {
-            panic!()
-        };
-        let fp = master_xprv.fingerprint(&secp);
+        let fp = bitcoin::bip32::Fingerprint::from(
+            wallet
+                .signer
+                .seed_master_fingerprint()
+                .expect("seed wallet"),
+        );
         for (i, key) in keys.iter().enumerate() {
             psbt.inputs[0].tap_key_origins.insert(
                 *key,
@@ -1857,13 +1859,13 @@ fn multiple_leaf_sale() -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
             (script, LeafVersion::TapScript),
         );
     }
-    if let WalletKind::Seed { master_xprv } = &wallet.kind {
+    if let Ok(fp) = wallet.signer.seed_master_fingerprint() {
         p.inputs[0].tap_key_origins.insert(
             key,
             (
                 hashes.clone(),
                 (
-                    master_xprv.fingerprint(&Secp256k1::new()),
+                    bitcoin::bip32::Fingerprint::from(fp),
                     "m/86'/1'/0'/0/0".parse().unwrap(),
                 ),
             ),
@@ -2111,15 +2113,19 @@ fn external_sale_review_requires_current_exact_public_profile_at_apply_and_use()
                 0 => wallet.account_index += 1,
                 1 => wallet.derivation_mode = crate::DerivationMode::Index,
                 2 => {
-                    let WalletKind::Hardware { fingerprint, .. } = &mut wallet.kind else {
-                        panic!("hardware fixture")
-                    };
-                    fingerprint[0] ^= 1;
+                    assert!(
+                        wallet
+                            .signer
+                            .mutate_hardware_fingerprint_for_test(|fingerprint| fingerprint[0] ^= 1),
+                        "hardware fixture"
+                    );
                 }
                 3 => wallet.payment_wallet = None,
                 4 => wallet.asset_data_generation += 1,
                 5 => wallet.ordinals_observed_at_unix = Some(0),
-                6 => wallet.kind = WalletKind::WatchAddress(wallet.peek_taproot_address(0)),
+                6 => wallet
+                    .signer
+                    .set_kind_for_test(WalletKind::WatchAddress(wallet.peek_taproot_address(0))),
                 _ => unreachable!(),
             };
             if after_apply {

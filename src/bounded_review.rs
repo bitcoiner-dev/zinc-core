@@ -53,7 +53,7 @@ impl ZincWallet {
     ) -> Result<WalletBoundV1, String> {
         let refused = || crate::review_facts::blocked("unsupported_request", None, false);
         // Device signing and arbitrary scripts need separate qualification.
-        if !matches!(self.kind, crate::WalletKind::Seed { .. })
+        if !self.signer.is_seed()
             || !self.asset_state_is_current()
             || self.chain_observed_at_unix.is_none_or(|at| {
                 !crate::review_authority::review_evidence_is_fresh(at, wasm_now_secs())

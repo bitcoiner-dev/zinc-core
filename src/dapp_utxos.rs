@@ -84,7 +84,7 @@ impl ZincWallet {
             }
         }
         let now = wasm_now_secs();
-        if !matches!(self.kind, crate::builder::WalletKind::Seed { .. })
+        if !self.signer.is_seed()
             || self.is_syncing
             || !self.asset_state_is_current()
             || [self.chain_observed_at_unix, self.ordinals_observed_at_unix]

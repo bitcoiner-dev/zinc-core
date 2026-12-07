@@ -1,6 +1,7 @@
 //! Ownership lookup must stay fast without losing multi-address/import compatibility.
 use super::*;
 use base64::Engine;
+use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::{ecdsa::RecoverableSignature, ecdsa::RecoveryId, Message, Secp256k1};
 
 fn wallet(mode: DerivationMode, account: u32, payment: PaymentAddressType) -> ZincWallet {

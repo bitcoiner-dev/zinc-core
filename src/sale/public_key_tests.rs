@@ -120,7 +120,7 @@ fn descriptor_only_key_resolution_agrees_with_seed_for_raw_and_bip86_on_both_cha
     for pinned in [false, true] {
         let watch = hardware(DerivationMode::Account, 0, pinned);
         assert!(watch.signing_layout.is_none());
-        assert!(matches!(watch.kind, WalletKind::Hardware { .. }));
+        assert!(watch.signer.is_hardware());
         assert_eq!(watch.public_account_keys().unwrap().len(), 2);
         for (purpose, form) in [(84, "raw"), (86, "raw"), (86, "bip86")] {
             for chain in [0, 1] {
@@ -222,9 +222,9 @@ fn inconsistent_public_root_identity_and_address_only_profiles_cannot_supply_key
     wallet.account_index = 1;
     assert!(wallet.resolve_sale_key(&psbt, &op).is_err());
     wallet.account_index = 0;
-    if let WalletKind::Hardware { fingerprint, .. } = &mut wallet.kind {
-        *fingerprint = [0; 4];
-    }
+    wallet
+        .signer
+        .mutate_hardware_fingerprint_for_test(|fingerprint| *fingerprint = [0; 4]);
     assert!(wallet.resolve_sale_key(&psbt, &op).is_err());
     let v = vector();
     let no_origin = WalletBuilder::from_watch_only(Network::Bitcoin)
@@ -234,7 +234,9 @@ fn inconsistent_public_root_identity_and_address_only_profiles_cannot_supply_key
         .unwrap();
     assert!(no_origin.public_account_keys().is_err());
     let mut address = hardware(DerivationMode::Account, 0, true);
-    address.kind = WalletKind::WatchAddress(address.peek_taproot_address(0));
+    address
+        .signer
+        .set_kind_for_test(WalletKind::WatchAddress(address.peek_taproot_address(0)));
     assert!(address.public_account_keys().is_err());
 }
 

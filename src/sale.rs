@@ -294,10 +294,7 @@ fn state(wallet: &ZincWallet) -> Result<String, String> {
         wallet.asset_data_generation(),
         wallet.wallet_data_generation(),
         wallet.dapp_read_generation,
-        ReviewAuthority::capture(
-            wallet,
-            matches!(wallet.kind, crate::WalletKind::Hardware { .. }),
-        )?,
+        ReviewAuthority::capture(wallet, wallet.signer.is_hardware())?,
     );
     Ok(
         sha256::Hash::hash(&serde_json::to_vec(&state).map_err(|_| "sale.invalid_state")?)

@@ -228,7 +228,7 @@ impl ZincWallet {
         if affected.is_empty() {
             return Err("authorization.not_required".into());
         }
-        if !matches!(self.kind, crate::WalletKind::Seed { .. }) || !fresh(self) {
+        if !self.signer.is_seed() || !fresh(self) {
             return Err("authorization.unavailable".into());
         }
         let mut psbts = request

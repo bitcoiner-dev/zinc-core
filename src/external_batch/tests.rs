@@ -214,12 +214,18 @@ fn external_batch_rechecks_exact_original_review_and_current_public_profile() {
             5 => wallet.account_index += 1,
             6 => wallet.asset_data_generation += 1,
             7 => {
-                let crate::WalletKind::Hardware { fingerprint, .. } = &mut wallet.kind else {
-                    panic!("hardware fixture")
-                };
-                fingerprint[0] ^= 1;
+                assert!(
+                    wallet
+                        .signer
+                        .mutate_hardware_fingerprint_for_test(|fingerprint| fingerprint[0] ^= 1),
+                    "hardware fixture"
+                );
             }
-            8 => wallet.kind = crate::WalletKind::WatchAddress(wallet.peek_taproot_address(0)),
+            8 => wallet
+                .signer
+                .set_kind_for_test(crate::WalletKind::WatchAddress(
+                    wallet.peek_taproot_address(0),
+                )),
             _ => unreachable!(),
         }
         assert!(

@@ -75,7 +75,7 @@ impl WatchScope {
     pub fn from_wallet(wallet: &ZincWallet, generation: u64) -> Result<Self, ScopeError> {
         // Single-address wallets use a placeholder BDK descriptor. Only the
         // explicitly watched address belongs to their public notification scope.
-        if let crate::builder::WalletKind::WatchAddress(address) = &wallet.kind {
+        if let Some(address) = wallet.signer.watched_address() {
             return Self::from_scripts(generation, wallet.network(), [address.script_pubkey()]);
         }
         let mut scripts = BTreeSet::new();

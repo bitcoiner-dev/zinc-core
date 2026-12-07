@@ -300,11 +300,11 @@ mod tests {
             .outpoint_runes
             .insert(outpoints[0], vec![(DOG.to_string(), 100)]);
         wallet.inscribed_utxos.insert(outpoints[0]);
-        wallet.kind = WalletKind::Hardware {
+        wallet.signer.set_kind_for_test(WalletKind::Hardware {
             fingerprint: [0; 4],
             taproot_external: "test-companion-descriptor".to_string(),
             payment_external: None,
-        };
+        });
 
         let request = request("100", &foreign_address());
         assert!(matches!(

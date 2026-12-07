@@ -1,6 +1,8 @@
 //! A sealed review belongs to one installed signing profile. Public descriptors
 //! permit external review; they never permit software key use or device success.
-use crate::builder::{DerivationMode, WalletKind, ZincWallet};
+#[cfg(test)]
+use crate::builder::WalletKind;
+use crate::builder::{DerivationMode, ZincWallet};
 use bdk_wallet::KeychainKind;
 
 /// Maximum age of evidence bound to an interactive dApp transaction review.
@@ -52,20 +54,20 @@ pub(crate) fn use_hardware_profile(wallet: &mut ZincWallet) {
         .payment_wallet
         .as_ref()
         .map(|wallet| wallet.public_descriptor(KeychainKind::External).to_string());
-    wallet.kind = WalletKind::Hardware {
+    wallet.signer.set_kind_for_test(WalletKind::Hardware {
         fingerprint: *fingerprint.as_bytes(),
         taproot_external,
         payment_external,
-    };
+    });
     wallet.signing_layout = None;
 }
 
 impl ReviewAuthority {
     pub(crate) fn capture(wallet: &ZincWallet, external: bool) -> Result<Self, String> {
         let supported = if external {
-            matches!(wallet.kind, WalletKind::Hardware { .. }) && wallet.signing_layout.is_none()
+            wallet.signer.is_hardware() && wallet.signing_layout.is_none()
         } else {
-            matches!(wallet.kind, WalletKind::Seed { .. }) && wallet.signing_layout.is_some()
+            wallet.signer.is_seed() && wallet.signing_layout.is_some()
         };
         if !supported {
             return Err("signing.capability_missing".into());

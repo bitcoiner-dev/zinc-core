@@ -1,0 +1,21 @@
+//! Transaction construction, planning, fee helpers, and intent validation.
+
+pub mod bitcoin;
+pub mod coin_control;
+pub mod fees;
+pub mod intents;
+pub mod runes;
+
+pub use fees::{
+    fee_for_vsize, fee_rate_from_sat_per_vb_f64, ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS,
+    ABSURD_UNESTIMATED_FEE_SATS, MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
+};
+pub use intents::{
+    BitcoinTransferIntent, BitcoinTransferResult, CancelIntentDetails, CancelIntentRequest,
+    CoinControlAction, CoinControlIntentDetails, CoinControlIntentRequest,
+    ConstructedTransactionIntent, ConstructedTransactionIntentRequest, CpfpIntentDetails,
+    CpfpIntentRequest, CreatePsbtRequest, CreatePsbtTransportRequest, CreateRuneTransferRequest,
+    ExactTransactionOutput, ExactTransactionTemplate, InscriptionTransferIntentDetails,
+    InscriptionTransferIntentRequest, RuneTransferIntent, RuneTransferResult,
+    SmartSendWithSalvageIntentDetails, SmartSendWithSalvageIntentRequest,
+};

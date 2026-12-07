@@ -6,7 +6,7 @@ use crate::{
     decrypt_secret_with_key_internal, encrypt_secret_with_key_internal,
     generate_vault_key_internal, DecryptResponse, WalletMaterial, WalletResult,
 };
-use crate::{keys::ZincMnemonic, Network, WalletBuilder, WalletKind};
+use crate::{keys::ZincMnemonic, Network, WalletBuilder};
 use bdk_wallet::KeychainKind;
 
 fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
@@ -52,7 +52,7 @@ fn locking_a_wallet_removes_live_signing_material() {
     assert!(wallet.sign_psbt("not-a-valid-psbt", None).is_err());
     wallet.lock_private_material();
     assert!(wallet.get_pairing_secret_key_hex().is_err());
-    assert!(matches!(wallet.kind, WalletKind::WatchAddress(_)));
+    assert!(wallet.signer.is_watch_address());
     let after_lock = wallet
         .sign_psbt("not-a-valid-psbt", None)
         .expect_err("a locked wallet must reject signing before parsing the PSBT");

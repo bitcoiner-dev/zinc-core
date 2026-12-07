@@ -1,5 +1,6 @@
+use super::sync::broadcast_esplora_transaction;
 use super::*;
-use bitcoin::Network;
+use bitcoin::{Network, Transaction};
 
 #[test]
 fn test_seed64_debug_redacts_bytes() {

@@ -1,6 +1,6 @@
 //! Account-key lookup from installed public descriptors, independent of signer
 //! material. Caller paths only narrow this scope and cannot invent a branch.
-use crate::builder::{DerivationMode, WalletKind, ZincWallet};
+use crate::builder::{DerivationMode, ZincWallet};
 use bdk_wallet::{
     miniscript::{
         descriptor::{DescriptorPublicKey, Wildcard},
@@ -22,7 +22,7 @@ impl ZincWallet {
     /// external/internal branches is eligible. Never consult a secret key map.
     pub(crate) fn public_account_keys(&self) -> Result<Vec<PublicAccountKey>, String> {
         let missing = || "signing.capability_missing".to_string();
-        if matches!(self.kind, WalletKind::WatchAddress(_)) {
+        if self.signer.is_watch_address() {
             return Err(missing());
         }
         let account = self.active_derivation_account();
@@ -70,12 +70,8 @@ impl ZincWallet {
                     if !valid_suffix {
                         return false;
                     }
-                    if let WalletKind::Hardware {
-                        fingerprint: expected,
-                        ..
-                    } = &self.kind
-                    {
-                        if fingerprint.as_bytes() != expected {
+                    if let Some((expected, _, _)) = self.signer.hardware_descriptors() {
+                        if fingerprint.as_bytes() != &expected {
                             return false;
                         }
                     }
