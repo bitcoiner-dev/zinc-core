@@ -234,5 +234,4 @@ impl ZincWallet {
 }
 
 #[cfg(test)]
-#[path = "external_batch_tests.rs"]
 mod tests;

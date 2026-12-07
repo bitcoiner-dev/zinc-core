@@ -7,6 +7,10 @@ pub mod companion_routine;
 pub mod constructed_transaction_intent;
 pub mod discovery_scan;
 pub mod dual_send_signing;
+#[cfg(all(test, target_arch = "wasm32"))]
+pub mod external_batch_wasm_tests;
+pub mod external_operation_tests;
+pub mod external_return_tests;
 pub mod external_signing;
 pub mod external_signing_capabilities;
 pub mod fractional_fees;

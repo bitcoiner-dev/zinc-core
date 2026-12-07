@@ -68,13 +68,7 @@ pub mod electrum_notifications;
 pub mod error;
 pub mod external_batch;
 mod external_batch_transport;
-#[cfg(all(test, target_arch = "wasm32"))]
-mod external_batch_wasm_tests;
-#[cfg(test)]
-mod external_operation_tests;
 pub mod external_passes;
-#[cfg(test)]
-mod external_return_tests;
 /// Vendor-neutral capability negotiation for hardware and other external signers.
 pub mod external_signing;
 pub mod generic_offer;
@@ -5523,6 +5517,9 @@ pub mod tests;
 // Execute the same selected-signature and batch invariants in actual WASM.
 #[cfg(all(test, target_arch = "wasm32"))]
 pub mod tests {
+    pub mod external_batch_wasm_tests;
+    pub mod external_operation_tests;
+    pub mod external_return_tests;
     pub mod policy_refusals;
     pub mod rune_display_wasm;
     pub mod rune_transfer;

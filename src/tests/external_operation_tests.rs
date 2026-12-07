@@ -374,7 +374,7 @@ fn external_operation_matches_the_shared_transport_vector() {
     let (wallet, psbt) = setup();
     let request = prepare(&wallet, &psbt, true).unwrap();
     let expected: serde_json::Value = serde_json::from_str(include_str!(
-        "../test-vectors/external-operation-plan-v1.json"
+        "../../test-vectors/external-operation-plan-v1.json"
     ))
     .unwrap();
     assert_eq!(serde_json::to_value(request).unwrap(), expected);
@@ -878,7 +878,7 @@ fn external_device_existing_unselected_owned_signature_survives_the_next_policy_
 fn external_device_shared_vector_matches_preparation_and_verifies_captured_signatures() {
     let (wallet, request) = dual_device_fixture();
     let vector: serde_json::Value = serde_json::from_str(include_str!(
-        "../test-vectors/external-device-passes-v1.json"
+        "../../test-vectors/external-device-passes-v1.json"
     ))
     .unwrap();
     assert_eq!(
@@ -999,7 +999,7 @@ fn external_device_wasm_binding_prepares_and_verifies_real_sdk_returns() {
     let prepared: serde_json::Value = serde_wasm_bindgen::from_value(prepared).unwrap();
     assert_eq!(prepared["deviceSigningPasses"].as_array().unwrap().len(), 2);
     let vector: serde_json::Value = serde_json::from_str(include_str!(
-        "../test-vectors/external-device-passes-v1.json"
+        "../../test-vectors/external-device-passes-v1.json"
     ))
     .unwrap();
     let signed: Vec<String> = serde_json::from_value(vector["sdkSignedPassesV2"].clone()).unwrap();

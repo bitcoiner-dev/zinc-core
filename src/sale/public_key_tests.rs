@@ -11,7 +11,7 @@ use bitcoin::{
 
 fn vector() -> serde_json::Value {
     serde_json::from_str(include_str!(
-        "../test-vectors/external-device-passes-v1.json"
+        "../../test-vectors/external-device-passes-v1.json"
     ))
     .unwrap()
 }

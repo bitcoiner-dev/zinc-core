@@ -1,6 +1,6 @@
 //! Exercise the real JS class exports, compiled to WASM under Node. Public
 //! account roots/SDK returns are the same shared native vectors, not devices.
-use super::*;
+use crate::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bdk_wallet::{
     chain::{local_chain::CheckPoint, BlockId, ConfirmationBlockTime, TxGraph},
@@ -19,7 +19,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 fn vectors() -> Vec<Value> {
     let v: Value = serde_json::from_str(include_str!(
-        "../test-vectors/native-device-batches-v1.json"
+        "../../test-vectors/native-device-batches-v1.json"
     ))
     .unwrap();
     let cases = v["cases"].as_array().unwrap().clone();

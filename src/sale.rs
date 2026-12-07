@@ -1686,5 +1686,4 @@ impl ZincWallet {
 mod tests;
 
 #[cfg(test)]
-#[path = "sale_public_key_tests.rs"]
 mod public_key_tests;

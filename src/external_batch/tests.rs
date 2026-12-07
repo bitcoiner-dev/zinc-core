@@ -34,15 +34,15 @@ fn caps() -> ExternalSignerCapabilitiesV2 {
 }
 fn vector() -> serde_json::Value {
     serde_json::from_str(include_str!(
-        "../test-vectors/external-device-passes-v1.json"
+        "../../test-vectors/external-device-passes-v1.json"
     ))
     .unwrap()
 }
 fn fixture(selective: bool) -> (ZincWallet, PsbtBatchRequestV1) {
     let (mut wallet, prepared) = if selective {
-        crate::external_operation_tests::device_fixture()
+        crate::tests::external_operation_tests::device_fixture()
     } else {
-        crate::external_operation_tests::dual_device_fixture()
+        crate::tests::external_operation_tests::dual_device_fixture()
     };
     crate::review_authority::use_hardware_profile(&mut wallet);
     let entry = |id: &str, selection, finalize| PsbtSigningEntryV1 {
