@@ -40,22 +40,6 @@ pub struct ActivityPager {
 }
 
 impl ZincWallet {
-    /// Attach only verified locally known asset metadata; Activity fetches do
-    /// not infer clean/protected outputs or establish signing authority.
-    pub fn annotate_activity_page(&self, page: &mut TransactionPage) {
-        for tx in &mut page.items {
-            tx.inscriptions = self
-                .inscriptions
-                .iter()
-                .filter(|inscription| inscription.satpoint.outpoint.txid.to_string() == tx.txid)
-                .map(|inscription| crate::history::InscriptionDetails {
-                    id: inscription.id.clone(),
-                    number: inscription.number,
-                    content_type: inscription.content_type.clone(),
-                })
-                .collect();
-        }
-    }
     /// Prepare without holding a wallet lock over network I/O. Repeated first
     /// pages start a fresh session; subsequent pages reuse buffered wire rows.
     pub fn prepare_activity_page(

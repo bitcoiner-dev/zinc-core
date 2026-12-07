@@ -1,4 +1,6 @@
-use crate::backend_error::{BackendDependencyV1, BackendFailureV1, BackendOperationV1};
+use crate::backend_error::BackendFailureV1;
+#[cfg(feature = "network")]
+use crate::backend_error::{BackendDependencyV1, BackendOperationV1};
 use thiserror::Error;
 
 /// Errors returned by ordinals API/parsing operations.
@@ -21,6 +23,7 @@ pub enum OrdError {
 }
 
 impl OrdError {
+    #[cfg(feature = "network")]
     pub(crate) fn invalid_response(operation: BackendOperationV1) -> Self {
         BackendFailureV1::invalid_response(BackendDependencyV1::Ord, operation).into()
     }

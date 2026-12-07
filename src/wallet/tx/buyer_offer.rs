@@ -1,26 +1,24 @@
-//! Offer creation helpers aligned with ord-style offer PSBT construction.
+//! Unsigned ord-compatible buyer-offer PSBT construction.
 //!
-//! This module builds a buyer-funded PSBT that includes one unsigned seller
-//! input (the inscription outpoint) and signed buyer inputs, then wraps that
-//! PSBT in `OfferEnvelopeV1` for relay publication.
+//! Builds a buyer-funded PSBT containing one unsigned seller input (the
+//! inscription outpoint) and buyer funding inputs, preserving ord's output
+//! ordering (buyer postage at index 0, seller payout at index 1, change
+//! afterwards) without signing any inputs so the caller can review first.
 
-use crate::builder::{AddressScheme, SignOptions, ZincWallet};
-use crate::{prepare_offer_acceptance, OfferEnvelopeV1, ZincError};
+use crate::error::ZincError;
+use crate::wallet::{AddressScheme, ZincWallet};
 use base64::Engine;
 use bdk_wallet::bitcoin::address::NetworkUnchecked;
 use bdk_wallet::bitcoin::psbt::Input as PsbtInput;
-use bdk_wallet::bitcoin::secp256k1::XOnlyPublicKey;
 use bdk_wallet::bitcoin::{Address, Amount, FeeRate, OutPoint, TxOut, Weight};
-use bdk_wallet::KeychainKind;
-use bdk_wallet::TxOrdering;
+use bdk_wallet::{KeychainKind, TxOrdering};
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
 
 const DEFAULT_FOREIGN_INPUT_SATISFACTION_WEIGHT_WU: u64 = 272;
 
-/// Input parameters for building an ord-compatible buyer offer.
+/// Input parameters for building an unsigned ord-compatible buyer offer PSBT.
 #[derive(Debug, Clone)]
-pub struct CreateOfferRequest {
+pub struct BuyerOfferPsbtRequest {
     /// Target inscription id for the offer.
     pub inscription_id: String,
     /// Seller outpoint containing the inscription.
@@ -35,16 +33,6 @@ pub struct CreateOfferRequest {
     pub ask_sats: u64,
     /// Desired fee rate (sat/vB).
     pub fee_rate_sat_vb: u64,
-    /// Offer creation unix timestamp.
-    pub created_at_unix: i64,
-    /// Offer expiration unix timestamp.
-    pub expires_at_unix: i64,
-    /// Caller-provided nonce.
-    pub nonce: u64,
-    /// Optional explicit offer publisher x-only pubkey hex.
-    ///
-    /// If omitted, this defaults to the active wallet account taproot pubkey at index `0`.
-    pub publisher_pubkey_hex: Option<String>,
 }
 
 /// An unsigned buyer offer: built, with coins chosen, but not signed.
@@ -68,36 +56,22 @@ pub struct OfferBuildResultV1 {
     pub ask_sats: u64,
 }
 
-/// Result payload for ord-compatible offer creation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OfferCreateResultV1 {
-    /// Buyer-offer PSBT base64 (same field shape as `ord wallet offer create`).
-    pub psbt: String,
-    /// Seller payout address included in output #1.
-    pub seller_address: String,
-    /// Target inscription id.
-    pub inscription: String,
-    /// Seller outpoint (`txid:vout`) included in the offer.
-    pub seller_outpoint: String,
-    /// Postage value preserved to buyer output.
-    pub postage_sats: u64,
-    /// Ask amount in sats.
-    pub ask_sats: u64,
-    /// Fee rate in sat/vB.
-    pub fee_rate_sat_vb: u64,
-    /// Index of the seller input in the PSBT.
-    pub seller_input_index: usize,
-    /// Number of buyer-owned inputs signed in the PSBT.
-    pub buyer_input_count: usize,
-    /// Offer envelope ready for relay publication.
-    pub offer: OfferEnvelopeV1,
+impl ZincWallet {
+    /// Build an ord-compatible buyer offer PSBT without signing anything, so it
+    /// can be reviewed and approved before any signature exists.
+    pub fn build_buyer_offer_psbt(
+        &mut self,
+        request: &BuyerOfferPsbtRequest,
+    ) -> Result<OfferBuildResultV1, ZincError> {
+        build_buyer_offer_psbt(self, request)
+    }
 }
 
-/// Build and sign a buyer offer PSBT plus envelope.
-fn build_unsigned(
+/// Build an ord-compatible buyer offer PSBT without signing anything.
+pub fn build_buyer_offer_psbt(
     wallet: &mut ZincWallet,
-    request: &CreateOfferRequest,
-) -> Result<(OfferBuildResultV1, Address), ZincError> {
+    request: &BuyerOfferPsbtRequest,
+) -> Result<OfferBuildResultV1, ZincError> {
     validate_request(wallet, request)?;
 
     let wallet_network = wallet.vault_wallet.network();
@@ -120,8 +94,8 @@ fn build_unsigned(
         .map_err(|e| {
             ZincError::OfferError(format!("seller payout address network mismatch: {e}"))
         })?;
-    // This module builds a BUYER-funded offer: the local wallet funds and signs
-    // the buyer inputs, receives the inscription at output[0], and drains change
+    // This builds a BUYER-funded offer: the local wallet funds and signs the
+    // buyer inputs, receives the inscription at output[0], and drains change
     // to itself. Output[1] is the counterparty's payout and must therefore NOT
     // be one of our own addresses — paying ourselves would hand the seller an
     // offer that takes their inscription and gives them nothing.
@@ -232,91 +206,17 @@ fn build_unsigned(
         ));
     }
 
-    Ok((
-        OfferBuildResultV1 {
-            psbt: unsigned_psbt_base64,
-            seller_input_index,
-            buyer_input_indices,
-            seller_payout_address: seller_payout_address.to_string(),
-            postage_sats: request.seller_output_value_sats,
-            ask_sats: request.ask_sats,
-        },
-        seller_payout_address,
-    ))
-}
-
-/// Build an ord-compatible buyer offer PSBT without signing anything.
-///
-/// The result is the exact transaction [`create_offer`] would sign for the
-/// same wallet state, so a caller can review it and obtain approval first.
-pub fn build_offer_psbt(
-    wallet: &mut ZincWallet,
-    request: &CreateOfferRequest,
-) -> Result<OfferBuildResultV1, ZincError> {
-    build_unsigned(wallet, request).map(|(built, _)| built)
-}
-
-/// Build an ord-compatible buyer offer PSBT, sign the buyer inputs and wrap
-/// it in an offer envelope.
-pub fn create_offer(
-    wallet: &mut ZincWallet,
-    request: &CreateOfferRequest,
-) -> Result<OfferCreateResultV1, ZincError> {
-    let (built, seller_payout_address) = build_unsigned(wallet, request)?;
-    let wallet_network = wallet.vault_wallet.network();
-    let unsigned_psbt_base64 = built.psbt;
-    let buyer_input_indices = built.buyer_input_indices;
-
-    let signed_psbt = wallet
-        .sign_psbt(
-            &unsigned_psbt_base64,
-            Some(SignOptions {
-                signing_addresses: None,
-                sign_inputs: Some(buyer_input_indices.clone()),
-                sighash: None,
-                finalize: true,
-            }),
-        )
-        .map_err(ZincError::OfferError)?;
-
-    let seller_pubkey_hex = resolve_publisher_pubkey(wallet, request)?;
-    let offer = OfferEnvelopeV1 {
-        version: 1,
-        seller_pubkey_hex,
-        network: network_name(wallet_network).to_string(),
-        inscription_id: request.inscription_id.clone(),
-        seller_outpoint: request.seller_outpoint.to_string(),
-        ask_sats: request.ask_sats,
-        fee_rate_sat_vb: request.fee_rate_sat_vb,
-        psbt_base64: signed_psbt.clone(),
-        created_at_unix: request.created_at_unix,
-        expires_at_unix: request.expires_at_unix,
-        nonce: request.nonce,
-    };
-
-    // Self-check the PSBT we just built against the payout script we put in
-    // output[1]. This is the creator validating its own work, not a seller
-    // accepting a counterparty's offer.
-    let plan = prepare_offer_acceptance(
-        &offer,
-        request.created_at_unix,
-        seller_payout_address.script_pubkey().as_script(),
-    )?;
-    Ok(OfferCreateResultV1 {
-        psbt: signed_psbt,
-        seller_address: seller_payout_address.to_string(),
-        inscription: request.inscription_id.clone(),
-        seller_outpoint: request.seller_outpoint.to_string(),
+    Ok(OfferBuildResultV1 {
+        psbt: unsigned_psbt_base64,
+        seller_input_index,
+        buyer_input_indices,
+        seller_payout_address: seller_payout_address.to_string(),
         postage_sats: request.seller_output_value_sats,
         ask_sats: request.ask_sats,
-        fee_rate_sat_vb: request.fee_rate_sat_vb,
-        seller_input_index: plan.seller_input_index,
-        buyer_input_count: buyer_input_indices.len(),
-        offer,
     })
 }
 
-fn validate_request(wallet: &ZincWallet, request: &CreateOfferRequest) -> Result<(), ZincError> {
+fn validate_request(wallet: &ZincWallet, request: &BuyerOfferPsbtRequest) -> Result<(), ZincError> {
     if !wallet.ordinals_verified {
         return Err(ZincError::WalletError(
             "Ordinals verification failed - safety lock engaged. Please retry sync.".to_string(),
@@ -346,35 +246,6 @@ fn validate_request(wallet: &ZincWallet, request: &CreateOfferRequest) -> Result
             "seller output value must be > 0".to_string(),
         ));
     }
-    if request.expires_at_unix <= request.created_at_unix {
-        return Err(ZincError::OfferError(
-            "offer expiration must be greater than creation time".to_string(),
-        ));
-    }
 
     Ok(())
-}
-
-fn resolve_publisher_pubkey(
-    wallet: &ZincWallet,
-    request: &CreateOfferRequest,
-) -> Result<String, ZincError> {
-    if let Some(pubkey_hex) = &request.publisher_pubkey_hex {
-        XOnlyPublicKey::from_str(pubkey_hex)
-            .map_err(|e| ZincError::OfferError(format!("invalid publisher_pubkey_hex: {e}")))?;
-        return Ok(pubkey_hex.clone());
-    }
-
-    wallet
-        .get_taproot_public_key(0)
-        .map_err(ZincError::WalletError)
-}
-
-fn network_name(network: bdk_wallet::bitcoin::Network) -> &'static str {
-    match network {
-        bdk_wallet::bitcoin::Network::Bitcoin | bdk_wallet::bitcoin::Network::Testnet4 => "bitcoin",
-        bdk_wallet::bitcoin::Network::Testnet => "testnet",
-        bdk_wallet::bitcoin::Network::Signet => "signet",
-        bdk_wallet::bitcoin::Network::Regtest => "regtest",
-    }
 }

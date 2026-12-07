@@ -100,9 +100,11 @@ impl WatchScope {
         Self::from_scripts(generation, wallet.network(), scripts)
     }
 
+    #[cfg_attr(not(feature = "electrum-notifications"), allow(dead_code))]
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    #[cfg_attr(not(feature = "electrum-notifications"), allow(dead_code))]
     pub fn network(&self) -> Network {
         self.network
     }

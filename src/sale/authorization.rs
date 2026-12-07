@@ -127,6 +127,7 @@ fn require_authorization_asset_flow(analysis: &AnalysisResult) -> Result<(), Str
     Ok(())
 }
 
+#[cfg(feature = "network")]
 impl AuthorizationReviewCapture {
     pub async fn resolve(
         self,

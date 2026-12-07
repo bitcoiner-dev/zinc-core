@@ -2,19 +2,25 @@
 //! never transaction history; transaction reads are limited to current funding
 //! outpoints. History is a separate, paginated read path.
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "network"))]
 #[path = "tests/current_state.rs"]
 mod tests;
 
 use crate::builder::ZincWallet;
+#[cfg(feature = "network")]
 use crate::builder::{SyncRequestType, SyncSleeper};
+#[cfg(feature = "network")]
 use bdk_chain::spk_client::SyncRequest;
+#[cfg(feature = "network")]
 use bdk_esplora::EsploraAsyncExt;
 use bdk_wallet::KeychainKind;
 use bitcoin::{OutPoint, ScriptBuf, TxOut};
+#[cfg(feature = "network")]
 use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(feature = "network")]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Persisted current-output authority, separate from the additive BDK graph.
 /// This is cached data, not permission to sign: a fresh chain/Ord receipt is
@@ -27,6 +33,7 @@ pub struct CurrentStateSnapshot {
 }
 
 impl CurrentStateSnapshot {
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
     pub(crate) fn outputs(&self) -> &BTreeMap<OutPoint, TxOut> {
         &self.outputs
     }
@@ -243,7 +250,10 @@ impl ZincWallet {
             return Err("Current outputs disagree with canonical wallet state".into());
         }
         self.mark_current_scripts_used();
+        #[cfg(feature = "network")]
         self.idle_refresh.base_applied(provider);
+        #[cfg(not(feature = "network"))]
+        let _ = provider;
         timing.finish();
         Ok(events)
     }
@@ -295,6 +305,7 @@ impl CurrentStateUpdate {
 
 /// Network or malformed-response failure. Hosts retain their existing retry
 /// scheduler and must never publish a completeness receipt on failure.
+#[cfg(feature = "network")]
 #[derive(Debug, thiserror::Error)]
 pub enum CurrentStateError {
     #[error(transparent)]
@@ -303,6 +314,7 @@ pub enum CurrentStateError {
     Invalid(&'static str),
 }
 
+#[cfg(feature = "network")]
 impl CurrentStateError {
     /// Preserve transport/error categories for the host's bounded retry policy.
     pub fn backend_failure(&self) -> crate::BackendFailureV1 {
@@ -318,12 +330,14 @@ impl CurrentStateError {
     }
 }
 
+#[cfg(feature = "network")]
 struct ScriptRead {
     script: ScriptBuf,
     active: bool,
     outputs: Vec<esplora_client::Utxo>,
 }
 
+#[cfg(feature = "network")]
 async fn read_script(
     client: &esplora_client::AsyncClient<SyncSleeper>,
     script: ScriptBuf,
@@ -364,6 +378,7 @@ async fn read_script(
 
 /// Gap-limit state for one keychain of a full scan. Slots are kept in dispatch
 /// (index) order; `None` marks a read still in flight.
+#[cfg(feature = "network")]
 struct ScanBranch {
     keychain: KeychainKind,
     last_revealed: Option<u32>,
@@ -373,6 +388,7 @@ struct ScanBranch {
     exhausted: bool,
 }
 
+#[cfg(feature = "network")]
 impl ScanBranch {
     fn new(keychain: KeychainKind, last_revealed: Option<u32>) -> Self {
         Self {
@@ -438,6 +454,7 @@ impl ScanBranch {
 /// Fetch a current-state update with bounded concurrency and no `/txs` calls.
 /// A full scan retains gap-limit discovery, including spent-only addresses and
 /// change. An incremental scan covers every already-revealed script.
+#[cfg(feature = "network")]
 pub async fn fetch_esplora(
     client: &esplora_client::AsyncClient<SyncSleeper>,
     request: SyncRequestType,
@@ -457,6 +474,7 @@ pub async fn fetch_esplora(
 /// Reuse descriptor-bound, previously observed activity as conservative gap
 /// evidence. These hints never supply outputs, confirmation state or signing
 /// authority. The caller obtains them from `ZincWallet::prepare_requests`.
+#[cfg(feature = "network")]
 pub async fn fetch_esplora_with_known_activity(
     client: &esplora_client::AsyncClient<SyncSleeper>,
     request: SyncRequestType,
@@ -483,6 +501,7 @@ pub async fn fetch_esplora_with_known_activity(
 // Count ceilings bound map overhead and keep large mobile wallets on a finite
 // snapshot; exceeding capacity uses the existing streaming/legacy transport.
 #[derive(Clone, Copy)]
+#[cfg(feature = "network")]
 struct FundingSnapshotLimits {
     transactions: usize,
     outputs: usize,
@@ -490,6 +509,7 @@ struct FundingSnapshotLimits {
     retained_bytes: usize,
 }
 
+#[cfg(feature = "network")]
 impl FundingSnapshotLimits {
     const DEFAULT: Self = Self {
         transactions: 512,
@@ -499,6 +519,7 @@ impl FundingSnapshotLimits {
     };
 }
 
+#[cfg(feature = "network")]
 fn funding_tx_retained_bytes(tx: &esplora_client::Tx) -> Option<usize> {
     use std::mem::{size_of, size_of_val};
     let mut bytes = size_of_val(tx)
@@ -529,6 +550,7 @@ fn funding_tx_retained_bytes(tx: &esplora_client::Tx) -> Option<usize> {
     Some(bytes)
 }
 
+#[cfg(feature = "network")]
 async fn funding_snapshot(
     client: &esplora_client::AsyncClient<SyncSleeper>,
     outputs: &BTreeMap<OutPoint, TxOut>,
@@ -626,6 +648,7 @@ async fn funding_snapshot(
 
 /// Current-state read policy for an explicitly qualified batch provider.
 /// The flag changes transport only, never address coverage or signing authority.
+#[cfg(feature = "network")]
 pub async fn fetch_esplora_with_policy(
     client: &esplora_client::AsyncClient<SyncSleeper>,
     request: SyncRequestType,
@@ -646,6 +669,7 @@ pub async fn fetch_esplora_with_policy(
     .await
 }
 
+#[cfg(feature = "network")]
 async fn fetch_esplora_with_snapshot_limits(
     client: &esplora_client::AsyncClient<SyncSleeper>,
     request: SyncRequestType,

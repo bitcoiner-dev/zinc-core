@@ -194,6 +194,7 @@ impl FundsProofCapture {
             && self.generation == wallet.dapp_read_generation
             && self.account_generation == wallet.account_generation
     }
+    #[cfg(feature = "network")]
     pub async fn resolve(self, esplora_url: &str) -> Result<ResolvedFundsProof, Error> {
         let observation =
             resolve_funds_observation(self.network, self.selected.clone(), esplora_url).await?;
@@ -205,6 +206,7 @@ impl FundsProofCapture {
     }
 }
 
+#[cfg(feature = "network")]
 async fn resolve_funds_observation(
     network: bitcoin::Network,
     selected_outputs: Vec<DisclosedOutputV1>,
@@ -316,6 +318,7 @@ impl crate::builder::ZincWallet {
         })
     }
 
+    #[cfg(feature = "network")]
     pub async fn observe_message_funds(
         &self,
         request: &FullMessageRequestV1,
@@ -366,6 +369,7 @@ impl crate::builder::ZincWallet {
     /// Convenience for callers already owning an immutable wallet. Shells with
     /// mutable state should capture, release their guard, resolve, then recheck
     /// their authorization epoch and consume the resolved proof under a fresh guard.
+    #[cfg(feature = "network")]
     pub async fn sign_message_funds(
         &self,
         request: &FullMessageRequestV1,

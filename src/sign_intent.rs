@@ -1248,7 +1248,7 @@ fn enforce_sign_seller_input_scope_constraints(
     }
 
     let buyer_postage_out = &psbt.unsigned_tx.output[0];
-    if !crate::offer_accept::is_standard_spendable_output_script(&buyer_postage_out.script_pubkey) {
+    if !is_standard_spendable_output_script(&buyer_postage_out.script_pubkey) {
         return Err(ZincError::OfferError(
             "buyer postage output must use a non-empty spendable script".to_string(),
         ));
@@ -1281,15 +1281,24 @@ fn enforce_sign_seller_input_scope_constraints(
             "seller payout output does not pay this wallet's payout script".to_string(),
         ));
     }
-    if psbt.unsigned_tx.output[2..].iter().any(|output| {
-        !crate::offer_accept::is_standard_spendable_output_script(&output.script_pubkey)
-    }) {
+    if psbt.unsigned_tx.output[2..]
+        .iter()
+        .any(|output| !is_standard_spendable_output_script(&output.script_pubkey))
+    {
         return Err(ZincError::OfferError(
             "buyer change output must use a non-empty spendable script".to_string(),
         ));
     }
 
     Ok(())
+}
+
+fn is_standard_spendable_output_script(script: &Script) -> bool {
+    script.is_p2tr()
+        || script.is_p2wpkh()
+        || script.is_p2wsh()
+        || script.is_p2pkh()
+        || script.is_p2sh()
 }
 
 fn seller_input_prevout_sats(

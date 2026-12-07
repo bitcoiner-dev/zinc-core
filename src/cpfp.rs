@@ -1,18 +1,24 @@
 //! Core-owned, operation-local provenance for a clean pending CPFP output.
 //! Captures and resolved proofs have no host constructor or deserializer.
-use crate::builder::{configured_esplora_client, wasm_now_secs, SyncSleeper, ZincWallet};
+#[cfg(feature = "network")]
+use crate::builder::{configured_esplora_client, SyncSleeper};
+use crate::builder::{wasm_now_secs, ZincWallet};
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, TxOut, Txid};
+#[cfg(feature = "network")]
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const MAX_TRANSACTIONS: usize = 89;
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 const MAX_ANCESTORS: usize = 25;
 const MAX_DEPTH: usize = 25;
 const MAX_BODY: usize = 400_000;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 const MAX_VBYTES: usize = 101_000;
 const MAX_IO: usize = 2500;
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 const MAX_ROOTS: usize = 64;
 const LIFETIME: u64 = 120;
 fn unavailable() -> String {
@@ -86,11 +92,13 @@ impl Context {
         })
     }
 }
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 struct GraphTx {
     tx: Transaction,
     confirmed: bool,
 }
 /// Immutable wallet/chain capture. Neither PSBT metadata nor display state constructs it.
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 pub struct CpfpAnchorCapture {
     context: Context,
     anchor: OutPoint,
@@ -278,6 +286,7 @@ fn check_body(tx: &Transaction) -> Result<(), String> {
         .ok_or_else(unavailable)?;
     Ok(())
 }
+#[cfg(feature = "network")]
 async fn json_read<T: DeserializeOwned>(
     chain: &esplora_client::AsyncClient<SyncSleeper>,
     path: &str,
@@ -289,6 +298,7 @@ async fn json_read<T: DeserializeOwned>(
         .ok_or_else(unavailable)?;
     serde_json::from_slice(&bytes).map_err(|_| unavailable())
 }
+#[cfg(feature = "network")]
 async fn text_read(
     chain: &esplora_client::AsyncClient<SyncSleeper>,
     path: &str,
@@ -306,6 +316,7 @@ impl CpfpAnchorCapture {
         self.captured_at <= now && now - self.captured_at <= LIFETIME
     }
     /// Resolve configured chain and indexer observations without holding a wallet lock.
+    #[cfg(feature = "network")]
     pub async fn resolve(
         self,
         ord_url: &str,
@@ -323,6 +334,7 @@ impl CpfpAnchorCapture {
             futures_util::future::Either::Right(_) => Err("cpfp.anchor_stale".into()),
         }
     }
+    #[cfg(feature = "network")]
     async fn resolve_inner(
         self,
         ord_url: &str,
@@ -546,6 +558,7 @@ impl CpfpAnchorCapture {
         Ok(VerifiedCpfpAnchor { capture: self })
     }
 }
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn authenticate_parent(raw: &[u8], expected: Txid) -> Result<Transaction, String> {
     if raw.len() > MAX_BODY {
         return Err(limit());
@@ -557,6 +570,7 @@ fn authenticate_parent(raw: &[u8], expected: Txid) -> Result<Transaction, String
     check_body(&parent)?;
     Ok(parent)
 }
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn required_clean_inputs(
     tx: &Transaction,
     prevouts: &[TxOut],
@@ -575,6 +589,7 @@ fn required_clean_inputs(
     }
     Ok(inputs)
 }
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn source_intervals(
     tx: &Transaction,
     prevouts: &[TxOut],
@@ -618,6 +633,7 @@ fn source_intervals(
     }
     Ok(result)
 }
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn has_envelope(script: &bitcoin::Script) -> bool {
     use bitcoin::script::Instruction;
     let mut state = 0;
@@ -634,6 +650,7 @@ fn has_envelope(script: &bitcoin::Script) -> bool {
     }
     false
 }
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn foreign_witness(input: &bitcoin::TxIn, prevout: &TxOut) -> Result<(), String> {
     let script = &prevout.script_pubkey;
     if script.is_p2pkh() || script.is_p2pk() {
@@ -684,6 +701,7 @@ fn foreign_witness(input: &bitcoin::TxIn, prevout: &TxOut) -> Result<(), String>
     }
     Ok(())
 }
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn own_witness(tx: &Transaction, index: usize, prevouts: &[TxOut]) -> Result<(), String> {
     use bitcoin::sighash::{Prevouts, SighashCache};
     let input = &tx.input[index];

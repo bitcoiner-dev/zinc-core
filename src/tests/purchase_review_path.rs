@@ -23,7 +23,14 @@ async fn run_case(case: &str) {
     let coordinator = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[2; 32]).unwrap())
         .x_only_public_key()
         .0;
-    let script = crate::listing::passthrough_tapscript(seller, coordinator);
+    let script = bitcoin::script::Builder::new()
+        .push_x_only_key(&seller)
+        .push_opcode(bitcoin::opcodes::all::OP_CHECKSIG)
+        .push_x_only_key(&coordinator)
+        .push_opcode(bitcoin::opcodes::all::OP_CHECKSIGADD)
+        .push_int(2)
+        .push_opcode(bitcoin::opcodes::all::OP_NUMEQUAL)
+        .into_script();
     let spend = TaprootBuilder::new()
         .add_leaf(0, script.clone())
         .unwrap()

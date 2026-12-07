@@ -3,6 +3,7 @@ pub mod bip_vectors;
 pub mod bitcoin_transfer;
 pub mod builder_depth;
 pub mod builder_planning;
+pub mod buyer_offer;
 pub mod companion_routine;
 pub mod constructed_transaction_intent;
 pub mod dual_send_signing;
@@ -16,14 +17,6 @@ pub mod fractional_fees;
 pub mod golden_psbt;
 pub mod history;
 pub mod layout_spec;
-pub mod listing;
-pub mod listing_nostr;
-pub mod listing_relay;
-pub mod offer;
-pub mod offer_accept;
-pub mod offer_create;
-pub mod offer_nostr;
-pub mod offer_relay;
 pub mod ordinal_shield;
 pub mod persistence_scope;
 pub mod policy_refusals;
@@ -32,9 +25,11 @@ pub mod profiles;
 pub mod purchase_review_path;
 pub mod rune_transfer;
 pub mod secret_lifetimes;
+#[cfg(feature = "sign-intent")]
 pub mod sign_intent;
 pub mod signing;
 pub mod utxo_list;
+#[cfg(feature = "vault")]
 pub mod vault_keystore;
 pub mod watch_and_xpub;
 

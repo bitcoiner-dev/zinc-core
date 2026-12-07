@@ -1,7 +1,7 @@
 //! Fresh asset evidence for inputs spent by a still-pending wallet payment.
 //! These facts authorize analysis/signing; they are never displayed as holdings.
 
-use crate::{builder::ZincWallet, ordinals::client::ResolvedAssets};
+use crate::{builder::ZincWallet, ordinals::types::ResolvedAssets};
 use bitcoin::{OutPoint, TxOut, Txid};
 
 /// Targeted, hash-checked pending-payment facts. This is never inserted into
@@ -18,7 +18,7 @@ pub(crate) struct CancellationTargetCache {
     chain_generation: u64,
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "network"))]
 mod targeted_tests {
     use super::*;
     use crate::builder::{Seed64, SyncSleeper, WalletBuilder};
@@ -137,6 +137,7 @@ mod targeted_tests {
     }
 }
 
+#[cfg(feature = "network")]
 impl CancellationTargetRead {
     /// Fetch only the requested payment and its direct funding transactions.
     /// No address history is needed, including after restoring an old wallet.
@@ -214,6 +215,7 @@ impl CancellationInputSnapshot {
     /// Resolve every input with the strict value/sat-range checking Ord client.
     /// The resulting proof is opaque to hosts; they cannot assert that an
     /// unqueried input was clean or replace the resolved asset facts.
+    #[cfg(feature = "network")]
     pub async fn verify(
         self,
         ord_url: &str,
@@ -433,7 +435,7 @@ impl ZincWallet {
 
     pub(crate) fn signing_rare_sats(
         &self,
-    ) -> impl Iterator<Item = (&OutPoint, &crate::ordinals::client::RareSatSummary)> {
+    ) -> impl Iterator<Item = (&OutPoint, &crate::ordinals::types::RareSatSummary)> {
         self.rare_sat_outpoints.iter().chain(
             self.cancellation_assets()
                 .into_iter()

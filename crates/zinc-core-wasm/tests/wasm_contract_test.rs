@@ -263,10 +263,13 @@ fn new_encrypted_with_wrong_key_errors() {
 #[wasm_bindgen_test]
 fn locking_a_wallet_invalidates_the_handle() {
     let mut wallet = wallet();
+    assert!(wallet.get_addresses().is_ok());
+    #[cfg(feature = "sign-intent")]
     assert!(wallet.get_pairing_pubkey_hex().is_ok());
     wallet
         .lock_private_material()
         .expect("lock private material");
+    #[cfg(feature = "sign-intent")]
     assert!(wallet.get_pairing_pubkey_hex().is_err());
     assert!(wallet.get_addresses().is_err());
 }
@@ -327,6 +330,7 @@ fn get_addresses_returns_canonical_address_fields() {
     assert!(addrs.get("vaultPublicKey").is_none());
 }
 
+#[cfg(feature = "sign-intent")]
 #[wasm_bindgen_test]
 fn get_pairing_pubkey_hex_is_64_hex_chars() {
     let pk = wallet().get_pairing_pubkey_hex().expect("pairing pubkey");

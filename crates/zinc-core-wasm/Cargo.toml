@@ -14,11 +14,14 @@ homepage = "https://zincwallet.app"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["network", "vault"]
 debug = ["zinc-core/debug"]
+network = ["zinc-core/network"]
+vault = ["zinc-core/vault"]
+sign-intent = ["zinc-core/sign-intent"]
 
 [dependencies]
-zinc-core = { path = "../.." }
+zinc-core = { path = "../..", default-features = false }
 wasm-bindgen = "=0.2.118"
 wasm-bindgen-futures = "=0.4.68"
 serde-wasm-bindgen = "0.6"

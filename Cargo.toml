@@ -38,9 +38,40 @@ resolver = "2"
 [lib]
 crate-type = ["rlib"]
 
+[[example]]
+name = "check_esplora"
+required-features = ["network"]
+
+[[example]]
+name = "sync_and_balance"
+required-features = ["network"]
+
+[[example]]
+name = "notification_observer"
+required-features = ["electrum-notifications"]
+
 [features]
-default = []
+default = ["network", "vault"]
 debug = []
+network = [
+    "dep:reqwest",
+    "dep:bdk_esplora",
+    "dep:esplora-client",
+    "dep:tokio",
+    "dep:futures-util",
+    "dep:gloo-timers",
+    "dep:rustls-webpki",
+    "dep:quinn-proto",
+]
+vault = ["dep:aes-gcm", "dep:argon2"]
+electrum-notifications = [
+    "network",
+    "dep:tokio-rustls",
+    "dep:rustls",
+    "dep:rustls-webpki",
+    "dep:webpki-roots",
+]
+sign-intent = ["dep:nostr"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -56,15 +87,15 @@ ordinals = "0.0.15"
 
 # BIP-39 & Crypto
 bip39 = { version = "2.1", features = ["zeroize"] }
-argon2 = "0.5"
-aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+argon2 = { version = "0.5", optional = true }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"], optional = true }
 getrandom = "0.2"
 rand = "0.8.7"
 zeroize = { version = "1.8", features = ["derive"] }
 
 # Encoding & protocol serialization
 base64 = "0.22"
-nostr = { version = "0.45.1", default-features = false, features = ["std", "nip44"] }
+nostr = { version = "0.45.1", default-features = false, features = ["std", "nip44"], optional = true }
 
 # Security floors for dependencies also used transitively. Consumers have their
 # own lockfiles; a refreshed repository lock alone cannot enforce these minima.
@@ -76,30 +107,29 @@ tracing = "0.1"
 hex = "0.4.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustls = { version = "0.23.46", default-features = false, features = ["std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
 # Certificate distrust must hold for consumers with their own lockfiles too.
-rustls-webpki = { version = "0.103.16", default-features = false }
-webpki-roots = "1.0.10"
+rustls-webpki = { version = "0.103.16", default-features = false, optional = true }
+webpki-roots = { version = "1.0.10", optional = true }
 # This floor does not enable Reqwest HTTP/3. It also protects consumers that
 # activate that transport through feature unification in their own workspace.
-quinn-proto = { version = "0.11.19", default-features = false }
-bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0", path = "vendor/bdk-esplora", default-features = false, features = ["async-https-rustls"] }
-esplora-client = { package = "zinc-esplora-client", version = "=0.1.0", path = "vendor/esplora-client", default-features = false, features = ["async-https-rustls"] }
-reqwest = { version = "0.12.5", default-features = false, features = ["json", "rustls-tls", "stream"] }
-tokio = { version = "1.53.3", features = ["time", "sync", "macros", "net", "io-util"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
-futures-util = "0.3.32"
-tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+quinn-proto = { version = "0.11.19", default-features = false, optional = true }
+bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0", path = "vendor/bdk-esplora", default-features = false, features = ["async-https-rustls"], optional = true }
+esplora-client = { package = "zinc-esplora-client", version = "=0.1.0", path = "vendor/esplora-client", default-features = false, features = ["async-https-rustls"], optional = true }
+reqwest = { version = "0.12.5", default-features = false, features = ["json", "rustls-tls", "stream"], optional = true }
+tokio = { version = "1.53.3", features = ["time", "sync", "macros", "net", "io-util"], optional = true }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"], optional = true }
+futures-util = { version = "0.3.32", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0", path = "vendor/bdk-esplora", default-features = false, features = ["async-https"] }
-esplora-client = { package = "zinc-esplora-client", version = "=0.1.0", path = "vendor/esplora-client", default-features = false, features = ["async"] }
-reqwest = { version = "0.12.5", default-features = false, features = ["json", "stream"] }
-futures-util = "0.3.32"
+bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0", path = "vendor/bdk-esplora", default-features = false, features = ["async-https"], optional = true }
+esplora-client = { package = "zinc-esplora-client", version = "=0.1.0", path = "vendor/esplora-client", default-features = false, features = ["async"], optional = true }
+reqwest = { version = "0.12.5", default-features = false, features = ["json", "stream"], optional = true }
+futures-util = { version = "0.3.32", optional = true }
 getrandom = { version = "0.2", features = ["js"] }
 
 [target.wasm32-unknown-unknown.dependencies]
-gloo-timers = { version = "0.3.0", features = ["futures"] }
+gloo-timers = { version = "0.3.0", features = ["futures"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "=0.3.68"

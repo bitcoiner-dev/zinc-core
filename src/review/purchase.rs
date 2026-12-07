@@ -1,10 +1,12 @@
 //! Sealed purchase review from configured chain/indexer observations. Site
 //! captions, images and role labels are never evidence of asset identity.
-use crate::builder::{configured_esplora_client, wasm_now_secs, ZincWallet};
-use crate::ordinals::client::ResolvedAssets;
+#[cfg(feature = "network")]
+use crate::builder::configured_esplora_client;
+use crate::builder::{wasm_now_secs, ZincWallet};
 use crate::ordinals::shield::{
     analyze_psbt_with_context, AnalysisResult, KnownRareSats, KnownRunes, ShieldContext,
 };
+use crate::ordinals::types::ResolvedAssets;
 use crate::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
 use crate::review_authority::{review_evidence_is_fresh, ReviewAuthority};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -116,6 +118,7 @@ pub struct PurchaseReviewCapture {
     pub(super) entry: PsbtSigningEntryV1,
     pub(super) psbt: Psbt,
     pub(super) foreign: BTreeMap<OutPoint, bitcoin::TxOut>,
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
     pub(super) network: bitcoin::Network,
     pub(super) generic_capture_id: Option<String>,
 }
@@ -901,6 +904,7 @@ impl PurchaseReviewCapture {
         });
         crate::review_facts::blocked(code, index, false)
     }
+    #[cfg(feature = "network")]
     pub async fn resolve(
         self,
         ord: &crate::ordinals::OrdClient,
@@ -921,6 +925,7 @@ impl PurchaseReviewCapture {
             }
         }
     }
+    #[cfg(feature = "network")]
     async fn resolve_inner(
         self,
         ord: &crate::ordinals::OrdClient,

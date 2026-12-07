@@ -3,10 +3,12 @@
 //! Includes API clients, data types, error types, and PSBT protection helpers.
 
 /// HTTP client helpers for ord server queries.
+#[cfg(feature = "network")]
 pub mod client;
 /// Error types used by ordinals integrations.
 pub mod error;
 /// Sealed current-chain classification reconciliation shared by all hosts.
+#[cfg(feature = "network")]
 pub mod reconciliation;
 /// Runes protocol decoding and flow simulation.
 pub mod runes;
@@ -15,8 +17,10 @@ pub mod shield;
 /// Core ordinals domain models and serialization helpers.
 pub mod types;
 
+#[cfg(feature = "network")]
 pub use client::*;
 pub use error::*;
+#[cfg(feature = "network")]
 pub use reconciliation::*;
 pub use runes::*;
 pub use shield::*;

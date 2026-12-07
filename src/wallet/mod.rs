@@ -17,32 +17,37 @@ pub use companion::{
     InscriptionTransferConstructionSnapshot, InscriptionTransferFeeInputFact,
     InscriptionTransferInputFact,
 };
+pub use sync::now_unix;
 pub(crate) use sync::wasm_now_secs;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "network")]
+pub use sync::SyncSleeper;
+#[cfg(all(not(target_arch = "wasm32"), feature = "network"))]
 pub use sync::TokioSleeper;
+#[cfg(feature = "network")]
 #[doc(hidden)]
 pub use sync::{broadcast_esplora_transaction, configured_esplora_client};
-pub use sync::{now_unix, SyncSleeper};
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "network"))]
 pub use sync::{WasmSleep, WasmSleeper};
 pub use tx::{
-    fee_for_vsize, fee_rate_from_sat_per_vb_f64, BitcoinTransferIntent, BitcoinTransferResult,
-    CancelIntentDetails, CancelIntentRequest, CoinControlAction, CoinControlIntentDetails,
-    CoinControlIntentRequest, ConstructedTransactionIntent, ConstructedTransactionIntentRequest,
-    CpfpIntentDetails, CpfpIntentRequest, CreatePsbtRequest, CreatePsbtTransportRequest,
-    CreateRuneTransferRequest, ExactTransactionOutput, ExactTransactionTemplate,
-    InscriptionTransferIntentDetails, InscriptionTransferIntentRequest, RuneTransferIntent,
-    RuneTransferResult, SmartSendWithSalvageIntentDetails, SmartSendWithSalvageIntentRequest,
-    ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS, ABSURD_UNESTIMATED_FEE_SATS,
-    MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
+    build_buyer_offer_psbt, fee_for_vsize, fee_rate_from_sat_per_vb_f64, BitcoinTransferIntent,
+    BitcoinTransferResult, BuyerOfferPsbtRequest, CancelIntentDetails, CancelIntentRequest,
+    CoinControlAction, CoinControlIntentDetails, CoinControlIntentRequest,
+    ConstructedTransactionIntent, ConstructedTransactionIntentRequest, CpfpIntentDetails,
+    CpfpIntentRequest, CreatePsbtRequest, CreatePsbtTransportRequest, CreateRuneTransferRequest,
+    ExactTransactionOutput, ExactTransactionTemplate, InscriptionTransferIntentDetails,
+    InscriptionTransferIntentRequest, OfferBuildResultV1, RuneTransferIntent, RuneTransferResult,
+    SmartSendWithSalvageIntentDetails, SmartSendWithSalvageIntentRequest, ABSURD_FEE_RATE_SAT_VB,
+    ABSURD_FEE_SATS, ABSURD_UNESTIMATED_FEE_SATS, MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
 };
 
+#[cfg(test)]
 use crate::error::ZincError;
 use crate::keys::signer::WalletSigner;
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_chain::Merge;
 use bdk_wallet::signer::SignersContainer;
 use bdk_wallet::{KeychainKind, Wallet};
+#[cfg(test)]
 use bitcoin::psbt::Psbt;
 use bitcoin::{Address, Network};
 use serde::{Deserialize, Serialize};
@@ -174,11 +179,13 @@ impl Default for ScanPolicy {
 
 /// Stateful wallet runtime that owns account wallets and safety state.
 pub struct ZincWallet {
+    #[cfg(feature = "network")]
     pub(crate) activity_pager: Option<crate::activity::ActivityPager>,
     pub(crate) activity_serial: u64,
     pub(crate) activity_first_page: Option<crate::history::TransactionPage>,
     pub(crate) activity_pages: std::collections::BTreeMap<String, crate::history::TransactionPage>,
     pub(crate) current_state: Option<crate::current_state::CurrentStateSnapshot>,
+    #[cfg(feature = "network")]
     pub(crate) idle_refresh: crate::idle_refresh::IdleRefreshState,
     pub(crate) dapp_read_generation: u64,
     pub(crate) authorization_reviews:
@@ -221,7 +228,7 @@ pub struct ZincWallet {
     pub(crate) inscribed_utxos: std::collections::HashSet<bitcoin::OutPoint>,
     /// Verified non-common sat summaries keyed by protected outpoint.
     pub(crate) rare_sat_outpoints:
-        std::collections::HashMap<bitcoin::OutPoint, crate::ordinals::client::RareSatSummary>,
+        std::collections::HashMap<bitcoin::OutPoint, crate::ordinals::types::RareSatSummary>,
     /// Cached inscription metadata known to the wallet.
     pub(crate) inscriptions: Vec<crate::ordinals::types::Inscription>,
     /// Cached read-only rune balances known to the wallet.
@@ -353,7 +360,7 @@ pub struct UtxoItem {
     pub highest_rarity: Option<String>,
     /// Exact non-common sat positions within this output.
     #[serde(default)]
-    pub rare_sats: Vec<crate::ordinals::client::RareSatLocation>,
+    pub rare_sats: Vec<crate::ordinals::types::RareSatLocation>,
     /// Ids of inscriptions located in this UTXO.
     pub inscription_ids: Vec<String>,
     /// Byte offsets of those inscriptions within the UTXO.
@@ -488,6 +495,7 @@ impl ZincWallet {
         )
     }
 
+    #[cfg(test)]
     fn sign_with_temporary_signers(
         &self,
         wallet: &Wallet,
@@ -502,6 +510,7 @@ impl ZincWallet {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn sign_role_with_temporary_signers(
         &self,
         payment_role: bool,

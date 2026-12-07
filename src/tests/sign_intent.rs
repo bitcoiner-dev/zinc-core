@@ -23,6 +23,7 @@ use crate::sign_intent::{
     NOSTR_SIGN_INTENT_RECEIPT_TYPE_TAG_VALUE, NOSTR_SIGN_INTENT_TYPE_TAG_VALUE,
     PAIRING_TRANSPORT_EVENT_KIND,
 };
+#[cfg(feature = "vault")]
 use crate::{decrypt_secret_with_key, encrypt_secret_with_key, generate_vault_key_hex};
 use base64::Engine;
 use bdk_wallet::bitcoin::hashes::Hash as _;
@@ -462,6 +463,7 @@ fn generate_secret_key_hex_returns_valid_32_byte_hex() {
     );
 }
 
+#[cfg(feature = "vault")]
 #[test]
 fn encrypt_secret_with_key_internal_roundtrip() {
     let secret = generate_secret_key_hex().expect("generate secret");

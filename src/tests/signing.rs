@@ -885,7 +885,10 @@ mod pairing_identity {
             .unwrap();
 
         let secret_hex = wallet.get_pairing_secret_key_hex().unwrap();
-        let pairing_pubkey = crate::sign_intent::pubkey_hex_from_secret_key(&secret_hex).unwrap();
+        let secret_bytes = hex::decode(&secret_hex).unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let keypair = bitcoin::secp256k1::Keypair::from_seckey_slice(&secp, &secret_bytes).unwrap();
+        let pairing_pubkey = keypair.x_only_public_key().0.to_string();
 
         let taproot_pubkey = wallet.get_taproot_public_key(0).unwrap();
         assert_ne!(

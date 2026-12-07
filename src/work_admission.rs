@@ -70,7 +70,7 @@ impl WorkAdmission {
     }
     pub async fn acquire(self: &Arc<Self>, priority: Priority) -> Permit {
         let mut ticket = self.register(priority);
-        futures_util::future::poll_fn(|cx| match ticket.poll(Some(cx.waker())) {
+        std::future::poll_fn(|cx| match ticket.poll(Some(cx.waker())) {
             Some(permit) => Poll::Ready(permit),
             None => Poll::Pending,
         })

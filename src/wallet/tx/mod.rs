@@ -1,10 +1,13 @@
 //! Transaction construction, planning, fee helpers, and intent validation.
 
 pub mod bitcoin;
+pub mod buyer_offer;
 pub mod coin_control;
 pub mod fees;
 pub mod intents;
 pub mod runes;
+
+pub use buyer_offer::{build_buyer_offer_psbt, BuyerOfferPsbtRequest, OfferBuildResultV1};
 
 pub use fees::{
     fee_for_vsize, fee_rate_from_sat_per_vb_f64, ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS,

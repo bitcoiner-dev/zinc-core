@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub(crate) enum Phase {
     InitialTip,
@@ -67,6 +68,7 @@ impl Span {
         Self::start("core-phase", phase.name())
     }
 
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
     pub(crate) fn admission(url: &str) -> Self {
         // The URL is inspected only to choose a fixed category; never retained.
         Self::start("core-admission", endpoint(url))
@@ -125,6 +127,7 @@ impl Drop for Span {
     }
 }
 
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn endpoint(url: &str) -> &'static str {
     let Some((_, rest)) = url.split_once("://") else {
         return "other";

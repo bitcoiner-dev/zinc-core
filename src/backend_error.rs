@@ -163,6 +163,7 @@ impl BackendFailureV1 {
     }
 
     /// Map an Esplora client error without retaining its response body.
+    #[cfg(feature = "network")]
     pub fn from_esplora(error: &esplora_client::Error, operation: BackendOperationV1) -> Self {
         use esplora_client::Error;
 
@@ -203,6 +204,7 @@ impl BackendFailureV1 {
     }
 
     /// Map an Esplora broadcast rejection while discarding its prose.
+    #[cfg(feature = "network")]
     pub fn from_esplora_broadcast(error: &esplora_client::Error) -> Self {
         if let esplora_client::Error::HttpResponse { status, message } = error {
             let lower = message.to_ascii_lowercase();
@@ -248,6 +250,7 @@ impl BackendFailureV1 {
     }
 
     /// Map a reqwest error without serializing its URL or message.
+    #[cfg(feature = "network")]
     pub fn from_reqwest(
         error: &reqwest::Error,
         dependency: BackendDependencyV1,
@@ -305,6 +308,7 @@ impl BackendFailureV1 {
 }
 
 /// Whether an Esplora response proves the exact submitted transaction was already accepted.
+#[cfg(feature = "network")]
 pub fn is_duplicate_esplora_broadcast(error: &esplora_client::Error) -> bool {
     let esplora_client::Error::HttpResponse { message, .. } = error else {
         return false;
@@ -321,6 +325,7 @@ pub fn is_duplicate_esplora_broadcast(error: &esplora_client::Error) -> bool {
 }
 
 /// Whether a failed response might have occurred after the upstream accepted the transaction.
+#[cfg(feature = "network")]
 pub fn is_ambiguous_esplora_broadcast(error: &esplora_client::Error) -> bool {
     matches!(
         error,
@@ -378,6 +383,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "network")]
     #[test]
     fn serialization_contains_no_untrusted_detail() {
         let failure = BackendFailureV1::from_esplora(
@@ -394,6 +400,7 @@ mod tests {
         assert!(!json.contains("secret.example"));
     }
 
+    #[cfg(feature = "network")]
     #[test]
     fn duplicate_broadcast_is_distinct_from_a_real_conflict() {
         let duplicate = esplora_client::Error::HttpResponse {

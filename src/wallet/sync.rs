@@ -1,21 +1,26 @@
 //! Chain/Esplora and Ordinals synchronization, broadcast, and sleepers.
 
 use super::{ScanPolicy, SyncRequestType, ZincSyncRequest, ZincWallet, LOG_TARGET_BUILDER};
+#[cfg(feature = "network")]
 use crate::backend_error::{
     is_ambiguous_esplora_broadcast, is_duplicate_esplora_broadcast, BackendFailureV1,
     BackendOperationV1,
 };
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_wallet::{KeychainKind, Wallet};
+#[cfg(feature = "network")]
 use bitcoin::psbt::Psbt;
+#[cfg(feature = "network")]
 use bitcoin::Transaction;
 
+#[cfg(feature = "network")]
 fn serialize_backend_failure(failure: &BackendFailureV1) -> String {
     serde_json::to_string(failure).unwrap_or_else(|_| {
         "{\"version\":1,\"dependency\":\"esplora\",\"operation\":\"sync\",\"category\":\"unknown\"}".to_string()
     })
 }
 
+#[cfg(feature = "network")]
 fn serialize_ord_error(error: crate::ordinals::OrdError) -> String {
     match error {
         crate::ordinals::OrdError::Backend(failure) => serialize_backend_failure(&failure),
@@ -25,6 +30,7 @@ fn serialize_ord_error(error: crate::ordinals::OrdError) -> String {
 
 /// Broadcast one exact transaction and reconcile only outcomes that may have
 /// occurred after the upstream accepted it. No second broadcast is performed.
+#[cfg(feature = "network")]
 #[doc(hidden)]
 pub async fn broadcast_esplora_transaction<S: esplora_client::Sleeper>(
     client: &esplora_client::AsyncClient<S>,
@@ -53,14 +59,14 @@ pub(crate) fn wasm_now_secs() -> u64 {
     now_unix()
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "network"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WasmSleeper;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "network"))]
 pub struct WasmSleep(gloo_timers::future::TimeoutFuture);
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "network"))]
 impl std::future::Future for WasmSleep {
     type Output = ();
     fn poll(
@@ -71,12 +77,12 @@ impl std::future::Future for WasmSleep {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "network"))]
 // SAFETY: WASM is single-threaded, so we can safely implement Send
 #[allow(unsafe_code)]
 unsafe impl Send for WasmSleep {}
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "network"))]
 impl esplora_client::Sleeper for WasmSleeper {
     fn before_request(
         url: &str,
@@ -94,15 +100,15 @@ impl esplora_client::Sleeper for WasmSleeper {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "network"))]
 pub type SyncSleeper = WasmSleeper;
 
 /// Native async sleeper used by Esplora clients on non-WASM targets.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "network"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioSleeper;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "network"))]
 impl esplora_client::Sleeper for TokioSleeper {
     fn before_request(
         url: &str,
@@ -119,15 +125,18 @@ impl esplora_client::Sleeper for TokioSleeper {
 }
 
 /// Platform-specific async sleeper used for sync calls.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "network"))]
 pub type SyncSleeper = TokioSleeper;
 
 /// Zinc owns operation-level retries and provider failover. Keep the Esplora
 /// client itself single-attempt so one logical attempt cannot silently expand
 /// into the crate default of seven HTTP requests.
+#[cfg(feature = "network")]
 const ESPLORA_INTERNAL_MAX_RETRIES: usize = 0;
+#[cfg(feature = "network")]
 const ESPLORA_REQUEST_TIMEOUT_SECS: u64 = 20;
 
+#[cfg(feature = "network")]
 #[doc(hidden)]
 pub fn configured_esplora_client(
     esplora_url: &str,
@@ -153,6 +162,7 @@ pub fn now_unix() -> u64 {
 
 impl ZincWallet {
     /// Check whether the configured Esplora endpoint is reachable.
+    #[cfg(feature = "network")]
     pub async fn check_connection(esplora_url: &str) -> bool {
         let client = configured_esplora_client(esplora_url);
 
@@ -204,6 +214,7 @@ impl ZincWallet {
     /// children. Only for profiles that never rotate addresses: Zinc-created
     /// seeds and named single-address providers. Explicit rescans stay full.
     pub fn set_primary_address_scope(&mut self, enabled: bool) {
+        #[cfg(feature = "network")]
         if self.primary_address_scope != enabled {
             self.idle_refresh.clear();
         }
@@ -213,6 +224,7 @@ impl ZincWallet {
     /// Request that the next `prepare_requests` performs a full gap-limit scan (it then reverts to
     /// incremental). Use for an explicit "rescan" to discover funds beyond the revealed frontier.
     pub fn request_full_rescan(&mut self) {
+        #[cfg(feature = "network")]
         self.idle_refresh.clear();
         self.force_next_full = true;
     }
@@ -353,7 +365,10 @@ impl ZincWallet {
     /// Rebuild wallet state from current public descriptors, clearing cached sync state.
     pub fn reset_sync_state(&mut self) -> Result<(), String> {
         self.current_state = None;
-        self.activity_pager = None;
+        #[cfg(feature = "network")]
+        {
+            self.activity_pager = None;
+        }
         self.activity_first_page = None;
         self.activity_pages.clear();
         self.activity_serial = self.activity_serial.wrapping_add(1);
@@ -416,6 +431,7 @@ impl ZincWallet {
     }
 
     /// Refresh current UTXOs against Esplora; Activity is fetched separately.
+    #[cfg(feature = "network")]
     pub async fn sync(&mut self, esplora_url: &str) -> Result<Vec<String>, String> {
         let client = configured_esplora_client(esplora_url).map_err(|error| {
             serialize_backend_failure(&BackendFailureV1::from_esplora(
@@ -619,7 +635,7 @@ impl ZincWallet {
         rune_balances: Vec<crate::ordinals::types::RuneBalance>,
         rare_sat_outpoints: std::collections::HashMap<
             bitcoin::OutPoint,
-            crate::ordinals::client::RareSatSummary,
+            crate::ordinals::types::RareSatSummary,
         >,
         classified_outpoints: std::collections::HashSet<bitcoin::OutPoint>,
         expected_chain_generation: u64,
@@ -653,7 +669,7 @@ impl ZincWallet {
         mut rune_balances: Vec<crate::ordinals::types::RuneBalance>,
         rare_sat_outpoints: std::collections::HashMap<
             bitcoin::OutPoint,
-            crate::ordinals::client::RareSatSummary,
+            crate::ordinals::types::RareSatSummary,
         >,
         outpoint_runes: std::collections::HashMap<bitcoin::OutPoint, Vec<(String, u128)>>,
         rune_infos: std::collections::HashMap<String, crate::ordinals::types::RuneInfo>,
@@ -812,6 +828,7 @@ impl ZincWallet {
         self.inscriptions.len()
     }
 
+    #[cfg(feature = "network")]
     fn verify_ord_indexer_is_current(
         &mut self,
         ord_height: u32,
@@ -827,6 +844,7 @@ impl ZincWallet {
     }
 
     /// Refresh only ordinals protection outpoints (no inscription metadata details).
+    #[cfg(feature = "network")]
     pub async fn sync_ordinals_protection(&mut self, ord_url: &str) -> Result<usize, String> {
         self.invalidate_asset_state();
         let chain_generation = self.chain_state_generation;
@@ -876,6 +894,7 @@ impl ZincWallet {
     }
 
     /// Refresh inscription metadata used by UI and PSBT analysis.
+    #[cfg(feature = "network")]
     pub async fn sync_ordinals_metadata(&mut self, ord_url: &str) -> Result<usize, String> {
         let previous_metadata_complete = self.ordinals_metadata_complete;
         let previous_inscriptions = self.inscriptions.clone();
@@ -940,6 +959,7 @@ impl ZincWallet {
 
     /// Sync Ordinals (Inscriptions) to build the Shield logic.
     /// This keeps the legacy behavior by running protection and metadata refresh.
+    #[cfg(feature = "network")]
     pub async fn sync_ordinals(&mut self, ord_url: &str) -> Result<usize, String> {
         self.sync_ordinals_protection(ord_url).await?;
         self.sync_ordinals_metadata(ord_url).await
@@ -947,6 +967,7 @@ impl ZincWallet {
 
     /// Broadcast a signed PSBT to the network.
     /// Returns the transaction ID (txid) as a hex string.
+    #[cfg(feature = "network")]
     pub async fn broadcast(
         &mut self,
         signed_psbt_base64: &str,

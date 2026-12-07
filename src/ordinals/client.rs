@@ -112,70 +112,9 @@ struct OutputResponse {
     runes: serde_json::Value,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-/// Exact non-common sat position within one wallet output.
-pub struct RareSatLocation {
-    /// Absolute ordinal sat number.
-    pub number: u64,
-    /// Zero-based sat offset inside the output.
-    pub offset: u64,
-    /// Ordinal rarity (`uncommon` through `mythic`).
-    pub rarity: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-/// Non-common sat summary for one wallet output.
-pub struct RareSatSummary {
-    /// Number of non-common sats in the output.
-    pub count: u64,
-    /// Highest Ordinal rarity present (`uncommon` through `mythic`).
-    pub highest_rarity: String,
-    /// Exact positions used by sat-aware builders and Ordinal Shield.
-    pub sats: Vec<RareSatLocation>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-/// Full output details for ord-compatible `/output/<outpoint>` responses.
-pub struct OutputDetails {
-    /// Canonical outpoint string (`txid:vout`).
-    pub outpoint: String,
-    /// Encoded output address.
-    pub address: String,
-    /// Output value in satoshis.
-    pub value: u64,
-    /// Inscriptions currently attached to this output.
-    pub inscriptions: Vec<String>,
-    /// Runes payload as returned by ord.
-    pub runes: serde_json::Value,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-/// Raw inscription content payload fetched from `/content/<id>`.
-pub struct InscriptionContent {
-    /// Best-effort content type from HTTP response headers.
-    pub content_type: Option<String>,
-    /// Raw content bytes.
-    pub bytes: Vec<u8>,
-}
-
-/// All ordinal assets resolved for a set of wallet outpoints in one bulk pass.
-#[derive(Debug, Default)]
-pub struct ResolvedAssets {
-    /// Inscriptions held by the wallet (with display metadata + satpoint offsets).
-    pub inscriptions: Vec<Inscription>,
-    /// Outpoints holding an inscription or rune — the shield's protected (unspendable) set.
-    pub protected_outpoints: HashSet<OutPoint>,
-    /// Non-common sat summaries keyed by their protected outpoint.
-    pub rare_sat_outpoints: HashMap<OutPoint, RareSatSummary>,
-    /// Aggregated rune balances.
-    pub rune_balances: Vec<RuneBalance>,
-    /// Per-outpoint rune holdings keyed by rune ID `"block:tx"` (base units).
-    pub outpoint_runes: std::collections::HashMap<OutPoint, Vec<(String, u128)>>,
-    /// Metadata for each distinct rune seen, keyed by rune ID.
-    pub rune_infos: std::collections::HashMap<String, RuneInfo>,
-}
+pub use crate::ordinals::types::{
+    InscriptionContent, OutputDetails, RareSatLocation, RareSatSummary, ResolvedAssets,
+};
 
 #[derive(Deserialize)]
 struct RuneInfoTermsResponse {

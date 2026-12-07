@@ -2729,7 +2729,14 @@ fn conditional_tree(
             .push_opcode(bitcoin::opcodes::all::OP_NUMEQUAL)
             .into_script()
     } else {
-        crate::listing::passthrough_tapscript(wallet_key, foreign)
+        bitcoin::script::Builder::new()
+            .push_x_only_key(&wallet_key)
+            .push_opcode(bitcoin::opcodes::all::OP_CHECKSIG)
+            .push_x_only_key(&foreign)
+            .push_opcode(bitcoin::opcodes::all::OP_CHECKSIGADD)
+            .push_int(2)
+            .push_opcode(bitcoin::opcodes::all::OP_NUMEQUAL)
+            .into_script()
     };
     let tree = TaprootBuilder::new()
         .add_leaf(0, script.clone())

@@ -139,6 +139,23 @@ impl ZincWallet {
             .map_or_else(|_| Vec::new(), |page| page.items)
     }
 
+    /// Attach only verified locally known asset metadata; Activity fetches do
+    /// not infer clean/protected outputs or establish signing authority.
+    pub fn annotate_activity_page(&self, page: &mut TransactionPage) {
+        for tx in &mut page.items {
+            tx.inscriptions = self
+                .inscriptions
+                .iter()
+                .filter(|inscription| inscription.satpoint.outpoint.txid.to_string() == tx.txid)
+                .map(|inscription| InscriptionDetails {
+                    id: inscription.id.clone(),
+                    number: inscription.number,
+                    content_type: inscription.content_type.clone(),
+                })
+                .collect();
+        }
+    }
+
     /// Return a bounded transaction-history page.
     ///
     /// The wallet still inspects lightweight BDK transaction keys to find the

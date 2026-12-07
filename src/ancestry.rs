@@ -1,18 +1,27 @@
 //! Operation-local, bounded ancestry evidence. It proves committed sat movement,
 //! never the absence of envelopes in alternative unconfirmed witnesses.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "network"))]
 mod network_tests;
+#[cfg(feature = "network")]
 use crate::builder::{wasm_now_secs, SyncSleeper};
+#[cfg(feature = "network")]
 use bitcoin::{OutPoint, Transaction, TxOut, Txid};
+#[cfg(feature = "network")]
 use serde::de::DeserializeOwned;
+#[cfg(feature = "network")]
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const MAX_BODY: usize = 400_000;
+#[cfg(feature = "network")]
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(feature = "network")]
 const MAX_ANCESTORS: usize = 25;
+#[cfg(feature = "network")]
 const MAX_ROOTS: usize = 64;
 const MAX_IO: usize = 2500;
+#[cfg(feature = "network")]
 const MAX_VBYTES: usize = 101_000;
+#[cfg(feature = "network")]
 const MAX_LIFETIME: u64 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +31,7 @@ type Result<T> = std::result::Result<T, Failure>;
 /// A new block can precede its asset index briefly. Retry only this read-only
 /// readiness gate, before collecting any signing evidence. No stale facts or
 /// signatures are reused, and the caller's read lease still cancels the future.
+#[cfg(feature = "network")]
 pub(crate) async fn indexed_chain_tip(
     chain: &esplora_client::AsyncClient<SyncSleeper>,
     ord: &crate::ordinals::OrdClient,
@@ -46,6 +56,7 @@ pub(crate) async fn indexed_chain_tip(
     )
     .await
 }
+#[cfg(feature = "network")]
 async fn wait_for_asset_index<Read, ReadFuture, Wait, WaitFuture>(
     mut read: Read,
     mut wait: Wait,
@@ -69,7 +80,7 @@ where
     unreachable!()
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "network"))]
 mod readiness_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
@@ -257,10 +268,12 @@ pub(crate) fn precheck_psbt(raw: &[u8]) -> Result<()> {
 
 /// Owned only by the resolver. Neither sidecar fields nor PSBT parents confer
 /// asset classification; hash validation happens before any graph use.
+#[cfg(feature = "network")]
 pub(crate) struct SuppliedParents {
     bodies: BTreeMap<Txid, Vec<u8>>,
     required: BTreeSet<Txid>,
 }
+#[cfg(feature = "network")]
 impl SuppliedParents {
     pub fn collect(
         psbt: &bitcoin::Psbt,
@@ -301,6 +314,7 @@ impl SuppliedParents {
         Ok(supplied)
     }
 }
+#[cfg(feature = "network")]
 fn authenticate(raw: &[u8], expected: Txid) -> Result<Transaction> {
     precheck_body(raw)?;
     let tx: Transaction = bitcoin::consensus::deserialize(raw).map_err(|_| unavailable())?;
@@ -310,6 +324,7 @@ fn authenticate(raw: &[u8], expected: Txid) -> Result<Transaction> {
     checked_sum(tx.output.iter().map(|o| o.value.to_sat()))?;
     Ok(tx)
 }
+#[cfg(feature = "network")]
 fn checked_sum(values: impl IntoIterator<Item = u64>) -> Result<u64> {
     values.into_iter().try_fold(0u64, |sum, n| {
         sum.checked_add(n)
@@ -317,6 +332,7 @@ fn checked_sum(values: impl IntoIterator<Item = u64>) -> Result<u64> {
             .ok_or_else(inconsistent)
     })
 }
+#[cfg(feature = "network")]
 async fn json_optional<T: DeserializeOwned>(
     chain: &esplora_client::AsyncClient<SyncSleeper>,
     path: &str,
@@ -334,6 +350,7 @@ async fn json_optional<T: DeserializeOwned>(
     raw.map(|bytes| serde_json::from_slice(&bytes).map_err(|_| inconsistent()))
         .transpose()
 }
+#[cfg(feature = "network")]
 async fn json<T: DeserializeOwned>(
     chain: &esplora_client::AsyncClient<SyncSleeper>,
     path: &str,
@@ -341,6 +358,7 @@ async fn json<T: DeserializeOwned>(
     json_optional(chain, path).await?.ok_or_else(unavailable)
 }
 
+#[cfg(feature = "network")]
 pub(crate) async fn height(chain: &esplora_client::AsyncClient<SyncSleeper>) -> Result<u32> {
     let bytes = chain
         .get_bounded_bytes("/blocks/tip/height", 128)
@@ -353,6 +371,7 @@ pub(crate) async fn height(chain: &esplora_client::AsyncClient<SyncSleeper>) -> 
         .parse()
         .map_err(|_| inconsistent())
 }
+#[cfg(feature = "network")]
 pub(crate) async fn block_hash(
     chain: &esplora_client::AsyncClient<SyncSleeper>,
     height: u32,
@@ -369,11 +388,13 @@ pub(crate) async fn block_hash(
         .map_err(|_| inconsistent())
 }
 
+#[cfg(feature = "network")]
 #[derive(Debug)]
 pub(crate) struct ResolveFailure {
     pub code: &'static str,
     pub origin: Option<OutPoint>,
 }
+#[cfg(feature = "network")]
 #[derive(Debug)]
 pub(crate) struct AncestryEvidence {
     pub transactions: BTreeMap<Txid, Transaction>,
@@ -383,6 +404,7 @@ pub(crate) struct AncestryEvidence {
     unpublished: BTreeSet<Txid>,
     spends: BTreeMap<OutPoint, (Txid, usize)>,
 }
+#[cfg(feature = "network")]
 impl AncestryEvidence {
     pub(crate) fn confirmation(&self, txid: &Txid) -> crate::review_facts::InputConfirmationStatus {
         use crate::review_facts::InputConfirmationStatus::{Confirmed, Unconfirmed, Unknown};
@@ -755,7 +777,7 @@ impl AncestryEvidence {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "network"))]
 mod tests {
     use super::*;
     use bitcoin::hashes::Hash;
@@ -899,7 +921,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "network"))]
 mod supplied_contract_tests {
     use super::*;
     use crate::psbt_batch::{ParentEvidenceV1, ParentTransactionV1, MAX_SUPPLIED_PARENT_BYTES};
@@ -1017,7 +1039,7 @@ mod supplied_contract_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "network"))]
 mod confirmation_tests {
     use super::*;
     #[test]

@@ -9,11 +9,13 @@ pub use authorization::{
     SignatureAuthorizationEntryV1,
 };
 
-use crate::builder::{configured_esplora_client, wasm_now_secs, ZincWallet};
-use crate::ordinals::client::ResolvedAssets;
+#[cfg(feature = "network")]
+use crate::builder::configured_esplora_client;
+use crate::builder::{wasm_now_secs, ZincWallet};
 use crate::ordinals::shield::{
     analyze_psbt_with_context, AnalysisResult, KnownRareSats, KnownRunes, ShieldContext,
 };
+use crate::ordinals::types::ResolvedAssets;
 use crate::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
 use crate::review_authority::{review_evidence_is_fresh, ReviewAuthority};
 use crate::sale_script::SaleLeaf;
@@ -227,6 +229,7 @@ pub struct SaleReviewCapture {
     request: PsbtBatchRequestV1,
     psbts: Vec<Psbt>,
     roots: BTreeMap<OutPoint, TxOut>,
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
     network: bitcoin::Network,
 }
 pub struct ResolvedSaleReview {
@@ -585,6 +588,7 @@ impl ZincWallet {
     }
 }
 
+#[cfg(feature = "network")]
 impl SaleReviewCapture {
     pub async fn resolve(
         self,

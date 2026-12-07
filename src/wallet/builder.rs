@@ -425,11 +425,13 @@ impl WalletBuilder {
             };
 
         let mut wallet = ZincWallet {
+            #[cfg(feature = "network")]
             activity_pager: None,
             activity_serial: 0,
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            #[cfg(feature = "network")]
             idle_refresh: Default::default(),
             sale_reviews: Default::default(),
             authorization_reviews: Default::default(),
@@ -591,11 +593,13 @@ impl WalletBuilder {
         };
 
         let mut wallet = ZincWallet {
+            #[cfg(feature = "network")]
             activity_pager: None,
             activity_serial: 0,
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            #[cfg(feature = "network")]
             idle_refresh: Default::default(),
             sale_reviews: Default::default(),
             authorization_reviews: Default::default(),

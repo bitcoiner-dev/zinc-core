@@ -259,7 +259,7 @@ pub fn analyze_psbt(
 pub type KnownRunes = HashMap<(Txid, u32), Vec<(String, u128)>>;
 
 /// Per-outpoint rare sats, keyed like `known_inscriptions`.
-pub type KnownRareSats = HashMap<(Txid, u32), Vec<crate::ordinals::client::RareSatLocation>>;
+pub type KnownRareSats = HashMap<(Txid, u32), Vec<crate::ordinals::types::RareSatLocation>>;
 
 /// Wallet-cached knowledge bundled for offline PSBT analysis.
 pub struct ShieldContext<'a> {

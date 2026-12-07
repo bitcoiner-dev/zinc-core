@@ -41,10 +41,13 @@ pub mod logging;
 
 // Core modules
 /// Backend-paginated Activity reads, separate from current-state sync.
+#[cfg(feature = "network")]
 pub mod activity;
+#[cfg(feature = "network")]
 pub mod activity_mempool;
 mod ancestry;
 pub mod backend_error;
+#[cfg(feature = "network")]
 pub mod backend_pacing;
 pub mod backend_receipt;
 mod bounded_review;
@@ -57,7 +60,7 @@ pub mod current_state;
 pub mod dapp_utxos;
 mod device_psbt_v2;
 /// Native, read-only Electrum notification ownership; never signing authority.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "electrum-notifications"))]
 pub mod electrum_notifications;
 pub mod error;
 pub mod external_batch;
@@ -70,36 +73,20 @@ pub mod generic_offer;
 /// Transaction history models and wallet history helpers.
 pub mod history;
 /// Conservative session-only periodic refresh observations.
+#[cfg(feature = "network")]
 pub mod idle_refresh;
 /// Isolated mnemonic, seed, descriptor, and signer boundary.
 pub mod keys;
 /// Derivation-layout descriptions for multi-layout discovery.
 pub mod layout;
-/// Fixed-price listing and sale PSBT validation helpers.
-pub mod listing;
-/// Nostr event models and signing/verification helpers for decentralized listings.
-pub mod listing_nostr;
-/// Native Nostr relay publish/discovery transport for listing events.
-#[cfg(not(target_arch = "wasm32"))]
-pub mod listing_relay;
 pub mod message_signing;
-/// Offer envelope models and deterministic offer hashing/signature helpers.
-pub mod offer;
-/// Offer acceptance safety checks and signing plan derivation.
-pub mod offer_accept;
-/// Offer creation helpers for ord-compatible buyer offers.
-pub mod offer_create;
-/// Nostr event models and signing/verification helpers for decentralized offers.
-pub mod offer_nostr;
-/// Native Nostr relay publish/discovery transport for offer events.
-#[cfg(not(target_arch = "wasm32"))]
-pub mod offer_relay;
 /// Ordinals data models, HTTP client, and protection analysis.
 pub mod ordinals;
 pub mod psbt_batch;
 mod public_account_keys;
 pub mod purchase;
 /// Restore-only group activity lookup, separate from every other chain read.
+#[cfg(feature = "network")]
 pub mod restore_batch;
 /// Sealed dApp and marketplace PSBT review engine.
 pub mod review;
@@ -108,20 +95,25 @@ pub mod review_facts;
 pub mod sale;
 pub mod sale_package;
 mod sale_script;
-/// Signed pairing + sign-intent protocol primitives.
+/// Signed pairing + sign-intent protocol primitives (opt-in Linked Agents feature).
+#[cfg(feature = "sign-intent")]
 pub mod sign_intent;
 pub mod signature_authorization;
 /// Signing boundary: PSBT signing, external/hardware verification, and message signing.
 pub mod signing;
 #[doc(hidden)]
 pub mod startup_diagnostics;
+#[cfg(feature = "network")]
 pub mod sync_pair;
 /// Version-3 vault encryption and password verification.
+#[cfg(feature = "vault")]
 pub mod vault;
+#[cfg(feature = "vault")]
 pub use vault::crypto;
 /// Core wallet runtime, builder, accounts, Companion snapshots, sync, and tx construction.
 pub mod wallet;
 pub use wallet as builder;
+#[cfg(feature = "network")]
 mod wallet_watch_scope;
 pub mod work_admission;
 
@@ -154,29 +146,11 @@ pub use keys::{
     Seed64, WalletKind, WalletResult, ZincMnemonic,
 };
 pub use layout::{derive_layout_addresses, BranchSpec, LayoutAddresses, LayoutSpec, ScriptKind};
-pub use listing::{
-    create_listing, create_listing_purchase, finalize_listing_purchase, finalize_listing_sale,
-    passthrough_script_pubkey, passthrough_tapscript, prepare_listing_sale_signature,
-    sign_listing_coordinator_psbt, sign_listing_sale_psbt, AnchorOutput,
-    CreateListingPurchaseRequest, CreateListingPurchaseResultV1, CreateListingRequest,
-    CreateListingResultV1, FinalizeListingPurchaseRequest, FinalizeListingPurchaseResultV1,
-    FinalizedListingSaleResultV1, ListingBuyerFundingInput, ListingEnvelopeV1,
-    ListingSaleSigningPlanV1, LISTING_SALE_SIGHASH_U8,
-};
-pub use listing_nostr::{NostrListingEvent, LISTING_EVENT_KIND};
-#[cfg(not(target_arch = "wasm32"))]
-pub use listing_relay::{
-    ListingRelayPublishResult, ListingRelayQueryOptions, NostrListingRelayClient,
-};
-pub use offer::OfferEnvelopeV1;
-pub use offer_accept::{prepare_offer_acceptance, OfferAcceptancePlanV1};
-pub use offer_create::{CreateOfferRequest, OfferBuildResultV1, OfferCreateResultV1};
-pub use offer_nostr::{NostrOfferEvent, OFFER_EVENT_KIND};
-#[cfg(not(target_arch = "wasm32"))]
-pub use offer_relay::{NostrRelayClient, RelayPublishResult, RelayQueryOptions};
+#[cfg(feature = "network")]
 pub use ordinals::client::OrdClient;
 pub use ordinals::error::OrdError;
 pub use ordinals::types::{Inscription, RuneBalance, Satpoint};
+#[cfg(feature = "sign-intent")]
 pub use sign_intent::{
     build_pairing_transport_event, build_signed_pairing_ack, build_signed_pairing_ack_with_granted,
     build_signed_pairing_complete_receipt, build_signed_sign_intent_approved_receipt,
@@ -201,25 +175,29 @@ pub use sign_intent::{
     NOSTR_TAG_PAIRING_HASH_KEY, NOSTR_TAG_RECIPIENT_PUBKEY_KEY, NOSTR_TAG_TYPE_KEY,
     PAIRING_TRANSPORT_EVENT_KIND,
 };
+#[cfg(feature = "vault")]
 pub use vault::{
     create_password_verifier, decrypt_secret_with_key, decrypt_wallet_with_key,
     encrypt_secret_with_key, encrypt_wallet_with_key, generate_vault_key_hex, verify_password,
 };
+#[cfg(feature = "network")]
+pub use wallet::SyncSleeper;
 pub use wallet::{
-    Account, AddressScheme, BitcoinTransferIntent, BitcoinTransferResult, CancelIntentDetails,
-    CancelIntentRequest, CoinControlAction, CoinControlIntentDetails, CoinControlIntentRequest,
-    CompanionPublicAccountExport, CompanionRoutineChangeFact, CompanionRoutineDescriptorSlot,
-    CompanionRoutineInputFact, CompanionRoutineWalletSnapshot, ConstructedTransactionIntent,
-    ConstructedTransactionIntentRequest, CpfpIntentDetails, CpfpIntentRequest, CreatePsbtRequest,
-    CreatePsbtTransportRequest, CreateRuneTransferRequest, DerivationMode, DiscoveryAccountPlan,
-    DiscoveryContext, ExactTransactionOutput, ExactTransactionTemplate,
-    InscriptionTransferConstructionSnapshot, InscriptionTransferFeeInputFact,
-    InscriptionTransferInputFact, InscriptionTransferIntentDetails,
-    InscriptionTransferIntentRequest, PaymentAddressType, ProfileMode, RuneTransferIntent,
-    RuneTransferResult, ScanPolicy, SignOptions, SigningAddressConstraintV1,
-    SmartSendWithSalvageIntentDetails, SmartSendWithSalvageIntentRequest, SyncRequestType,
-    SyncSleeper, WalletBuilder, ZincBalance, ZincPersistence, ZincSyncRequest, ZincWallet,
-    ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS, MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
+    Account, AddressScheme, BitcoinTransferIntent, BitcoinTransferResult, BuyerOfferPsbtRequest,
+    CancelIntentDetails, CancelIntentRequest, CoinControlAction, CoinControlIntentDetails,
+    CoinControlIntentRequest, CompanionPublicAccountExport, CompanionRoutineChangeFact,
+    CompanionRoutineDescriptorSlot, CompanionRoutineInputFact, CompanionRoutineWalletSnapshot,
+    ConstructedTransactionIntent, ConstructedTransactionIntentRequest, CpfpIntentDetails,
+    CpfpIntentRequest, CreatePsbtRequest, CreatePsbtTransportRequest, CreateRuneTransferRequest,
+    DerivationMode, DiscoveryAccountPlan, DiscoveryContext, ExactTransactionOutput,
+    ExactTransactionTemplate, InscriptionTransferConstructionSnapshot,
+    InscriptionTransferFeeInputFact, InscriptionTransferInputFact,
+    InscriptionTransferIntentDetails, InscriptionTransferIntentRequest, OfferBuildResultV1,
+    PaymentAddressType, ProfileMode, RuneTransferIntent, RuneTransferResult, ScanPolicy,
+    SignOptions, SigningAddressConstraintV1, SmartSendWithSalvageIntentDetails,
+    SmartSendWithSalvageIntentRequest, SyncRequestType, WalletBuilder, ZincBalance,
+    ZincPersistence, ZincSyncRequest, ZincWallet, ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS,
+    MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
 };
 
 // Re-export bitcoin types we use
