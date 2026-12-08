@@ -1024,8 +1024,8 @@ async fn run_rare_sat_unpublished_case(case: &str, explicit: bool) {
     let analysis = analysis_res.unwrap_or_else(|err| panic!("{case}: apply failed: {err}"));
     assert!(!analysis.assets_verified);
     assert!(analysis.sat_flow_reliable);
-    assert!(analysis.inscriptions_burned.is_empty());
-    assert!(analysis.rare_sats_burned.is_empty());
+    assert_eq!(analysis.inscriptions_burned.len(), 0);
+    assert_eq!(analysis.rare_sats_burned.len(), 0);
     assert!(analysis.unconfirmed_delivery.is_some());
     assert!(analysis
         .findings
@@ -1049,7 +1049,7 @@ async fn run_rare_sat_unpublished_case(case: &str, explicit: bool) {
         assert_eq!(buyer_rare_sats[1].number, rare_sat);
         assert_eq!(buyer_rare_sats[1].offset, 646);
         assert_eq!(buyer_rare_sats[1].rarity, "rare");
-        assert!(buyer_rare_sats[1].inscriptions.is_empty());
+        assert_eq!(buyer_rare_sats[1].inscriptions.len(), 0);
     } else {
         assert_eq!(buyer_rare_sats.len(), 1);
         assert_eq!(buyer_rare_sats[0].number, uncommon_sat);

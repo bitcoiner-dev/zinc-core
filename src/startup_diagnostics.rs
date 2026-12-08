@@ -109,13 +109,20 @@ impl Span {
         };
         static EMITTED: AtomicUsize = AtomicUsize::new(0);
         // Hard bound per realm, even if the installed sink is unbounded.
-        if EMITTED
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < 4096).then_some(n + 1)
-            })
-            .is_err()
-        {
-            return;
+        let mut current = EMITTED.load(Ordering::Relaxed);
+        loop {
+            if current >= 4096 {
+                return;
+            }
+            match EMITTED.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
         (sink.emit)(&entry);
     }
