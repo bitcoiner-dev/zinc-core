@@ -18,6 +18,7 @@
   <a href="https://docs.rs/zinc-core"><img alt="docs.rs" src="https://img.shields.io/docsrs/zinc-core"></a>
   <a href="https://github.com/bitcoiner-dev/zinc-core/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/bitcoiner-dev/zinc-core/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/bitcoiner-dev/zinc-core/actions/workflows/dependency-audit.yml"><img alt="Dependency audit" src="https://github.com/bitcoiner-dev/zinc-core/actions/workflows/dependency-audit.yml/badge.svg?branch=main"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/bitcoiner-dev/zinc-core"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/bitcoiner-dev/zinc-core/badge"></a>
   <img alt="MSRV 1.88" src="https://img.shields.io/badge/MSRV-1.88-blue.svg">
   <a href="./LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>

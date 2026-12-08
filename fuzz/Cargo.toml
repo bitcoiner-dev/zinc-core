@@ -1,0 +1,45 @@
+[package]
+name = "zinc-core-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
+libfuzzer-sys = "0.4"
+serde_json = "1.0"
+zinc-core = { path = "..", default-features = false, features = ["vault", "sign-intent"] }
+
+[[bin]]
+name = "psbt_shield"
+path = "fuzz_targets/psbt_shield.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message_verify"
+path = "fuzz_targets/message_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vault_decrypt"
+path = "fuzz_targets/vault_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sign_intent_decode"
+path = "fuzz_targets/sign_intent_decode.rs"
+test = false
+doc = false
+bench = false

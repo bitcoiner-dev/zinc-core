@@ -33,5 +33,6 @@ updates:
         patterns:
           - "*"
     ignore:
-      # MSRV job intentionally pins dtolnay/rust-toolchain@1.88.0.
+      # Keep dtolnay/rust-toolchain pinned to master (with explicit toolchain inputs)
+      # rather than tracking per-release toolchain branches.
       - dependency-name: "dtolnay/rust-toolchain"

@@ -1,5 +1,9 @@
 /target
 /pkg
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus
+/fuzz/Cargo.lock
 .DS_Store
 *.swp
 *.profraw
