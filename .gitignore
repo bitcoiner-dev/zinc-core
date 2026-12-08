@@ -1,1 +1,7 @@
 /target
+/pkg
+.DS_Store
+*.swp
+*.profraw
+.env
+.env.*

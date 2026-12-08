@@ -5,6 +5,8 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - crates/zinc-core-wasm/Cargo.toml
+      - vendor/*/Cargo.toml
       - deny.toml
       - .cargo/config.toml
       - .github/workflows/dependency-audit.yml
@@ -12,6 +14,8 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - crates/zinc-core-wasm/Cargo.toml
+      - vendor/*/Cargo.toml
       - deny.toml
       - .cargo/config.toml
       - .github/workflows/dependency-audit.yml
@@ -27,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

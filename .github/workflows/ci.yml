@@ -4,12 +4,19 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -28,11 +35,16 @@ jobs:
       - name: Run Clippy (default features)
         run: cargo clippy -p zinc-core -p zinc-core-wasm --locked --all-targets -- -D warnings
 
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p zinc-core --locked --no-deps --all-features
+
   msrv:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust 1.88
         uses: dtolnay/rust-toolchain@1.88.0
@@ -61,7 +73,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -75,7 +87,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -86,7 +98,7 @@ jobs:
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Measure coverage (fails below floor)
-        run: cargo llvm-cov -p zinc-core --all-features --no-cfg-coverage --fail-under-lines 62
+        run: cargo llvm-cov -p zinc-core --all-features --no-cfg-coverage --fail-under-lines 80
 
   # Exercise the #[wasm_bindgen] JS surface (ZincWasmWallet + free fns) under Node.
   # secp256k1-sys compiles C for wasm32, which needs a wasm-capable clang — on Ubuntu
@@ -99,7 +111,7 @@ jobs:
       AR_wasm32_unknown_unknown: llvm-ar
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust (with wasm32 target)
         uses: dtolnay/rust-toolchain@stable
