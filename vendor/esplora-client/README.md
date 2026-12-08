@@ -1,7 +1,7 @@
 # Zinc Esplora client
 
 This is the Zinc-maintained `zinc-esplora-client` package, version 0.1.0. Upstream documentation is retained below for API context. Install
-this package explicitly to use it with Zinc Core 0.13.0:
+this package explicitly to use it with Zinc Core 0.13+:
 
 ```toml
 esplora-client = { package = "zinc-esplora-client", version = "=0.1.0" }

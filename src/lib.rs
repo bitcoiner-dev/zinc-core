@@ -1,11 +1,36 @@
-//! Zinc Core - Bitcoin + Ordinals wallet engine.
+//! Zinc Core - Bitcoin, Ordinals, and Runes wallet engine.
 //!
 //! `zinc-core` provides reusable wallet primitives for native Rust hosts (and
 //! powers the workspace's `zinc-core-wasm` adapter): mnemonic handling,
-//! descriptor-backed account management, sync helpers, transaction signing,
-//! and Ordinal Shield PSBT analysis.
+//! descriptor-backed account management, sync helpers, fail-closed transaction
+//! review and signing, hardware-signer capability negotiation, and Ordinal
+//! Shield PSBT analysis.
 //!
-//! Quick start:
+//! ## Core modules
+//!
+//! - [`wallet`] — wallet construction (`WalletBuilder`), accounts, sync, and transaction builders.
+//! - [`keys`] — isolated BIP-39 mnemonic, seed, descriptor, and ephemeral signer boundary.
+//! - [`ordinals`] — Ordinals/Runes models, HTTP client, Runestone simulation, and [`ordinals::shield`].
+//! - [`review`] — sealed dApp and marketplace PSBT review engine (including unconfirmed ancestry).
+//! - [`signing`] — fail-closed PSBT signing, external/hardware verification, and message signing.
+//! - [`external_signing`] — vendor-neutral hardware-signer capability negotiation.
+//! - [`message_signing`] — BIP-322 simple, full, and Proof-of-Funds verification and signing.
+//! - [`cpfp`] — authenticated provenance for clean pending CPFP outputs.
+//! - `vault` (feature `vault`) — version-3 AES-GCM / Argon2 wallet and secret encryption.
+//! - `sign_intent` (feature `sign-intent`) — opt-in Linked-Agents pairing and sign-intent primitives.
+//!
+//! ## Feature flags
+//!
+//! - `network` *(default)* — async Esplora/Ord HTTP sync clients and online review resolvers.
+//! - `vault` *(default)* — version-3 wallet/secret encryption and password verifiers.
+//! - `electrum-notifications` — native read-only Electrum TLS notification observer.
+//! - `sign-intent` — opt-in Linked-Agents Nostr NIP-44 pairing and sign-intent primitives.
+//! - `debug` — extra diagnostic logging.
+//!
+//! Disable default features (`default-features = false`) for air-gapped or
+//! offline builds with zero HTTP, TLS, or async-runtime dependencies.
+//!
+//! ## Quick start
 //! ```rust
 //! use zinc_core::{Network, WalletBuilder, ZincMnemonic};
 //!
@@ -19,8 +44,9 @@
 //! let _address = wallet.next_taproot_address().expect("address");
 //! ```
 //!
-//! Additional examples are available in `examples/`:
-//! `wallet_setup`, `sync_and_balance`, and `psbt_sign_audit`.
+//! Additional runnable examples are available in `examples/`:
+//! `wallet_setup`, `psbt_sign_audit`, `sync_and_balance`, `notification_observer`,
+//! `message_proof_vectors`, and `scan_derivation_evidence`.
 #![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/v0.14.0/assets/zinc-icon.svg"

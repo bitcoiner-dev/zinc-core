@@ -6,18 +6,21 @@ Thanks for helping improve `zinc-core`.
 
 1. Install stable Rust (Cargo 1.92 or newer for workspace package staging).
    The library MSRV is Rust 1.88.
-2. From the workspace root , run:
+2. From the workspace root, run:
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p zinc-core --all-features
-cargo test -p zinc-core-wasm --lib --all-features
-cargo check -p zinc-core --no-default-features
-cargo check -p zinc-core --features debug
-cargo clippy -p zinc-core -p zinc-core-wasm --all-targets --all-features -- -D warnings
-cargo doc -p zinc-core --no-deps
+cargo test -p zinc-core --locked --all-features
+cargo test -p zinc-core-wasm --locked --lib --all-features
+cargo check -p zinc-core --locked --no-default-features
+cargo check -p zinc-core --locked --features debug
+cargo clippy -p zinc-core -p zinc-core-wasm --locked --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc -p zinc-core --locked --no-deps --all-features
 cargo package --workspace --locked
 ```
+
+For parser, review, vault, or verification changes, see [`fuzz/README.md`](./fuzz/README.md)
+for the standalone `cargo-fuzz` harnesses.
 
 WASM changes also require a wasm-capable clang and:
 

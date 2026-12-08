@@ -1,7 +1,7 @@
 # Zinc BDK Esplora adapter
 
 This is the Zinc-maintained `zinc-bdk-esplora` package, version 0.1.0. Upstream documentation is retained below for API context. Install
-this package explicitly to use it with Zinc Core 0.13.0:
+this package explicitly to use it with Zinc Core 0.13+:
 
 ```toml
 bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0" }

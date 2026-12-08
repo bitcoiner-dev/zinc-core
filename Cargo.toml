@@ -44,10 +44,6 @@ resolver = "2"
 crate-type = ["rlib"]
 
 [[example]]
-name = "check_esplora"
-required-features = ["network"]
-
-[[example]]
 name = "sync_and_balance"
 required-features = ["network"]
 

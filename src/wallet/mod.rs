@@ -830,7 +830,7 @@ impl ZincWallet {
 
     /// Height of the wallet's local chain tip. Lets hosts that orchestrate
     /// ordinals syncs outside the wallet lock run the same indexer-lag check
-    /// as [`Self::sync_ordinals_protection`].
+    /// as `Self::sync_ordinals_protection` (available with feature `network`).
     #[must_use]
     pub fn chain_tip_height(&self) -> u32 {
         self.vault_wallet.local_chain().tip().height()

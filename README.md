@@ -23,6 +23,21 @@
   <a href="./LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>
 
+## Architecture
+
+```mermaid
+flowchart LR
+  Host["Host App (Native Rust / Tauri / WASM)"]
+  Host --> Wallet["wallet\nAccounts, Sync, Tx Builders"]
+  Host --> Shield["ordinals::shield\nOrdinal Shield & Runestones"]
+  Host --> Review["review\nSealed dApp & Purchase Review"]
+  Wallet --> Signing["signing & external_signing\nFail-Closed Sign & HW Capabilities"]
+  Review --> Signing
+  Shield --> Signing
+  Signing --> Keys["keys & vault\nZeroizing Seed, Ephemeral Signer"]
+  Wallet --> Backends["BDK + Esplora / Ord / Electrum"]
+```
+
 ## Features
 
 - **Wallets from a mnemonic, a seed, watch-only addresses or a hardware profile**,
@@ -95,6 +110,38 @@ fn main() -> Result<(), String> {
 }
 ```
 
+### Ordinal Shield (PSBT Safety Analysis)
+
+Inspect any untrusted PSBT before signing to detect inscription burns, rare-sat
+losses, Runestone cenotaphs, dust outputs, and absurd fees:
+
+```rust
+use std::collections::HashMap;
+use bitcoin::Psbt;
+use zinc_core::ordinals::shield::{analyze_psbt_with_context, ShieldContext};
+use zinc_core::Network;
+
+fn inspect_psbt(psbt: &Psbt, known_inscriptions: &HashMap<(bitcoin::Txid, u32), Vec<(String, u64)>>) {
+    let known_runes = HashMap::new();
+    let known_rare_sats = HashMap::new();
+    let mint_terms = HashMap::new();
+
+    let ctx = ShieldContext {
+        known_inscriptions,
+        known_runes: &known_runes,
+        known_rare_sats: &known_rare_sats,
+        input_scope: None,
+        network: Network::Bitcoin,
+        mint_terms: &mint_terms,
+        assets_verified: true,
+    };
+
+    if let Ok(analysis) = analyze_psbt_with_context(psbt, &ctx) {
+        println!("warning_level={:?}, warnings={:?}", analysis.warning_level, analysis.warnings);
+    }
+}
+```
+
 ## Address Model
 
 - Canonical public naming uses `taproot*` fields and methods.
@@ -113,13 +160,34 @@ Run from the repository root:
 ```bash
 cargo run -p zinc-core --example wallet_setup
 cargo run -p zinc-core --example psbt_sign_audit
+cargo run -p zinc-core --example message_proof_vectors
 ESPLORA_URL=https://mempool.space/api \
   cargo run -p zinc-core --example sync_and_balance
+cargo run -p zinc-core --features electrum-notifications --example notification_observer
 ```
 
 - `wallet_setup.rs`: deterministic setup + account/address inspection
-- `sync_and_balance.rs`: online sync flow and balance retrieval
 - `psbt_sign_audit.rs`: Ordinal Shield analysis over a sample PSBT
+- `sync_and_balance.rs`: online sync flow and balance retrieval
+- `notification_observer.rs`: native read-only Electrum TLS notification observer (`--features electrum-notifications`)
+- `message_proof_vectors.rs`: BIP-322 simple/full message proof vectors
+- `scan_derivation_evidence.rs`: multi-layout account derivation scan harness
+
+## Specifications & Resources
+
+| Document / Path | Description |
+| --- | --- |
+| [GENERIC_SIGNING.md](./GENERIC_SIGNING.md) | Sealed dApp PSBT review, asset-preservation rules, and signing authorization policy |
+| [LISTING_AUTHORIZATION.md](./LISTING_AUTHORIZATION.md) | Exact-consideration sale and listing authorization contract |
+| [MESSAGE_PROOFS.md](./MESSAGE_PROOFS.md) | BIP-322 simple, full, and offline Proof-of-Funds protocol specification |
+| [CPFP.md](./CPFP.md) | Authenticated provenance and fee-bump contract for pending CPFP outputs |
+| [`crates/zinc-core-wasm`](./crates/zinc-core-wasm/README.md) | Workspace-internal `wasm-bindgen` adapter and production export audit |
+| [`test-vectors/`](./test-vectors) | Cross-shell device, review, and witness-invariant unconfirmed-ancestry test vectors |
+| [`fuzz/`](./fuzz/README.md) | Standalone `cargo-fuzz` harnesses for PSBTs, BIP-322 proofs, vault decryption, and sign-intent envelopes |
+| [CHANGELOG.md](./CHANGELOG.md) | Release history and breaking-change notes |
+| [CONTRIBUTING.md](./CONTRIBUTING.md) | Local verification commands, security review expectations, and PR guidelines |
+| [SECURITY.md](./SECURITY.md) | Supported release lines and private vulnerability reporting |
+| [RELEASING.md](./RELEASING.md) | Clean-checkout packaging and publication checklist |
 
 ## WASM Integration Notes
 
@@ -212,7 +280,7 @@ cargo clippy -p zinc-core -p zinc-core-wasm --all-targets --all-features -- -D w
 cargo test -p zinc-core --locked --all-features
 cargo test -p zinc-core-wasm --locked --lib --all-features
 cargo check -p zinc-core --locked --no-default-features
-cargo doc -p zinc-core --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p zinc-core --locked --no-deps --all-features
 ```
 
 ## License
