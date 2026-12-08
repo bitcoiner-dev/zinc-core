@@ -15,6 +15,10 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
 
   - package-ecosystem: github-actions
     directory: /
@@ -28,3 +32,6 @@ updates:
       actions:
         patterns:
           - "*"
+    ignore:
+      # MSRV job intentionally pins dtolnay/rust-toolchain@1.88.0.
+      - dependency-name: "dtolnay/rust-toolchain"
