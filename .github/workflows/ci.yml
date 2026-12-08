@@ -23,6 +23,11 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: quality
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -48,6 +53,11 @@ jobs:
 
       - name: Install Rust 1.88
         uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv-1.88
 
       - name: Check minimum supported Rust version (offline core)
         run: cargo check -p zinc-core --locked --lib --no-default-features
@@ -78,6 +88,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: validate
+
       - name: Run ${{ matrix.command }}
         run: ${{ matrix.command }}
 
@@ -94,11 +109,25 @@ jobs:
         with:
           components: llvm-tools-preview
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage
+
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Measure coverage (fails below floor)
-        run: cargo llvm-cov -p zinc-core --all-features --no-cfg-coverage --fail-under-lines 80
+        run: |
+          set -o pipefail
+          cargo llvm-cov -p zinc-core --all-features --no-cfg-coverage --fail-under-lines 80 | tee coverage-summary.txt
+          {
+            echo "## Line Coverage (\`zinc-core\`)"
+            echo ""
+            echo '```text'
+            grep -E '^(Filename|---|TOTAL)' coverage-summary.txt || tail -n 5 coverage-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Exercise the #[wasm_bindgen] JS surface (ZincWasmWallet + free fns) under Node.
   # secp256k1-sys compiles C for wasm32, which needs a wasm-capable clang — on Ubuntu
@@ -117,6 +146,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm-test
 
       - name: Install wasm-capable C toolchain
         run: sudo apt-get update && sudo apt-get install -y clang llvm
@@ -138,3 +172,27 @@ jobs:
           wasm-pack build crates/zinc-core-wasm --target web --release --out-dir ../../target/wasm-audit --out-name zinc_core
           node scripts/audit-wasm-exports.mjs target/wasm-audit/zinc_core_bg.wasm
           node scripts/test-activity-mempool-wasm.mjs target/wasm-audit
+
+  # Catch accidental public API breaks on PRs before release.
+  semver-checks:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: semver-checks
+
+      - name: Install cargo-semver-checks
+        uses: taiki-e/install-action@cargo-semver-checks
+
+      - name: Check semver compatibility against base branch
+        run: cargo semver-checks --package zinc-core --baseline-rev "origin/${{ github.base_ref }}"

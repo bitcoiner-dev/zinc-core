@@ -17,6 +17,7 @@
   <a href="https://crates.io/crates/zinc-core"><img alt="crates.io" src="https://img.shields.io/crates/v/zinc-core.svg"></a>
   <a href="https://docs.rs/zinc-core"><img alt="docs.rs" src="https://img.shields.io/docsrs/zinc-core"></a>
   <a href="https://github.com/bitcoiner-dev/zinc-core/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/bitcoiner-dev/zinc-core/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/bitcoiner-dev/zinc-core/actions/workflows/dependency-audit.yml"><img alt="Dependency audit" src="https://github.com/bitcoiner-dev/zinc-core/actions/workflows/dependency-audit.yml/badge.svg?branch=main"></a>
   <img alt="MSRV 1.88" src="https://img.shields.io/badge/MSRV-1.88-blue.svg">
   <a href="./LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>
