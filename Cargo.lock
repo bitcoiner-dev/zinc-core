@@ -241,6 +241,17 @@ dependencies = [
  "bitcoin_hashes 0.14.101",
  "serde",
  "unicode-normalization",
+]
+
+[[package]]
+name = "bip39"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4559bb9225f8401dcea601cf8dc9ed81ea0dadd9cf7755fdefdd93ef7961e19e"
+dependencies = [
+ "bitcoin_hashes 0.14.101",
+ "serde",
+ "unicode-normalization",
  "zeroize",
 ]
 
@@ -1630,7 +1641,7 @@ checksum = "61e233a6b2d9fefae074aaf44b9affa77945047a58f0c56c003030015d2f5bf5"
 dependencies = [
  "base64 0.22.1",
  "bech32 0.12.0",
- "bip39",
+ "bip39 2.2.2",
  "bitcoin_hashes 1.2.0",
  "cbc",
  "chacha20 0.9.1",
@@ -3316,7 +3327,7 @@ dependencies = [
  "base64 0.22.1",
  "bdk_chain",
  "bdk_wallet",
- "bip39",
+ "bip39 3.0.0",
  "bitcoin",
  "ctutils",
  "faster-hex",
