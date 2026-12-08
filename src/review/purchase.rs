@@ -457,7 +457,10 @@ impl ZincWallet {
                 return Err(capture.blocked("unsupported_request", Some(&input.previous_output)));
             }
         }
-        if assets.inscriptions.is_empty() || assets.inscriptions.len() > 128 {
+        if assets.inscriptions.len() > 128 {
+            return Err(capture.blocked("parent_resource_limit", None));
+        }
+        if assets.inscriptions.is_empty() && assets.outpoint_runes.is_empty() {
             return Err(capture.blocked("asset_identity_unverified", None));
         }
         let total_rare_sats: usize = assets
@@ -470,6 +473,131 @@ impl ZincWallet {
         }
         if !analysis.rare_sats_burned.is_empty() {
             return Err(capture.blocked("unsupported_request", None));
+        }
+        // Unconfirmed ancestry never admits cenotaphs, burns, etchings or mints
+        // in the checkout transaction.
+        if let Some(actions) = analysis.rune_actions.as_ref() {
+            if actions.is_cenotaph
+                || !actions.burned.is_empty()
+                || actions.etching.is_some()
+                || actions.mint.is_some()
+                || actions.mint_amount_unknown
+            {
+                return Err(capture.blocked("unsupported_request", None));
+            }
+        }
+        let mut delivered_runes: Vec<crate::ordinals::runes::RuneAmount> = Vec::new();
+        if !assets.outpoint_runes.is_empty() {
+            // Never mix confirmed wallet runes with unconfirmed foreign runes.
+            if analysis
+                .inputs
+                .iter()
+                .any(|input| input.is_mine && !input.runes.is_empty())
+            {
+                return Err(capture.blocked("unsupported_request", None));
+            }
+            let mut input_rune_totals: BTreeMap<ordinals::RuneId, u128> = BTreeMap::new();
+            for (op, held) in &assets.outpoint_runes {
+                if !capture.foreign.contains_key(op) || held.is_empty() {
+                    return Err(capture.blocked("asset_identity_unverified", None));
+                }
+                let mut seen_on_op = BTreeSet::new();
+                for (id_str, amount) in held {
+                    let rune_id = id_str
+                        .parse::<ordinals::RuneId>()
+                        .map_err(|_| capture.blocked("asset_identity_unverified", None))?;
+                    if rune_id == ordinals::RuneId::default()
+                        || rune_id.to_string() != *id_str
+                        || *amount == 0
+                        || !seen_on_op.insert(rune_id)
+                    {
+                        return Err(capture.blocked("asset_identity_unverified", None));
+                    }
+                    let entry = input_rune_totals.entry(rune_id).or_insert(0);
+                    *entry = entry
+                        .checked_add(*amount)
+                        .ok_or_else(|| capture.blocked("evidence_inconsistent", None))?;
+                }
+            }
+            if input_rune_totals.len() > 128 {
+                return Err(capture.blocked("parent_resource_limit", None));
+            }
+            let actions = analysis
+                .rune_actions
+                .as_ref()
+                .ok_or_else(|| capture.blocked("unsupported_request", None))?;
+            let mut output_rune_totals: BTreeMap<ordinals::RuneId, u128> = BTreeMap::new();
+            let mut vault_delivered_runes: BTreeMap<ordinals::RuneId, u128> = BTreeMap::new();
+            let mut any_external_rune_output = false;
+            for output in &analysis.outputs {
+                if output.runes.is_empty() {
+                    continue;
+                }
+                let vout = output.vout as usize;
+                let txout = psbt
+                    .unsigned_tx
+                    .output
+                    .get(vout)
+                    .ok_or("purchase.asset_identity_unverified")?;
+                if txout.script_pubkey.is_op_return() {
+                    return Err(capture.blocked("unsupported_request", None));
+                }
+                let is_owned = self.owns_output_script(&txout.script_pubkey);
+                if is_owned {
+                    // Dual-wallet safety: incoming unconfirmed runes may land
+                    // only in the ordinals/vault wallet, never payment_wallet
+                    // or dust outputs.
+                    if !self.vault_wallet.is_mine(txout.script_pubkey.clone()) || output.is_dust {
+                        return Err(capture.blocked("unsupported_request", None));
+                    }
+                } else {
+                    any_external_rune_output = true;
+                }
+                for rune in &output.runes {
+                    let rune_id = rune
+                        .rune_id
+                        .parse::<ordinals::RuneId>()
+                        .map_err(|_| capture.blocked("evidence_inconsistent", None))?;
+                    let units = rune
+                        .amount
+                        .parse::<u128>()
+                        .map_err(|_| capture.blocked("evidence_inconsistent", None))?;
+                    if rune_id == ordinals::RuneId::default()
+                        || rune_id.to_string() != rune.rune_id
+                        || units == 0
+                    {
+                        return Err(capture.blocked("evidence_inconsistent", None));
+                    }
+                    let total_entry = output_rune_totals.entry(rune_id).or_insert(0);
+                    *total_entry = total_entry
+                        .checked_add(units)
+                        .ok_or_else(|| capture.blocked("evidence_inconsistent", None))?;
+                    if is_owned {
+                        let vault_entry = vault_delivered_runes.entry(rune_id).or_insert(0);
+                        *vault_entry = vault_entry
+                            .checked_add(units)
+                            .ok_or_else(|| capture.blocked("evidence_inconsistent", None))?;
+                    }
+                }
+            }
+            // Any split that routes runes to a non-wallet output must use an
+            // explicit Runestone, never a protocol default transfer.
+            if any_external_rune_output
+                && (!actions.has_runestone || actions.default_transfer_without_runestone)
+            {
+                return Err(capture.blocked("unsupported_request", None));
+            }
+            if output_rune_totals != input_rune_totals {
+                return Err(capture.blocked("unsupported_request", None));
+            }
+            if assets.inscriptions.is_empty() && vault_delivered_runes.is_empty() {
+                return Err(capture.blocked("unsupported_request", None));
+            }
+            delivered_runes = vault_delivered_runes
+                .into_iter()
+                .map(|(id, amount)| crate::ordinals::runes::RuneAmount::new(id.to_string(), amount))
+                .collect();
+            delivered_runes.sort_by(|a, b| a.rune_id.cmp(&b.rune_id));
         }
         let carriers: BTreeSet<_> = assets
             .inscriptions
@@ -544,6 +672,7 @@ impl ZincWallet {
             version: 1,
             ancestor_txids: evidence.ancestors.clone(),
             inscription_ids: ids,
+            runes: delivered_runes,
             incomplete_output_classification: true,
         };
         delivery.validate()?;
@@ -1086,12 +1215,20 @@ impl PurchaseReviewCapture {
         let unconfirmed = if evidence.unconfirmed.is_empty() {
             None
         } else {
-            // Runestone/cenotaph transformations across unconfirmed ancestors
-            // need separate semantics and remain refused. Confirmed rare sats
-            // are witness-independent and follow the same FIFO sat-offset rule
-            // as already-indexed inscriptions.
-            if !assets.outpoint_runes.is_empty() {
-                return Err(self.blocked("unsupported_request", None));
+            // Unconditionally inspect every unconfirmed ancestor for Runestones
+            // (refusing cenotaphs, etchings, mints, burns, overflow and edict
+            // overruns) and trace confirmed root runes in topological order to
+            // `self.foreign`. Pure rune transfers depend only on txid-committed
+            // inputs/outputs, never on witnesses.
+            let remapped_runes = evidence
+                .trace_runes(&assets.outpoint_runes, &self.foreign)
+                .map_err(|error| self.blocked(error.0, None))?;
+            if remapped_runes
+                .values()
+                .flat_map(|held| held.iter())
+                .any(|(id, _)| !assets.rune_infos.contains_key(id))
+            {
+                return Err(self.blocked("asset_identity_unverified", None));
             }
             if assets.inscriptions.len() > 128 {
                 return Err(self.blocked("parent_resource_limit", None));
@@ -1137,7 +1274,7 @@ impl PurchaseReviewCapture {
                     return Err(self.blocked("unsupported_request", None));
                 }
             }
-            if carried.is_empty() {
+            if carried.is_empty() && remapped_runes.is_empty() {
                 return Err(self.blocked("asset_identity_unverified", None));
             }
             let mut carried_rare_sats: HashMap<
@@ -1193,11 +1330,13 @@ impl PurchaseReviewCapture {
                 );
             }
             assets.inscriptions = carried;
+            assets.outpoint_runes = remapped_runes;
             assets.rare_sat_outpoints = remapped_rare_sats;
             assets.protected_outpoints = assets
                 .inscriptions
                 .iter()
                 .map(|i| i.satpoint.outpoint)
+                .chain(assets.outpoint_runes.keys().copied())
                 .chain(assets.rare_sat_outpoints.keys().copied())
                 .collect();
             Some(UnconfirmedEvidence {

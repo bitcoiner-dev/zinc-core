@@ -203,6 +203,23 @@ impl ZincWallet {
                         .any(|sat| sat.offset >= out.value.to_sat())
                 })
             })
+            || resolved
+                .foreign_assets
+                .outpoint_runes
+                .iter()
+                .any(|(outpoint, held)| {
+                    let mut seen = BTreeSet::new();
+                    !capture.foreign.contains_key(outpoint)
+                        || held.is_empty()
+                        || held.iter().any(|(id, amount)| {
+                            *amount == 0
+                                || !seen.insert(id.as_str())
+                                || id.parse::<ordinals::RuneId>().ok().is_none_or(|parsed| {
+                                    parsed == ordinals::RuneId::default()
+                                        || parsed.to_string() != *id
+                                })
+                        })
+                })
         {
             return Err("generic.asset_identity_unverified".into());
         }

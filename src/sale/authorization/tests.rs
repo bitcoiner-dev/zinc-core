@@ -1028,3 +1028,368 @@ fn freshness_source_binding_account_changes_and_hardware_still_refuse() {
         }
     }
 }
+
+#[test]
+fn exact_authorization_allows_co_located_runes_with_pure_transfer_and_refuses_unsafe_runestones() {
+    use ordinals::{Edict, Etching, RuneId, Runestone};
+
+    let dog_id = RuneId::new(840_000, 1).unwrap();
+    let dog_str = dog_id.to_string();
+    let dog_info: crate::ordinals::types::RuneInfo = serde_json::from_value(serde_json::json!({
+        "id": dog_str,
+        "spacedRune": "DOG•AUTH",
+        "divisibility": 2,
+        "symbol": "🐕"
+    }))
+    .unwrap();
+
+    // Positive: exact (ALL/DEFAULT) authorization of inscription + co-located rune
+    // with an explicit pure-transfer Runestone.
+    let (mut wallet, mut request, assets) = fixture(true);
+    request.entries.truncate(1);
+    let mut psbt = decode(&request.entries[0]).unwrap();
+    let source = psbt.unsigned_tx.input[0].previous_output;
+    let rs = Runestone {
+        edicts: vec![Edict {
+            id: dog_id,
+            amount: 500,
+            output: 0,
+        }],
+        ..Runestone::default()
+    };
+    psbt.unsigned_tx.output.push(TxOut {
+        value: bitcoin::Amount::ZERO,
+        script_pubkey: rs.encipher(),
+    });
+    psbt.outputs.push(Default::default());
+    request.entries[0].psbt = ZincWallet::encode_psbt_base64(&psbt);
+    wallet
+        .outpoint_runes
+        .insert(source, vec![(dog_str.clone(), 500)]);
+
+    let capture = wallet
+        .capture_signature_authorization_review(&request)
+        .unwrap();
+    let mut proof = resolved(capture, assets.clone());
+    proof
+        .source
+        .assets
+        .outpoint_runes
+        .insert(source, vec![(dog_str.clone(), 500)]);
+    proof.source.assets.protected_outpoints.insert(source);
+    proof
+        .source
+        .assets
+        .rune_infos
+        .insert(dog_str.clone(), dog_info.clone());
+
+    let review = wallet.apply_signature_authorization_review(proof).unwrap();
+    let auth_input = &review.entries[0].authorization.inputs[0];
+    assert_eq!(auth_input.runes.len(), 1);
+    assert_eq!(auth_input.runes[0].rune_id, dog_str);
+    assert_eq!(auth_input.runes[0].amount, "500");
+    // AuthorizedInputV1.runes must stay strictly { rune_id, amount } for host validators.
+    assert!(auth_input.runes[0].name.is_none());
+    // Analysis output carries display annotation.
+    assert_eq!(
+        review.entries[0].analysis.outputs[0].runes[0]
+            .name
+            .as_deref(),
+        Some("DOG•AUTH")
+    );
+    let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+    request.review = Some(plan.review_binding());
+    assert!(wallet.sign_psbt_batch(&request).is_ok());
+
+    // Negative: cenotaph, OP_RETURN burn, etching, and mint must all fail closed.
+    for bad in ["cenotaph", "burn", "etching", "mint"] {
+        let (mut wallet, mut request, assets) = fixture(true);
+        request.entries.truncate(1);
+        let mut psbt = decode(&request.entries[0]).unwrap();
+        let source = psbt.unsigned_tx.input[0].previous_output;
+        let op_ret_idx = psbt.unsigned_tx.output.len() as u32;
+        let script = match bad {
+            "cenotaph" => ScriptBuf::from_bytes(vec![
+                bitcoin::opcodes::all::OP_RETURN.to_u8(),
+                bitcoin::opcodes::all::OP_PUSHNUM_13.to_u8(),
+                0x02,
+                126,
+                0,
+            ]),
+            "burn" => Runestone {
+                edicts: vec![Edict {
+                    id: dog_id,
+                    amount: 500,
+                    output: op_ret_idx,
+                }],
+                ..Runestone::default()
+            }
+            .encipher(),
+            "etching" => Runestone {
+                etching: Some(Etching {
+                    premine: Some(10),
+                    ..Etching::default()
+                }),
+                ..Runestone::default()
+            }
+            .encipher(),
+            "mint" => Runestone {
+                mint: Some(dog_id),
+                ..Runestone::default()
+            }
+            .encipher(),
+            _ => unreachable!(),
+        };
+        psbt.unsigned_tx.output.push(TxOut {
+            value: bitcoin::Amount::ZERO,
+            script_pubkey: script,
+        });
+        psbt.outputs.push(Default::default());
+        request.entries[0].psbt = ZincWallet::encode_psbt_base64(&psbt);
+        wallet
+            .outpoint_runes
+            .insert(source, vec![(dog_str.clone(), 500)]);
+
+        let capture = wallet
+            .capture_signature_authorization_review(&request)
+            .unwrap();
+        let mut proof = resolved(capture, assets);
+        proof
+            .source
+            .assets
+            .outpoint_runes
+            .insert(source, vec![(dog_str.clone(), 500)]);
+        proof.source.assets.protected_outpoints.insert(source);
+        assert!(
+            wallet.apply_signature_authorization_review(proof).is_err(),
+            "exact authorization must refuse {bad}"
+        );
+    }
+}
+
+#[test]
+fn two_step_rune_split_then_list_succeeds_for_vault_outputs_and_refuses_theft() {
+    use ordinals::{Edict, Etching, RuneId, Runestone};
+
+    let dog_id = RuneId::new(840_000, 1).unwrap();
+    let dog_str = dog_id.to_string();
+
+    for case in [
+        "valid",
+        "external-change-theft",
+        "dust-change",
+        "parent-cenotaph",
+        "parent-burn",
+        "parent-mint",
+        "parent-etching",
+    ] {
+        // Start from multi_output_fixture(true) which already has a confirmed,
+        // classified wallet Taproot UTXO (`source`) holding runes.
+        let (mut wallet, base_req, _) = multi_output_fixture(true);
+        let base_psbt = decode(&base_req.entries[0]).unwrap();
+        let source_op = base_psbt.unsigned_tx.input[0].previous_output;
+        let source_prev = base_psbt.spend_utxo(0).unwrap().clone();
+        let source_parent_tx = base_psbt.inputs[0].non_witness_utxo.clone().unwrap();
+
+        wallet
+            .outpoint_runes
+            .insert(source_op, vec![(dog_str.clone(), 10_000)]);
+
+        let vault_list_script = wallet.peek_taproot_address(1).script_pubkey();
+        let vault_change_script = wallet.peek_taproot_address(3).script_pubkey();
+        let attacker_script = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_slice(&[7; 20]).unwrap());
+
+        let split_rs = match case {
+            "parent-cenotaph" => ScriptBuf::from_bytes(vec![
+                bitcoin::opcodes::all::OP_RETURN.to_u8(),
+                bitcoin::opcodes::all::OP_PUSHNUM_13.to_u8(),
+                0x02,
+                126,
+                0,
+            ]),
+            "parent-burn" => Runestone {
+                edicts: vec![
+                    Edict {
+                        id: dog_id,
+                        amount: 2_000,
+                        output: 0,
+                    },
+                    Edict {
+                        id: dog_id,
+                        amount: 8_000,
+                        output: 2, // OP_RETURN -> burn
+                    },
+                ],
+                ..Runestone::default()
+            }
+            .encipher(),
+            "parent-mint" => Runestone {
+                mint: Some(dog_id),
+                ..Runestone::default()
+            }
+            .encipher(),
+            "parent-etching" => Runestone {
+                etching: Some(Etching {
+                    premine: Some(10),
+                    ..Etching::default()
+                }),
+                ..Runestone::default()
+            }
+            .encipher(),
+            _ => Runestone {
+                edicts: vec![
+                    Edict {
+                        id: dog_id,
+                        amount: 2_000,
+                        output: 0,
+                    },
+                    Edict {
+                        id: dog_id,
+                        amount: 8_000,
+                        output: 1,
+                    },
+                ],
+                ..Runestone::default()
+            }
+            .encipher(),
+        };
+
+        let change_value = if case == "dust-change" { 300 } else { 1_000 };
+        let change_script = if case == "external-change-theft" {
+            attacker_script.clone()
+        } else {
+            vault_change_script.clone()
+        };
+
+        // Entry 0 (parent split): ALL/DEFAULT wallet Taproot split -> 2,000 list + 8,000 change.
+        let mut parent_psbt = Psbt::from_unsigned_tx(Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: source_op,
+                ..Default::default()
+            }],
+            output: vec![
+                TxOut {
+                    value: bitcoin::Amount::from_sat(1_000),
+                    script_pubkey: vault_list_script.clone(),
+                },
+                TxOut {
+                    value: bitcoin::Amount::from_sat(change_value),
+                    script_pubkey: change_script,
+                },
+                TxOut {
+                    value: bitcoin::Amount::ZERO,
+                    script_pubkey: split_rs,
+                },
+            ],
+        })
+        .unwrap();
+        parent_psbt.inputs[0].witness_utxo = Some(source_prev.clone());
+        parent_psbt.inputs[0].non_witness_utxo = Some(source_parent_tx);
+        parent_psbt.inputs[0].tap_internal_key = base_psbt.inputs[0].tap_internal_key;
+        parent_psbt.inputs[0].tap_key_origins = base_psbt.inputs[0].tap_key_origins.clone();
+        // Ensure fee <= input value and positive.
+        assert!(source_prev.value.to_sat() > 2_000);
+        // Set change output to preserve full rune input postage before fees (if valid).
+        if case != "dust-change" {
+            parent_psbt.unsigned_tx.output[1].value =
+                bitcoin::Amount::from_sat(source_prev.value.to_sat() - 1_000);
+        }
+        let parent_txid = parent_psbt.unsigned_tx.compute_txid();
+
+        // Entry 1 (child listing): ALL|ANYONECANPAY spending parent:0 (2,000 DOG) for owned payout.
+        let mut child_psbt = Psbt::from_unsigned_tx(Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(parent_txid, 0),
+                ..Default::default()
+            }],
+            output: vec![
+                TxOut {
+                    value: bitcoin::Amount::from_sat(546),
+                    script_pubkey: attacker_script,
+                },
+                TxOut {
+                    value: bitcoin::Amount::from_sat(25_000),
+                    script_pubkey: vault_change_script,
+                },
+            ],
+        })
+        .unwrap();
+        child_psbt.inputs[0].witness_utxo = Some(parent_psbt.unsigned_tx.output[0].clone());
+        child_psbt.inputs[0].sighash_type = Some(TapSighashType::AllPlusAnyoneCanPay.into());
+        child_psbt.inputs[0].tap_internal_key =
+            Some(wallet.get_taproot_public_key(1).unwrap().parse().unwrap());
+
+        let mut request = PsbtBatchRequestV1 {
+            version: 1,
+            review: None,
+            entries: vec![
+                PsbtSigningEntryV1 {
+                    id: "rune-split".into(),
+                    psbt: ZincWallet::encode_psbt_base64(&parent_psbt),
+                    encoding: "base64".into(),
+                    options: crate::builder::SignOptions {
+                        sign_inputs: Some(vec![0]),
+                        sighash: Some(0),
+                        finalize: false,
+                        signing_addresses: None,
+                    },
+                    operations: None,
+                    caption: None,
+                    purchase: None,
+                    sale: None,
+                    parent_evidence: None,
+                },
+                PsbtSigningEntryV1 {
+                    id: "rune-list".into(),
+                    psbt: ZincWallet::encode_psbt_base64(&child_psbt),
+                    encoding: "base64".into(),
+                    options: crate::builder::SignOptions {
+                        sign_inputs: Some(vec![0]),
+                        sighash: Some(0x81),
+                        finalize: false,
+                        signing_addresses: None,
+                    },
+                    operations: None,
+                    caption: None,
+                    purchase: None,
+                    sale: None,
+                    parent_evidence: None,
+                },
+            ],
+        };
+
+        let capture = wallet
+            .capture_signature_authorization_review(&request)
+            .unwrap();
+        let mut proof = resolved(capture, vec![]);
+        proof
+            .source
+            .assets
+            .outpoint_runes
+            .insert(source_op, vec![(dog_str.clone(), 10_000)]);
+        proof.source.assets.protected_outpoints.insert(source_op);
+
+        let res = wallet.apply_signature_authorization_review(proof);
+        if case != "valid" {
+            assert!(res.is_err(), "{case}: unsafe rune split-then-list must refuse");
+            assert!(wallet.authorization_reviews.is_empty());
+            continue;
+        }
+
+        let review = res.unwrap_or_else(|err| panic!("valid rune split-then-list failed: {err}"));
+        assert_eq!(review.entries.len(), 1);
+        assert_eq!(review.entries[0].id, "rune-list");
+        assert_eq!(review.entries[0].authorization.inputs[0].runes.len(), 1);
+        assert_eq!(review.entries[0].authorization.inputs[0].runes[0].rune_id, dog_str);
+        assert_eq!(review.entries[0].authorization.inputs[0].runes[0].amount, "2000");
+
+        let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+        request.review = Some(plan.review_binding());
+        let signed = wallet.sign_psbt_batch(&request).unwrap();
+        assert_eq!(signed.len(), 2);
+    }
+}

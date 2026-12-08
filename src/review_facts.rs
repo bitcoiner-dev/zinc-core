@@ -25,15 +25,19 @@ pub struct InputConfirmationV1 {
     pub status: InputConfirmationStatus,
 }
 
-/// Named, already-indexed inscription delivery is proven; alternative ancestor
-/// witnesses may still add co-assets. This is display evidence, not a host
-/// constructor for signing or clean-output authority.
+/// Named, already-indexed inscription or rune delivery is proven; alternative
+/// ancestor witnesses may still add co-assets. This is display evidence, not a
+/// host constructor for signing or clean-output authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UnconfirmedDeliveryV1 {
     pub version: u8,
     pub ancestor_txids: Vec<String>,
     pub inscription_ids: Vec<String>,
+    /// Exact rune amounts proven to land in owned `vault_wallet` outputs.
+    /// Omitted when empty so inscription-only v1 payloads stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runes: Vec<crate::ordinals::runes::RuneAmount>,
     pub incomplete_output_classification: bool,
 }
 impl UnconfirmedDeliveryV1 {
@@ -47,8 +51,9 @@ impl UnconfirmedDeliveryV1 {
             || !self.incomplete_output_classification
             || self.ancestor_txids.is_empty()
             || self.ancestor_txids.len() > 25
-            || self.inscription_ids.is_empty()
+            || (self.inscription_ids.is_empty() && self.runes.is_empty())
             || self.inscription_ids.len() > 128
+            || self.runes.len() > 128
             || self.ancestor_txids.iter().any(|id| !hash(id))
             || self.ancestor_txids.iter().collect::<HashSet<_>>().len() != self.ancestor_txids.len()
             || self.inscription_ids.iter().collect::<HashSet<_>>().len()
@@ -61,6 +66,29 @@ impl UnconfirmedDeliveryV1 {
                             .ok()
                             .is_none_or(|n| n.to_string() != index)
                 })
+            })
+            || self
+                .runes
+                .iter()
+                .map(|r| r.rune_id.as_str())
+                .collect::<HashSet<_>>()
+                .len()
+                != self.runes.len()
+            || self.runes.iter().any(|r| {
+                r.name.is_some()
+                    || r.divisibility.is_some()
+                    || r.symbol.is_some()
+                    || r.rune_id
+                        .parse::<ordinals::RuneId>()
+                        .ok()
+                        .is_none_or(|parsed| {
+                            parsed == ordinals::RuneId::default()
+                                || parsed.to_string() != r.rune_id
+                        })
+                    || r.amount
+                        .parse::<u128>()
+                        .ok()
+                        .is_none_or(|n| n == 0 || n.to_string() != r.amount)
             })
         {
             return Err("review.invalid_unconfirmed_delivery".into());

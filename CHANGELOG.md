@@ -5,13 +5,24 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Architecture & Crate Organization (0.14.0)
-- **Verified rare-sat delivery through unconfirmed/unpublished ancestors (#201):**
+- **Verified rare-sat and rune delivery through unconfirmed/unpublished ancestors (#201):**
   Purchase and generic PSBT reviews now trace confirmed non-common sats
-  (`uncommon`..`mythic`) through unconfirmed/unpublished parent transactions
-  using the same witness-independent FIFO sat-offset proof as already-indexed
-  inscriptions, bounded to 128 traced rare sats and failing closed if any rare
-  sat leaves the reviewed input closure or is not delivered intact into wallet
-  ordinals outputs. Unconfirmed rune ancestry remains refused.
+  (`uncommon`..`mythic`) and confirmed runes through unconfirmed/unpublished
+  parent transactions using witness-independent sat-offset and topological
+  pure-transfer runestone proofs (`AncestryEvidence::trace_runes`), bounded to
+  128 rare sats / 128 distinct rune IDs / 256 edicts per ancestor / 1,024 DAG
+  entries. Every unconfirmed ancestor is unconditionally inspected for
+  runestones, failing closed on cenotaphs, etchings, mints, burns, and `u128`
+  overflow; checkout delivery enforces non-dust `vault_wallet` destinations,
+  explicit runestones for external splits, zero wallet-rune mixing, and exact
+  `UnconfirmedDeliveryV1.runes` attribution.
+- **Hardened rune signature authorizations:** Exact (`ALL`/`DEFAULT`)
+  authorizations now admit co-located runes with pure-transfer runestones
+  (still refusing cenotaphs, burns, etchings, mints, and any runestone on
+  partial `ANYONECANPAY` authorizations), and two-step rune split-then-list
+  batches are permitted when every rune-carrying output of the `ALL`/`DEFAULT`
+  split parent lands in non-dust `vault_wallet` outputs with exact `u128`
+  conservation.
 - **Workspace split (`crates/zinc-core-wasm`):** Moved all `wasm-bindgen`
   exports, `ZincWasmWallet`, browser/extension discovery helpers, and WASM
   integration tests into the workspace-internal `crates/zinc-core-wasm` crate

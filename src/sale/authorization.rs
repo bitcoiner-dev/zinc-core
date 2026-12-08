@@ -124,6 +124,14 @@ fn require_authorization_asset_flow(analysis: &AnalysisResult) -> Result<(), Str
             false,
         ));
     }
+    if !analysis.rare_sats_burned.is_empty()
+        || analysis
+            .rune_actions
+            .as_ref()
+            .is_some_and(|a| a.is_cenotaph || !a.burned.is_empty())
+    {
+        return Err("authorization.asset_flow_unverified".into());
+    }
     Ok(())
 }
 
@@ -382,19 +390,6 @@ impl ZincWallet {
             }
             known_runes.insert((outpoint.txid, outpoint.vout), holdings.clone());
         }
-        // Rune authorizations currently require confirmed roots directly. Do
-        // not invent rune ancestry from inscription-only carrier tracing.
-        if !known_runes.is_empty()
-            && capture.psbts.iter().any(|p| {
-                p.unsigned_tx.input.iter().any(|input| {
-                    capture.psbts.iter().any(|parent| {
-                        input.previous_output.txid == parent.unsigned_tx.compute_txid()
-                    })
-                })
-            })
-        {
-            return Err("authorization.rune_ancestry_unqualified".into());
-        }
         let mut known = HashMap::<(Txid, u32), Vec<(String, u64)>>::new();
         let mut ids = BTreeSet::new();
         for asset in &source.assets.inscriptions {
@@ -579,10 +574,106 @@ impl ZincWallet {
                     if uncertain_witness {
                         uncertain.insert(id);
                     }
+                    match ordinals::Runestone::decipher(&parent.unsigned_tx) {
+                        None => {}
+                        Some(ordinals::Artifact::Cenotaph(_)) => {
+                            return Err("authorization.asset_flow_unverified".into());
+                        }
+                        Some(ordinals::Artifact::Runestone(rs)) => {
+                            if rs.etching.is_some()
+                                || rs.mint.is_some()
+                                || rs.edicts.len() > crate::ancestry::MAX_ANCESTOR_RUNE_EDICTS
+                            {
+                                return Err("authorization.asset_flow_unverified".into());
+                            }
+                        }
+                    }
                     let analysis = self.authorization_analysis(parent, &known, &known_runes)?;
                     require_authorization_asset_flow(&analysis)?;
-                    if analysis.rune_actions.is_some() || !analysis.new_inscriptions.is_empty() {
+                    if !analysis.new_inscriptions.is_empty() {
                         return Err("authorization.asset_flow_unverified".into());
+                    }
+                    if let Some(actions) = analysis.rune_actions.as_ref() {
+                        if actions.is_cenotaph
+                            || !actions.burned.is_empty()
+                            || actions.etching.is_some()
+                            || actions.mint.is_some()
+                            || actions.mint_amount_unknown
+                        {
+                            return Err("authorization.asset_flow_unverified".into());
+                        }
+                        // An ancestor carrying runes must commit to the whole
+                        // split transaction (ALL/DEFAULT only) and route every
+                        // rune-carrying output into `vault_wallet` (non-dust).
+                        if parent
+                            .inputs
+                            .iter()
+                            .any(|i| i.sighash_type.is_some_and(|s| !matches!(s.to_u32(), 0 | 1)))
+                        {
+                            return Err("authorization.rune_ancestry_unqualified".into());
+                        }
+                        let mut input_totals = BTreeMap::<ordinals::RuneId, u128>::new();
+                        for input in &parent.unsigned_tx.input {
+                            if let Some(held) = known_runes
+                                .get(&(input.previous_output.txid, input.previous_output.vout))
+                            {
+                                for (id_str, amount) in held {
+                                    let rune_id = id_str
+                                        .parse::<ordinals::RuneId>()
+                                        .map_err(|_| "authorization.asset_flow_unverified")?;
+                                    let entry = input_totals.entry(rune_id).or_insert(0);
+                                    *entry = entry
+                                        .checked_add(*amount)
+                                        .ok_or("authorization.asset_flow_unverified")?;
+                                }
+                            }
+                        }
+                        if !input_totals.is_empty() {
+                            let mut output_totals = BTreeMap::<ordinals::RuneId, u128>::new();
+                            for output in &analysis.outputs {
+                                if output.runes.is_empty() {
+                                    continue;
+                                }
+                                let txout = parent
+                                    .unsigned_tx
+                                    .output
+                                    .get(output.vout as usize)
+                                    .ok_or("authorization.asset_flow_unverified")?;
+                                if txout.script_pubkey.is_op_return()
+                                    || output.is_dust
+                                    || !self.vault_wallet.is_mine(txout.script_pubkey.clone())
+                                {
+                                    return Err("authorization.rune_ancestry_unqualified".into());
+                                }
+                                let mut held = Vec::with_capacity(output.runes.len());
+                                for rune in &output.runes {
+                                    let rune_id = rune
+                                        .rune_id
+                                        .parse::<ordinals::RuneId>()
+                                        .map_err(|_| "authorization.asset_flow_unverified")?;
+                                    let units = rune
+                                        .amount
+                                        .parse::<u128>()
+                                        .map_err(|_| "authorization.asset_flow_unverified")?;
+                                    if rune_id == ordinals::RuneId::default()
+                                        || rune_id.to_string() != rune.rune_id
+                                        || units == 0
+                                    {
+                                        return Err("authorization.asset_flow_unverified".into());
+                                    }
+                                    let entry = output_totals.entry(rune_id).or_insert(0);
+                                    *entry = entry
+                                        .checked_add(units)
+                                        .ok_or("authorization.asset_flow_unverified")?;
+                                    held.push((rune.rune_id.clone(), units));
+                                }
+                                known_runes.insert((id, output.vout), held);
+                                carriers.insert(bitcoin::OutPoint::new(id, output.vout));
+                            }
+                            if output_totals != input_totals {
+                                return Err("authorization.asset_flow_unverified".into());
+                            }
+                        }
                     }
                     for (asset, destination) in analysis.inscription_destinations {
                         known
@@ -658,6 +749,7 @@ impl ZincWallet {
                 &psbts[*position],
                 &known,
                 &known_runes,
+                &source.assets.rune_infos,
             )?;
             if !asset_set_verified {
                 review.authorization.asset_set_verified = false;
@@ -772,6 +864,7 @@ impl ZincWallet {
         psbt: &Psbt,
         known: &HashMap<(Txid, u32), Vec<(String, u64)>>,
         known_runes: &KnownRunes,
+        rune_infos: &HashMap<String, crate::ordinals::types::RuneInfo>,
     ) -> Result<
         (
             PreparedSaleEntry,
@@ -825,9 +918,6 @@ impl ZincWallet {
                 .cloned()
                 .unwrap_or_default();
             let weak = ![0, 1].contains(&mode);
-            if !weak && known_runes.contains_key(&(source.txid, source.vout)) {
-                return Err("authorization.rune_scope_unqualified".into());
-            }
             // This one-input authorization is completed by adding funding.
             // Non-ACP SINGLE fixes the input set and cannot support that shape.
             if mode == 3 {
@@ -1092,13 +1182,29 @@ impl ZincWallet {
             }
         }
         let mut analysis = self.authorization_analysis(&working, known, known_runes)?;
+        crate::ordinals::runes::annotate_analysis_runes(&mut analysis, rune_infos);
         for index in &indices {
             analysis.inputs[*index].is_mine = true;
         }
-        if ordinals::Runestone::decipher(&working.unsigned_tx).is_some()
-            || !analysis.new_inscriptions.is_empty()
-        {
+        if !analysis.new_inscriptions.is_empty() {
             return Err("authorization.asset_creation_unqualified".into());
+        }
+        match ordinals::Runestone::decipher(&working.unsigned_tx) {
+            None => {}
+            Some(_) if partial => {
+                return Err("authorization.asset_creation_unqualified".into());
+            }
+            Some(ordinals::Artifact::Cenotaph(_)) => {
+                return Err("authorization.asset_flow_unverified".into());
+            }
+            Some(ordinals::Artifact::Runestone(rs)) => {
+                if rs.etching.is_some()
+                    || rs.mint.is_some()
+                    || rs.edicts.len() > crate::ancestry::MAX_ANCESTOR_RUNE_EDICTS
+                {
+                    return Err("authorization.asset_creation_unqualified".into());
+                }
+            }
         }
 
         if partial {
@@ -1250,14 +1356,16 @@ impl ZincWallet {
                     |s| self.owns_output_script(s),
                     false,
                 );
-                facts.reasons = vec![ReviewReasonV1::new(
-                    if partial {
-                        ReviewReasonCodeV1::PartialAuthorization
-                    } else {
-                        ReviewReasonCodeV1::AssetAuthorization
-                    },
-                    None,
-                )];
+                if facts.level == WarningLevel::Warn {
+                    facts.reasons = vec![ReviewReasonV1::new(
+                        if partial {
+                            ReviewReasonCodeV1::PartialAuthorization
+                        } else {
+                            ReviewReasonCodeV1::AssetAuthorization
+                        },
+                        None,
+                    )];
+                }
                 facts
             },
         };

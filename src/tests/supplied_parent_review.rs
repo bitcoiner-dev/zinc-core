@@ -973,7 +973,7 @@ async fn run_rare_sat_unpublished_case(case: &str, explicit: bool) {
         .await;
 
     match case {
-        "rare-sat-split-in-parent" | "unconfirmed-rune" => {
+        "rare-sat-split-in-parent" => {
             let err = resolved.err().expect("must fail closed");
             assert_eq!(
                 crate::review_facts::parse_review_blocked_error(&err)
@@ -1061,6 +1061,22 @@ async fn run_rare_sat_unpublished_case(case: &str, explicit: bool) {
         );
     }
 
+    if case == "unconfirmed-rune" {
+        let delivery = analysis.unconfirmed_delivery.as_ref().unwrap();
+        assert_eq!(delivery.inscription_ids, vec![inscription_id.clone()]);
+        assert_eq!(
+            delivery.runes,
+            vec![crate::ordinals::runes::RuneAmount::new("1:0".into(), 1)]
+        );
+        assert_eq!(analysis.outputs[0].runes.len(), 1);
+        assert_eq!(analysis.outputs[0].runes[0].rune_id, "1:0");
+        assert_eq!(analysis.outputs[0].runes[0].amount, "1");
+        assert_eq!(
+            analysis.outputs[0].runes[0].name.as_deref(),
+            Some("UNCOMMON•GOODS")
+        );
+    }
+
     let request = PsbtBatchRequestV1 {
         version: 1,
         entries: vec![entry],
@@ -1125,6 +1141,1024 @@ async fn rare_sat_over_128_cap_in_unpublished_parent_is_refused() {
 }
 
 #[tokio::test]
-async fn unconfirmed_rune_ancestry_remains_refused() {
+async fn co_located_rune_on_rare_sat_inscription_unpublished_parent() {
     run_rare_sat_unpublished_case("unconfirmed-rune", true).await;
+}
+
+/// Comprehensive positive and adversarial coverage for confirmed runes traced
+/// through unconfirmed/unpublished parent transactions.
+async fn run_unconfirmed_rune_case(case: &str) {
+    use ordinals::{Edict, Etching, RuneId, Runestone};
+
+    let (mut wallet, original, foreign) = setup_versioned(
+        AddressScheme::Dual,
+        PaymentAddressType::NativeSegwit,
+        bitcoin::transaction::Version::TWO,
+        1000,
+    );
+    ready_utxos(&mut wallet);
+    let own_op = original.unsigned_tx.input[1].previous_output;
+    let own_prev = original.spend_utxo(1).unwrap().clone();
+    let seller_script = foreign.output[0].script_pubkey.clone();
+    let buyer_ordinals = wallet.peek_taproot_address(0).script_pubkey();
+    let buyer_payment = own_prev.script_pubkey.clone();
+
+    let dog_id = RuneId::new(840_000, 1).unwrap();
+    let dog_str = dog_id.to_string();
+
+    if case == "checkout-mixes-wallet-runes" {
+        wallet
+            .outpoint_runes
+            .insert(own_op, vec![(dog_str.clone(), 50)]);
+    }
+
+    let mut root = foreign.clone();
+    root.output = vec![TxOut {
+        value: Amount::from_sat(10_000),
+        script_pubkey: seller_script.clone(),
+    }];
+    let root_id = root.compute_txid();
+    let inscription_id = format!("{root_id}i0");
+
+    let mut second_root = foreign.clone();
+    second_root.lock_time = bitcoin::absolute::LockTime::from_consensus(42);
+    second_root.output = vec![TxOut {
+        value: Amount::from_sat(10_000),
+        script_pubkey: seller_script.clone(),
+    }];
+    let second_root_id = second_root.compute_txid();
+
+    let cenotaph_script = || {
+        bitcoin::ScriptBuf::from_bytes(vec![
+            bitcoin::opcodes::all::OP_RETURN.to_u8(),
+            bitcoin::opcodes::all::OP_PUSHNUM_13.to_u8(),
+            0x02,
+            126, // unrecognized even tag -> cenotaph
+            0,
+        ])
+    };
+
+    let mut sidecar_txs: Vec<Transaction> = Vec::new();
+    let (checkout_foreign_inputs, checkout_outputs, wallet_input_index) =
+        if case == "diamond-dag-recombine" {
+            // root (10,000) -> P0 splits 3,000 (vout 0) + 7,000 (vout 1)
+            // -> P1 forwards 3,000, P2 forwards 7,000 -> checkout recombines 10,000.
+            let p0_rs = Runestone {
+                edicts: vec![
+                    Edict {
+                        id: dog_id,
+                        amount: 3_000,
+                        output: 0,
+                    },
+                    Edict {
+                        id: dog_id,
+                        amount: 7_000,
+                        output: 1,
+                    },
+                ],
+                ..Runestone::default()
+            };
+            let p0 = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(root_id, 0),
+                    ..Default::default()
+                }],
+                output: vec![
+                    TxOut {
+                        value: Amount::from_sat(546),
+                        script_pubkey: seller_script.clone(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(546),
+                        script_pubkey: seller_script.clone(),
+                    },
+                    TxOut {
+                        value: Amount::ZERO,
+                        script_pubkey: p0_rs.encipher(),
+                    },
+                ],
+            };
+            let p1 = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::from_consensus(1),
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(p0.compute_txid(), 0),
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(546),
+                    script_pubkey: seller_script.clone(),
+                }],
+            };
+            let p2 = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::from_consensus(2),
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(p0.compute_txid(), 1),
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(546),
+                    script_pubkey: seller_script.clone(),
+                }],
+            };
+            let p1_id = p1.compute_txid();
+            let p2_id = p2.compute_txid();
+            sidecar_txs.push(p0);
+            sidecar_txs.push(p1.clone());
+            sidecar_txs.push(p2.clone());
+            let checkout_rs = Runestone {
+                edicts: vec![Edict {
+                    id: dog_id,
+                    amount: 0,
+                    output: 0,
+                }],
+                ..Runestone::default()
+            };
+            (
+                vec![
+                    (OutPoint::new(p1_id, 0), p1.output[0].clone(), Some(p1)),
+                    (OutPoint::new(p2_id, 0), p2.output[0].clone(), Some(p2)),
+                ],
+                vec![
+                    TxOut {
+                        value: Amount::from_sat(546),
+                        script_pubkey: buyer_ordinals.clone(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(4_000),
+                        script_pubkey: seller_script.clone(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(15_000),
+                        script_pubkey: buyer_payment.clone(),
+                    },
+                    TxOut {
+                        value: Amount::ZERO,
+                        script_pubkey: checkout_rs.encipher(),
+                    },
+                ],
+                2usize,
+            )
+        } else {
+            let parent = match case {
+                "seller-split-parent" | "witness-mutated" | "checkout-default-transfer-external"
+                | "checkout-zero-to-buyer" | "checkout-to-payment-wallet"
+                | "checkout-dust-rune-output" | "checkout-cenotaph" | "checkout-burn"
+                | "checkout-mixes-wallet-runes" => {
+                    let rs = Runestone {
+                        edicts: vec![
+                            Edict {
+                                id: dog_id,
+                                amount: 2_000,
+                                output: 0,
+                            },
+                            Edict {
+                                id: dog_id,
+                                amount: 8_000,
+                                output: 1,
+                            },
+                        ],
+                        ..Runestone::default()
+                    };
+                    let mut tx = Transaction {
+                        version: bitcoin::transaction::Version::TWO,
+                        lock_time: bitcoin::absolute::LockTime::ZERO,
+                        input: vec![TxIn {
+                            previous_output: OutPoint::new(root_id, 0),
+                            ..Default::default()
+                        }],
+                        output: vec![
+                            TxOut {
+                                value: Amount::from_sat(546),
+                                script_pubkey: seller_script.clone(),
+                            },
+                            TxOut {
+                                value: Amount::from_sat(546),
+                                script_pubkey: seller_script.clone(),
+                            },
+                            TxOut {
+                                value: Amount::ZERO,
+                                script_pubkey: rs.encipher(),
+                            },
+                        ],
+                    };
+                    if case == "witness-mutated" {
+                        tx.input[0].witness = bitcoin::Witness::from_slice(&[vec![
+                            0, 99, 3, b'o', b'r', b'd', 104,
+                        ]]);
+                    }
+                    tx
+                }
+                "checkout-split-explicit" => Transaction {
+                    version: bitcoin::transaction::Version::TWO,
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: vec![TxIn {
+                        previous_output: OutPoint::new(root_id, 0),
+                        ..Default::default()
+                    }],
+                    output: vec![TxOut {
+                        value: Amount::from_sat(546),
+                        script_pubkey: seller_script.clone(),
+                    }],
+                },
+                "ancestor-cenotaph" | "ancestor-cenotaph-without-root-runes" => Transaction {
+                    version: bitcoin::transaction::Version::TWO,
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: vec![TxIn {
+                        previous_output: OutPoint::new(root_id, 0),
+                        ..Default::default()
+                    }],
+                    output: vec![
+                        TxOut {
+                            value: Amount::from_sat(546),
+                            script_pubkey: seller_script.clone(),
+                        },
+                        TxOut {
+                            value: Amount::ZERO,
+                            script_pubkey: cenotaph_script(),
+                        },
+                    ],
+                },
+                "ancestor-mint" => {
+                    let rs = Runestone {
+                        mint: Some(dog_id),
+                        ..Runestone::default()
+                    };
+                    Transaction {
+                        version: bitcoin::transaction::Version::TWO,
+                        lock_time: bitcoin::absolute::LockTime::ZERO,
+                        input: vec![TxIn {
+                            previous_output: OutPoint::new(root_id, 0),
+                            ..Default::default()
+                        }],
+                        output: vec![
+                            TxOut {
+                                value: Amount::from_sat(546),
+                                script_pubkey: seller_script.clone(),
+                            },
+                            TxOut {
+                                value: Amount::ZERO,
+                                script_pubkey: rs.encipher(),
+                            },
+                        ],
+                    }
+                }
+                "ancestor-etching" => {
+                    let rs = Runestone {
+                        etching: Some(Etching {
+                            premine: Some(1_000),
+                            ..Etching::default()
+                        }),
+                        ..Runestone::default()
+                    };
+                    Transaction {
+                        version: bitcoin::transaction::Version::TWO,
+                        lock_time: bitcoin::absolute::LockTime::ZERO,
+                        input: vec![TxIn {
+                            previous_output: OutPoint::new(root_id, 0),
+                            ..Default::default()
+                        }],
+                        output: vec![
+                            TxOut {
+                                value: Amount::from_sat(546),
+                                script_pubkey: seller_script.clone(),
+                            },
+                            TxOut {
+                                value: Amount::ZERO,
+                                script_pubkey: rs.encipher(),
+                            },
+                        ],
+                    }
+                }
+                "ancestor-burn-op-return" => {
+                    let rs = Runestone {
+                        edicts: vec![Edict {
+                            id: dog_id,
+                            amount: 100,
+                            output: 1, // OP_RETURN index -> burn
+                        }],
+                        ..Runestone::default()
+                    };
+                    Transaction {
+                        version: bitcoin::transaction::Version::TWO,
+                        lock_time: bitcoin::absolute::LockTime::ZERO,
+                        input: vec![TxIn {
+                            previous_output: OutPoint::new(root_id, 0),
+                            ..Default::default()
+                        }],
+                        output: vec![
+                            TxOut {
+                                value: Amount::from_sat(546),
+                                script_pubkey: seller_script.clone(),
+                            },
+                            TxOut {
+                                value: Amount::ZERO,
+                                script_pubkey: rs.encipher(),
+                            },
+                        ],
+                    }
+                }
+                "ancestor-all-to-seller-change" => {
+                    let rs = Runestone {
+                        edicts: vec![Edict {
+                            id: dog_id,
+                            amount: 0,
+                            output: 1, // all runes go to unspent output 1
+                        }],
+                        ..Runestone::default()
+                    };
+                    Transaction {
+                        version: bitcoin::transaction::Version::TWO,
+                        lock_time: bitcoin::absolute::LockTime::ZERO,
+                        input: vec![TxIn {
+                            previous_output: OutPoint::new(root_id, 0),
+                            ..Default::default()
+                        }],
+                        output: vec![
+                            TxOut {
+                                value: Amount::from_sat(546),
+                                script_pubkey: seller_script.clone(),
+                            },
+                            TxOut {
+                                value: Amount::from_sat(546),
+                                script_pubkey: seller_script.clone(),
+                            },
+                            TxOut {
+                                value: Amount::ZERO,
+                                script_pubkey: rs.encipher(),
+                            },
+                        ],
+                    }
+                }
+                "ancestor-edict-dos" => {
+                    let rs = Runestone {
+                        edicts: (0..257)
+                            .map(|_| Edict {
+                                id: dog_id,
+                                amount: 1,
+                                output: 0,
+                            })
+                            .collect(),
+                        ..Runestone::default()
+                    };
+                    Transaction {
+                        version: bitcoin::transaction::Version::TWO,
+                        lock_time: bitcoin::absolute::LockTime::ZERO,
+                        input: vec![TxIn {
+                            previous_output: OutPoint::new(root_id, 0),
+                            ..Default::default()
+                        }],
+                        output: vec![
+                            TxOut {
+                                value: Amount::from_sat(546),
+                                script_pubkey: seller_script.clone(),
+                            },
+                            TxOut {
+                                value: Amount::ZERO,
+                                script_pubkey: rs.encipher(),
+                            },
+                        ],
+                    }
+                }
+                "root-u128-overflow" => Transaction {
+                    version: bitcoin::transaction::Version::TWO,
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: vec![
+                        TxIn {
+                            previous_output: OutPoint::new(root_id, 0),
+                            ..Default::default()
+                        },
+                        TxIn {
+                            previous_output: OutPoint::new(second_root_id, 0),
+                            ..Default::default()
+                        },
+                    ],
+                    output: vec![TxOut {
+                        value: Amount::from_sat(546),
+                        script_pubkey: seller_script.clone(),
+                    }],
+                },
+                _ => unreachable!("{case}"),
+            };
+            let parent_id = parent.compute_txid();
+            sidecar_txs.push(parent.clone());
+
+            let outputs = match case {
+                "checkout-split-explicit" => {
+                    let rs = Runestone {
+                        edicts: vec![
+                            Edict {
+                                id: dog_id,
+                                amount: 2_000,
+                                output: 0,
+                            },
+                            Edict {
+                                id: dog_id,
+                                amount: 8_000,
+                                output: 1,
+                            },
+                        ],
+                        ..Runestone::default()
+                    };
+                    vec![
+                        TxOut {
+                            value: Amount::from_sat(546),
+                            script_pubkey: buyer_ordinals.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(4_000),
+                            script_pubkey: seller_script.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(15_000),
+                            script_pubkey: buyer_payment.clone(),
+                        },
+                        TxOut {
+                            value: Amount::ZERO,
+                            script_pubkey: rs.encipher(),
+                        },
+                    ]
+                }
+                "checkout-default-transfer-external" => vec![
+                    // No runestone; output 0 is seller's external address -> default transfer external!
+                    TxOut {
+                        value: Amount::from_sat(4_000),
+                        script_pubkey: seller_script.clone(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(546),
+                        script_pubkey: buyer_ordinals.clone(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(15_000),
+                        script_pubkey: buyer_payment.clone(),
+                    },
+                ],
+                "checkout-zero-to-buyer" => {
+                    let rs = Runestone {
+                        edicts: vec![Edict {
+                            id: dog_id,
+                            amount: 0,
+                            output: 1, // all runes go to seller!
+                        }],
+                        ..Runestone::default()
+                    };
+                    vec![
+                        TxOut {
+                            value: Amount::from_sat(546),
+                            script_pubkey: buyer_ordinals.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(4_000),
+                            script_pubkey: seller_script.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(15_000),
+                            script_pubkey: buyer_payment.clone(),
+                        },
+                        TxOut {
+                            value: Amount::ZERO,
+                            script_pubkey: rs.encipher(),
+                        },
+                    ]
+                }
+                "checkout-to-payment-wallet" => {
+                    let rs = Runestone {
+                        edicts: vec![Edict {
+                            id: dog_id,
+                            amount: 0,
+                            output: 0, // lands on buyer_payment (SegWit), NOT vault_wallet!
+                        }],
+                        ..Runestone::default()
+                    };
+                    vec![
+                        TxOut {
+                            value: Amount::from_sat(546),
+                            script_pubkey: buyer_payment.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(4_000),
+                            script_pubkey: seller_script.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(15_000),
+                            script_pubkey: buyer_payment.clone(),
+                        },
+                        TxOut {
+                            value: Amount::ZERO,
+                            script_pubkey: rs.encipher(),
+                        },
+                    ]
+                }
+                "checkout-dust-rune-output" => {
+                    let rs = Runestone {
+                        edicts: vec![Edict {
+                            id: dog_id,
+                            amount: 0,
+                            output: 0,
+                        }],
+                        ..Runestone::default()
+                    };
+                    vec![
+                        TxOut {
+                            value: Amount::from_sat(300), // below 330-sat P2TR dust threshold
+                            script_pubkey: buyer_ordinals.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(4_000),
+                            script_pubkey: seller_script.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(15_000),
+                            script_pubkey: buyer_payment.clone(),
+                        },
+                        TxOut {
+                            value: Amount::ZERO,
+                            script_pubkey: rs.encipher(),
+                        },
+                    ]
+                }
+                "checkout-cenotaph" => vec![
+                    TxOut {
+                        value: Amount::from_sat(546),
+                        script_pubkey: buyer_ordinals.clone(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(4_000),
+                        script_pubkey: seller_script.clone(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(15_000),
+                        script_pubkey: buyer_payment.clone(),
+                    },
+                    TxOut {
+                        value: Amount::ZERO,
+                        script_pubkey: cenotaph_script(),
+                    },
+                ],
+                "checkout-burn" => {
+                    let rs = Runestone {
+                        edicts: vec![Edict {
+                            id: dog_id,
+                            amount: 100,
+                            output: 3, // OP_RETURN -> burn
+                        }],
+                        ..Runestone::default()
+                    };
+                    vec![
+                        TxOut {
+                            value: Amount::from_sat(546),
+                            script_pubkey: buyer_ordinals.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(4_000),
+                            script_pubkey: seller_script.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(15_000),
+                            script_pubkey: buyer_payment.clone(),
+                        },
+                        TxOut {
+                            value: Amount::ZERO,
+                            script_pubkey: rs.encipher(),
+                        },
+                    ]
+                }
+                _ => {
+                    let rs = Runestone {
+                        edicts: vec![Edict {
+                            id: dog_id,
+                            amount: 0,
+                            output: 0,
+                        }],
+                        ..Runestone::default()
+                    };
+                    vec![
+                        TxOut {
+                            value: Amount::from_sat(546),
+                            script_pubkey: buyer_ordinals.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(4_000),
+                            script_pubkey: seller_script.clone(),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(15_000),
+                            script_pubkey: buyer_payment.clone(),
+                        },
+                        TxOut {
+                            value: Amount::ZERO,
+                            script_pubkey: rs.encipher(),
+                        },
+                    ]
+                }
+            };
+
+            (
+                vec![(
+                    OutPoint::new(parent_id, 0),
+                    parent.output[0].clone(),
+                    Some(parent),
+                )],
+                outputs,
+                1usize,
+            )
+        };
+
+    let mut tx_inputs: Vec<TxIn> = checkout_foreign_inputs
+        .iter()
+        .map(|(op, _, _)| TxIn {
+            previous_output: *op,
+            ..Default::default()
+        })
+        .collect();
+    tx_inputs.push(TxIn {
+        previous_output: own_op,
+        ..Default::default()
+    });
+
+    let mut psbt = Psbt::from_unsigned_tx(Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: tx_inputs,
+        output: checkout_outputs,
+    })
+    .unwrap();
+    for (i, (_, prev, parent_tx)) in checkout_foreign_inputs.iter().enumerate() {
+        psbt.inputs[i].witness_utxo = Some(prev.clone());
+        psbt.inputs[i].non_witness_utxo.clone_from(parent_tx);
+    }
+    psbt.inputs[wallet_input_index].witness_utxo = Some(own_prev.clone());
+    psbt.inputs[wallet_input_index]
+        .redeem_script
+        .clone_from(&original.inputs[1].redeem_script);
+
+    let mut entry = batch_entry("unconfirmed-rune", &psbt, wallet_input_index, false);
+    if case == "diamond-dag-recombine" {
+        entry.parent_evidence = Some(ParentEvidenceV1 {
+            version: 1,
+            transactions: vec![ParentTransactionV1 {
+                txid: sidecar_txs[0].compute_txid().to_string(),
+                raw_tx_hex: hex::encode(bitcoin::consensus::serialize(&sidecar_txs[0])),
+            }],
+        });
+    }
+
+    let capture = wallet.capture_generic_psbt_review(&entry).unwrap();
+
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    for route in ["/blocks/tip/height", "/blockheight"] {
+        server
+            .mock("GET", route)
+            .with_body("100")
+            .create_async()
+            .await;
+    }
+    server
+        .mock("GET", "/block-height/0")
+        .with_body(
+            bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                .block_hash()
+                .to_string(),
+        )
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/block-height/100")
+        .with_body("00".repeat(32))
+        .create_async()
+        .await;
+
+    for unconf in &sidecar_txs {
+        let uid = unconf.compute_txid();
+        server
+            .mock("GET", format!("/tx/{uid}/raw").as_str())
+            .with_status(404)
+            .create_async()
+            .await;
+        server
+            .mock("GET", format!("/tx/{uid}/status").as_str())
+            .with_status(404)
+            .create_async()
+            .await;
+        for vout in 0..unconf.output.len() {
+            server
+                .mock("GET", format!("/tx/{uid}/outspend/{vout}").as_str())
+                .with_status(404)
+                .create_async()
+                .await;
+        }
+    }
+
+    let mut confirmed_roots = vec![root.clone()];
+    if case == "root-u128-overflow" {
+        confirmed_roots.push(second_root.clone());
+    }
+    for r in &confirmed_roots {
+        let rid = r.compute_txid();
+        server
+            .mock("GET", format!("/tx/{rid}/raw").as_str())
+            .with_body(bitcoin::consensus::serialize(r))
+            .create_async()
+            .await;
+        server
+            .mock("GET", format!("/tx/{rid}/status").as_str())
+            .with_body(
+                serde_json::json!({
+                    "confirmed": true,
+                    "block_height": 100,
+                    "block_hash": "00".repeat(32)
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        server
+            .mock("GET", format!("/tx/{rid}/outspend/0").as_str())
+            .with_body(serde_json::json!({"spent": false}).to_string())
+            .create_async()
+            .await;
+    }
+
+    let root_has_only_inscription = matches!(
+        case,
+        "ancestor-cenotaph-without-root-runes" | "ancestor-mint" | "ancestor-etching"
+    );
+    if root_has_only_inscription {
+        server
+            .mock("GET", format!("/inscription/{inscription_id}").as_str())
+            .with_body(
+                serde_json::json!({
+                    "id": inscription_id,
+                    "number": 1,
+                    "satpoint": format!("{root_id}:0:0"),
+                    "value": 10_000,
+                    "content_type": "text/plain"
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+    }
+
+    let seller_addr = bitcoin::Address::from_script(&seller_script, bitcoin::Network::Regtest)
+        .unwrap()
+        .to_string();
+    let root_amount = if case == "root-u128-overflow" {
+        serde_json::Value::String(u128::MAX.to_string())
+    } else {
+        serde_json::json!(10_000)
+    };
+    let mut ord_rows = vec![serde_json::json!({
+        "indexed": true,
+        "outpoint": format!("{root_id}:0"),
+        "transaction": root_id.to_string(),
+        "value": 10_000,
+        "address": seller_addr,
+        "sat_ranges": [[100_000, 110_000]],
+        "inscriptions": if root_has_only_inscription { vec![inscription_id.clone()] } else { vec![] },
+        "runes": if root_has_only_inscription {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({"DOGTEST": {"amount": root_amount, "divisibility": 2}})
+        }
+    })];
+    if case == "root-u128-overflow" {
+        ord_rows.push(serde_json::json!({
+            "indexed": true,
+            "outpoint": format!("{second_root_id}:0"),
+            "transaction": second_root_id.to_string(),
+            "value": 10_000,
+            "address": seller_addr,
+            "sat_ranges": [[200_000, 210_000]],
+            "inscriptions": [],
+            "runes": {"DOGTEST": {"amount": u128::MAX.to_string(), "divisibility": 2}}
+        }));
+    }
+    server
+        .mock("GET", "/rune/DOGTEST")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            serde_json::json!({
+                "id": dog_str,
+                "entry": {
+                    "spaced_rune": "DOG•TEST",
+                    "divisibility": 2,
+                    "symbol": "🐕"
+                },
+                "mintable": false
+            })
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    server
+        .mock("POST", "/outputs")
+        .with_body(serde_json::to_string(&ord_rows).unwrap())
+        .create_async()
+        .await;
+
+    let resolved = capture
+        .resolve(
+            &crate::ordinals::OrdClient::new(server.url()),
+            &server.url(),
+        )
+        .await;
+
+    let expected_resolve_err = match case {
+        "ancestor-cenotaph"
+        | "ancestor-cenotaph-without-root-runes"
+        | "ancestor-mint"
+        | "ancestor-etching"
+        | "ancestor-burn-op-return" => Some("REVIEW_UNSUPPORTED_REQUEST"),
+        "ancestor-all-to-seller-change" => Some("REVIEW_ASSET_IDENTITY_UNVERIFIED"),
+        "ancestor-edict-dos" => Some("REVIEW_PARENT_RESOURCE_LIMIT"),
+        "root-u128-overflow" => Some("REVIEW_EVIDENCE_INCONSISTENT"),
+        _ => None,
+    };
+    if let Some(expected_code) = expected_resolve_err {
+        let err = resolved.err().expect("resolve must fail closed");
+        assert_eq!(
+            crate::review_facts::parse_review_blocked_error(&err)
+                .unwrap()
+                .code
+                .upstream_code(),
+            expected_code,
+            "{case}: wrong blocked code: {err}"
+        );
+        return;
+    }
+
+    let resolved = resolved.unwrap_or_else(|err| panic!("{case}: resolve failed: {err}"));
+    let apply_res = wallet.apply_generic_psbt_review(resolved);
+
+    if matches!(
+        case,
+        "checkout-default-transfer-external"
+            | "checkout-zero-to-buyer"
+            | "checkout-to-payment-wallet"
+            | "checkout-dust-rune-output"
+            | "checkout-cenotaph"
+            | "checkout-burn"
+            | "checkout-mixes-wallet-runes"
+    ) {
+        assert!(
+            apply_res.is_err(),
+            "{case}: unsafe checkout must fail closed"
+        );
+        return;
+    }
+
+    let reviewed = apply_res.unwrap_or_else(|err| panic!("{case}: apply failed: {err}"));
+    let analysis = &reviewed.analysis;
+    assert!(!analysis.assets_verified);
+    assert!(analysis.sat_flow_reliable);
+    assert_eq!(analysis.warning_level, crate::ordinals::shield::WarningLevel::Warn);
+    assert!(analysis
+        .findings
+        .iter()
+        .any(|f| f.code == crate::review_facts::FindingCode::UnconfirmedAncestry));
+
+    let expected_delivered = match case {
+        "diamond-dag-recombine" => "10000",
+        _ => "2000",
+    };
+    let delivery = analysis.unconfirmed_delivery.as_ref().unwrap();
+    assert!(delivery.inscription_ids.is_empty());
+    assert!(delivery.incomplete_output_classification);
+    assert_eq!(
+        delivery.runes,
+        vec![crate::ordinals::runes::RuneAmount::new(
+            dog_str.clone(),
+            expected_delivered.parse().unwrap()
+        )]
+    );
+    assert_eq!(analysis.outputs[0].runes.len(), 1);
+    assert_eq!(analysis.outputs[0].runes[0].rune_id, dog_str);
+    assert_eq!(analysis.outputs[0].runes[0].amount, expected_delivered);
+    assert_eq!(analysis.outputs[0].runes[0].name.as_deref(), Some("DOG•TEST"));
+    if case == "checkout-split-explicit" {
+        assert_eq!(analysis.outputs[1].runes.len(), 1);
+        assert_eq!(analysis.outputs[1].runes[0].amount, "8000");
+    }
+
+    let request = PsbtBatchRequestV1 {
+        version: 1,
+        entries: vec![entry],
+        review: None,
+    };
+    let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+    assert_eq!(
+        plan.entries[0].review_facts.level,
+        crate::ordinals::shield::WarningLevel::Warn
+    );
+    assert!(plan.entries[0]
+        .review_facts
+        .reasons
+        .iter()
+        .any(|r| r.code == crate::review_facts::ReviewReasonCodeV1::UnconfirmedAncestry));
+    assert_eq!(
+        plan.entries[0].review_facts.unconfirmed_delivery.as_ref(),
+        Some(delivery)
+    );
+    plan.validate().unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_seller_split_parent_succeeds() {
+    run_unconfirmed_rune_case("seller-split-parent").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_checkout_split_explicit_records_only_buyer_share() {
+    run_unconfirmed_rune_case("checkout-split-explicit").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_diamond_dag_recombine_succeeds() {
+    run_unconfirmed_rune_case("diamond-dag-recombine").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_witness_mutated_parent_is_invariant() {
+    run_unconfirmed_rune_case("witness-mutated").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_ancestor_cenotaph_is_refused() {
+    run_unconfirmed_rune_case("ancestor-cenotaph").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_ancestor_cenotaph_even_without_root_runes_is_refused() {
+    run_unconfirmed_rune_case("ancestor-cenotaph-without-root-runes").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_ancestor_mint_is_refused() {
+    run_unconfirmed_rune_case("ancestor-mint").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_ancestor_etching_is_refused() {
+    run_unconfirmed_rune_case("ancestor-etching").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_ancestor_burn_to_op_return_is_refused() {
+    run_unconfirmed_rune_case("ancestor-burn-op-return").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_ancestor_all_to_seller_change_is_refused() {
+    run_unconfirmed_rune_case("ancestor-all-to-seller-change").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_checkout_default_transfer_external_is_refused() {
+    run_unconfirmed_rune_case("checkout-default-transfer-external").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_checkout_zero_to_buyer_is_refused() {
+    run_unconfirmed_rune_case("checkout-zero-to-buyer").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_checkout_to_payment_wallet_is_refused() {
+    run_unconfirmed_rune_case("checkout-to-payment-wallet").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_checkout_dust_output_is_refused() {
+    run_unconfirmed_rune_case("checkout-dust-rune-output").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_checkout_cenotaph_is_refused() {
+    run_unconfirmed_rune_case("checkout-cenotaph").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_checkout_burn_is_refused() {
+    run_unconfirmed_rune_case("checkout-burn").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_checkout_mixing_wallet_runes_is_refused() {
+    run_unconfirmed_rune_case("checkout-mixes-wallet-runes").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_ancestor_edict_dos_is_refused() {
+    run_unconfirmed_rune_case("ancestor-edict-dos").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_root_u128_overflow_is_refused() {
+    run_unconfirmed_rune_case("root-u128-overflow").await;
 }

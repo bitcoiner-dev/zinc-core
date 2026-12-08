@@ -23,6 +23,11 @@ const MAX_IO: usize = 2500;
 const MAX_VBYTES: usize = 101_000;
 #[cfg(feature = "network")]
 const MAX_LIFETIME: u64 = 120;
+#[cfg(feature = "network")]
+pub(crate) const MAX_ANCESTOR_RUNE_IDS: usize = 128;
+pub(crate) const MAX_ANCESTOR_RUNE_EDICTS: usize = 256;
+#[cfg(feature = "network")]
+pub(crate) const MAX_ANCESTOR_RUNE_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Failure(pub &'static str);
@@ -774,6 +779,277 @@ impl AncestryEvidence {
             (op, offset) = point;
         }
         Err(limit())
+    }
+
+    /// Trace confirmed rune holdings across every unconfirmed ancestor in
+    /// topological order, returning only the exact balances that reach `targets`.
+    ///
+    /// Unconditionally inspects every unconfirmed ancestor for Runestones even
+    /// when `root_runes` is empty: cenotaphs, etchings, mints, rune burns,
+    /// overflow, and edict/entry limit overruns fail closed. Pure rune transfers
+    /// depend only on txid-committed inputs and outputs, never on input
+    /// witnesses. Non-`OP_RETURN` unspent ancestor outputs (such as seller rune
+    /// split change) remain outside `targets` and are omitted from the result.
+    pub fn trace_runes(
+        &self,
+        root_runes: &std::collections::HashMap<OutPoint, Vec<(String, u128)>>,
+        targets: &BTreeMap<OutPoint, TxOut>,
+    ) -> Result<std::collections::HashMap<OutPoint, Vec<(String, u128)>>> {
+        use ordinals::{Artifact, RuneId, Runestone};
+
+        let mut outpoint_runes: BTreeMap<OutPoint, BTreeMap<RuneId, u128>> = BTreeMap::new();
+        let mut distinct_ids: BTreeSet<RuneId> = BTreeSet::new();
+        let mut total_entries: usize = 0;
+
+        for (outpoint, holdings) in root_runes {
+            if !self.roots.contains_key(outpoint) || holdings.is_empty() {
+                return Err(Failure("asset_identity_unverified"));
+            }
+            let mut map = BTreeMap::new();
+            for (id_str, amount) in holdings {
+                let rune_id = id_str
+                    .parse::<RuneId>()
+                    .map_err(|_| Failure("asset_identity_unverified"))?;
+                if rune_id == RuneId::default() || rune_id.to_string() != *id_str || *amount == 0 {
+                    return Err(Failure("asset_identity_unverified"));
+                }
+                if map.insert(rune_id, *amount).is_some() {
+                    return Err(inconsistent());
+                }
+                distinct_ids.insert(rune_id);
+                if distinct_ids.len() > MAX_ANCESTOR_RUNE_IDS {
+                    return Err(limit());
+                }
+                total_entries = total_entries
+                    .checked_add(1)
+                    .filter(|n| *n <= MAX_ANCESTOR_RUNE_ENTRIES)
+                    .ok_or_else(limit)?;
+            }
+            outpoint_runes.insert(*outpoint, map);
+        }
+
+        // Build deterministic topological order over `self.unconfirmed`.
+        let mut in_degree: BTreeMap<Txid, usize> = BTreeMap::new();
+        let mut children: BTreeMap<Txid, Vec<Txid>> = BTreeMap::new();
+        for &txid in &self.unconfirmed {
+            let tx = self.transactions.get(&txid).ok_or_else(inconsistent)?;
+            let mut parent_txids = BTreeSet::new();
+            for input in &tx.input {
+                if self.unconfirmed.contains(&input.previous_output.txid) {
+                    if parent_txids.insert(input.previous_output.txid) {
+                        children
+                            .entry(input.previous_output.txid)
+                            .or_default()
+                            .push(txid);
+                    }
+                } else if !self.roots.contains_key(&input.previous_output) {
+                    return Err(inconsistent());
+                }
+            }
+            in_degree.insert(txid, parent_txids.len());
+        }
+
+        let mut ready: BTreeSet<Txid> = in_degree
+            .iter()
+            .filter_map(|(&txid, &deg)| (deg == 0).then_some(txid))
+            .collect();
+        let mut processed = 0usize;
+
+        while let Some(txid) = ready.pop_first() {
+            processed += 1;
+            let tx = self.transactions.get(&txid).ok_or_else(inconsistent)?;
+
+            // Unconditionally inspect every unconfirmed ancestor's Runestone,
+            // even if inputs carry zero runes (blocks unconfirmed mints,
+            // etchings, cenotaphs, and oversized edict lists).
+            let runestone = match Runestone::decipher(tx) {
+                None => None,
+                Some(Artifact::Cenotaph(_)) => {
+                    return Err(Failure("unsupported_request"));
+                }
+                Some(Artifact::Runestone(rs)) => {
+                    if rs.etching.is_some() || rs.mint.is_some() {
+                        return Err(Failure("unsupported_request"));
+                    }
+                    if rs.edicts.len() > MAX_ANCESTOR_RUNE_EDICTS {
+                        return Err(limit());
+                    }
+                    Some(rs)
+                }
+            };
+
+            let mut unallocated: BTreeMap<RuneId, u128> = BTreeMap::new();
+            for input in &tx.input {
+                if let Some(held) = outpoint_runes.get(&input.previous_output) {
+                    for (&id, &amount) in held {
+                        let entry = unallocated.entry(id).or_insert(0);
+                        *entry = entry.checked_add(amount).ok_or_else(inconsistent)?;
+                    }
+                }
+            }
+
+            if !unallocated.is_empty() {
+                let input_totals = unallocated.clone();
+                let non_op_return: Vec<usize> = tx
+                    .output
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, out)| !out.script_pubkey.is_op_return())
+                    .map(|(vout, _)| vout)
+                    .collect();
+
+                let mut outputs: BTreeMap<usize, BTreeMap<RuneId, u128>> = BTreeMap::new();
+                let mut allocate = |vout: usize, id: RuneId, amount: u128| -> Result<()> {
+                    if amount == 0 {
+                        return Ok(());
+                    }
+                    let out = tx.output.get(vout).ok_or_else(inconsistent)?;
+                    if out.script_pubkey.is_op_return() {
+                        return Err(Failure("unsupported_request"));
+                    }
+                    let per_vout = outputs.entry(vout).or_default();
+                    if let Some(existing) = per_vout.get_mut(&id) {
+                        *existing = existing.checked_add(amount).ok_or_else(inconsistent)?;
+                    } else {
+                        total_entries = total_entries
+                            .checked_add(1)
+                            .filter(|n| *n <= MAX_ANCESTOR_RUNE_ENTRIES)
+                            .ok_or_else(limit)?;
+                        per_vout.insert(id, amount);
+                    }
+                    Ok(())
+                };
+
+                match runestone {
+                    None => {
+                        let first = *non_op_return
+                            .first()
+                            .ok_or(Failure("unsupported_request"))?;
+                        for (id, amount) in std::mem::take(&mut unallocated) {
+                            allocate(first, id, amount)?;
+                        }
+                    }
+                    Some(rs) => {
+                        let placeholder = RuneId::default();
+                        for edict in &rs.edicts {
+                            if edict.id == placeholder {
+                                continue;
+                            }
+                            let Some(balance) = unallocated.get_mut(&edict.id) else {
+                                continue;
+                            };
+                            if *balance == 0 {
+                                continue;
+                            }
+                            let output = usize::try_from(edict.output).map_err(|_| inconsistent())?;
+                            match output.cmp(&tx.output.len()) {
+                                std::cmp::Ordering::Equal => {
+                                    if edict.amount == 0 {
+                                        let count = non_op_return.len() as u128;
+                                        if count > 0 {
+                                            let share = *balance / count;
+                                            let rem = (*balance % count) as usize;
+                                            for (pos, &vout) in non_op_return.iter().enumerate() {
+                                                let allocation = share + u128::from(pos < rem);
+                                                allocate(vout, edict.id, allocation)?;
+                                            }
+                                            *balance = 0;
+                                        }
+                                    } else {
+                                        for &vout in &non_op_return {
+                                            if *balance == 0 {
+                                                break;
+                                            }
+                                            let allocation = edict.amount.min(*balance);
+                                            allocate(vout, edict.id, allocation)?;
+                                            *balance -= allocation;
+                                        }
+                                    }
+                                }
+                                std::cmp::Ordering::Less => {
+                                    let allocation = if edict.amount == 0 {
+                                        *balance
+                                    } else {
+                                        edict.amount.min(*balance)
+                                    };
+                                    allocate(output, edict.id, allocation)?;
+                                    *balance -= allocation;
+                                }
+                                std::cmp::Ordering::Greater => {
+                                    return Err(inconsistent());
+                                }
+                            }
+                        }
+
+                        let remainder_target = match rs.pointer {
+                            Some(pointer) => usize::try_from(pointer).ok(),
+                            None => non_op_return.first().copied(),
+                        };
+                        for (id, amount) in std::mem::take(&mut unallocated) {
+                            if amount == 0 {
+                                continue;
+                            }
+                            match remainder_target {
+                                Some(vout) if vout < tx.output.len() => {
+                                    allocate(vout, id, amount)?;
+                                }
+                                _ => return Err(Failure("unsupported_request")),
+                            }
+                        }
+                    }
+                }
+
+                // Exact conservation check: sum(outputs) == sum(inputs) for every rune id.
+                let mut output_totals: BTreeMap<RuneId, u128> = BTreeMap::new();
+                for per_vout in outputs.values() {
+                    for (&id, &amount) in per_vout {
+                        let entry = output_totals.entry(id).or_insert(0);
+                        *entry = entry.checked_add(amount).ok_or_else(inconsistent)?;
+                    }
+                }
+                if output_totals != input_totals {
+                    return Err(inconsistent());
+                }
+
+                for (vout, balances) in outputs {
+                    if !balances.is_empty() {
+                        let vout_u32 = u32::try_from(vout).map_err(|_| inconsistent())?;
+                        outpoint_runes.insert(OutPoint::new(txid, vout_u32), balances);
+                    }
+                }
+            }
+
+            if let Some(next_children) = children.get(&txid) {
+                for &child in next_children {
+                    let deg = in_degree.get_mut(&child).ok_or_else(inconsistent)?;
+                    *deg = deg.checked_sub(1).ok_or_else(inconsistent)?;
+                    if *deg == 0 {
+                        ready.insert(child);
+                    }
+                }
+            }
+        }
+
+        if processed != self.unconfirmed.len() {
+            return Err(inconsistent());
+        }
+
+        let mut result: std::collections::HashMap<OutPoint, Vec<(String, u128)>> =
+            std::collections::HashMap::new();
+        for target_op in targets.keys() {
+            if let Some(balances) = outpoint_runes.get(target_op) {
+                let held: Vec<(String, u128)> = balances
+                    .iter()
+                    .filter(|(_, &amount)| amount > 0)
+                    .map(|(id, &amount)| (id.to_string(), amount))
+                    .collect();
+                if !held.is_empty() {
+                    result.insert(*target_op, held);
+                }
+            }
+        }
+
+        Ok(result)
     }
 }
 
