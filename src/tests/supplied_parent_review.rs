@@ -536,3 +536,595 @@ async fn export_supplied_parent_review_vector() {
     )
     .unwrap();
 }
+
+/// Issue #201: confirmed 546-sat inscription on an uncommon sat moved intact
+/// through an unpublished listing transaction (supplied via `non_witness_utxo`)
+/// into a checkout PSBT that delivers all 546 sats to the buyer's ordinals
+/// address. Verifies both explicit purchase and generic review, exact rare-sat
+/// output attribution, witness-variant invariance, and fail-closed refusals.
+async fn run_rare_sat_unpublished_case(case: &str, explicit: bool) {
+    let (mut wallet, original, foreign) = setup_versioned(
+        AddressScheme::Dual,
+        PaymentAddressType::NativeSegwit,
+        bitcoin::transaction::Version::TWO,
+        1000,
+    );
+    ready_utxos(&mut wallet);
+    let own_op = original.unsigned_tx.input[1].previous_output;
+    let own_prev = original.spend_utxo(1).unwrap().clone();
+    let seller_script = foreign.output[0].script_pubkey.clone();
+    let buyer_ordinals = wallet.peek_taproot_address(0).script_pubkey();
+
+    // Confirmed root holding the inscription on an uncommon sat (block 1 sat 0).
+    let root_value: u64 = match case {
+        "rare-sat-split-in-parent" => 1_546,
+        "over-128-rare-sats" => 1_000,
+        _ => 546,
+    };
+    let mut root = foreign.clone();
+    root.output = vec![TxOut {
+        value: Amount::from_sat(root_value),
+        script_pubkey: seller_script.clone(),
+    }];
+    let root_id = root.compute_txid();
+    let inscription_id = format!("{root_id}i0");
+
+    // Optional second confirmed root for multi-root merge and external rare-sat checks.
+    let mut second_root = foreign.clone();
+    second_root.lock_time = bitcoin::absolute::LockTime::from_consensus(7);
+    second_root.output = vec![TxOut {
+        value: Amount::from_sat(600),
+        script_pubkey: seller_script.clone(),
+    }];
+    let second_root_id = second_root.compute_txid();
+
+    // Unpublished listing transaction (never broadcast -> Esplora returns 404).
+    let listing_tx = match case {
+        "multi-root-merge" => Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint::new(root_id, 0),
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: OutPoint::new(second_root_id, 0),
+                    ..Default::default()
+                },
+            ],
+            output: vec![TxOut {
+                value: Amount::from_sat(1_146),
+                script_pubkey: seller_script.clone(),
+            }],
+        },
+        "rare-sat-split-in-parent" => Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(root_id, 0),
+                ..Default::default()
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(546),
+                    script_pubkey: seller_script.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: seller_script.clone(),
+                },
+            ],
+        },
+        "rare-sat-external-input" => Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint::new(root_id, 0),
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: OutPoint::new(second_root_id, 0),
+                    ..Default::default()
+                },
+            ],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(546),
+                    script_pubkey: seller_script.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(600),
+                    script_pubkey: seller_script.clone(),
+                },
+            ],
+        },
+        _ => {
+            let mut tx = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(root_id, 0),
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(root_value),
+                    script_pubkey: seller_script.clone(),
+                }],
+            };
+            if case == "witness-mutated" {
+                // Witness carries an arbitrary ord-like envelope; txid is unchanged.
+                tx.input[0].witness =
+                    bitcoin::Witness::from_slice(&[vec![0, 99, 3, b'o', b'r', b'd', 104]]);
+            }
+            tx
+        }
+    };
+    let listing_txid = listing_tx.compute_txid();
+
+    let (coins, outputs, wallet_input_index) = match case {
+        "rare-sat-external-input" => (
+            vec![
+                (OutPoint::new(listing_txid, 0), listing_tx.output[0].clone()),
+                (OutPoint::new(listing_txid, 1), listing_tx.output[1].clone()),
+                (own_op, own_prev.clone()),
+            ],
+            vec![
+                TxOut {
+                    value: Amount::from_sat(546),
+                    script_pubkey: buyer_ordinals.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(4_600),
+                    script_pubkey: seller_script.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(15_000),
+                    script_pubkey: own_prev.script_pubkey.clone(),
+                },
+            ],
+            2usize,
+        ),
+        "rare-sat-burned-to-fee" => (
+            vec![
+                (own_op, own_prev.clone()),
+                (OutPoint::new(listing_txid, 0), listing_tx.output[0].clone()),
+            ],
+            vec![
+                TxOut {
+                    value: Amount::from_sat(4_000),
+                    script_pubkey: seller_script.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(15_000),
+                    script_pubkey: own_prev.script_pubkey.clone(),
+                },
+            ],
+            0usize,
+        ),
+        "rare-sat-to-seller" => (
+            vec![
+                (OutPoint::new(listing_txid, 0), listing_tx.output[0].clone()),
+                (own_op, own_prev.clone()),
+            ],
+            vec![
+                TxOut {
+                    value: Amount::from_sat(546),
+                    script_pubkey: seller_script.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(4_000),
+                    script_pubkey: seller_script.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(15_000),
+                    script_pubkey: own_prev.script_pubkey.clone(),
+                },
+            ],
+            1usize,
+        ),
+        _ => {
+            let carrier_value = listing_tx.output[0].value.to_sat();
+            (
+                vec![
+                    (OutPoint::new(listing_txid, 0), listing_tx.output[0].clone()),
+                    (own_op, own_prev.clone()),
+                ],
+                vec![
+                    TxOut {
+                        value: Amount::from_sat(carrier_value),
+                        script_pubkey: buyer_ordinals.clone(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(4_000),
+                        script_pubkey: seller_script.clone(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(15_000),
+                        script_pubkey: own_prev.script_pubkey.clone(),
+                    },
+                ],
+                1usize,
+            )
+        }
+    };
+
+    let mut psbt = Psbt::from_unsigned_tx(Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: coins
+            .iter()
+            .map(|(op, _)| TxIn {
+                previous_output: *op,
+                ..Default::default()
+            })
+            .collect(),
+        output: outputs,
+    })
+    .unwrap();
+    for (i, (input, (op, prev))) in psbt.inputs.iter_mut().zip(&coins).enumerate() {
+        input.witness_utxo = Some(prev.clone());
+        if op.txid == listing_txid {
+            input.non_witness_utxo = Some(listing_tx.clone());
+        }
+        if i == wallet_input_index {
+            input
+                .redeem_script
+                .clone_from(&original.inputs[1].redeem_script);
+        }
+    }
+
+    let mut entry = batch_entry("rare-sat-unpublished", &psbt, wallet_input_index, false);
+    if explicit {
+        entry.purchase = Some(crate::purchase::PurchaseDeclarationV1 {
+            inscription_ids: vec![inscription_id.clone()],
+            review_id: None,
+        });
+    }
+
+    let capture = if explicit {
+        wallet.capture_purchase_review(&entry)
+    } else {
+        wallet.capture_generic_psbt_review(&entry)
+    }
+    .unwrap();
+
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    for route in ["/blocks/tip/height", "/blockheight"] {
+        server
+            .mock("GET", route)
+            .with_body("100")
+            .create_async()
+            .await;
+    }
+    server
+        .mock("GET", "/block-height/0")
+        .with_body(
+            bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                .block_hash()
+                .to_string(),
+        )
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/block-height/100")
+        .with_body("00".repeat(32))
+        .create_async()
+        .await;
+
+    // Listing tx is unpublished (404 on Esplora; supplied via non_witness_utxo).
+    server
+        .mock("GET", format!("/tx/{listing_txid}/raw").as_str())
+        .with_status(404)
+        .create_async()
+        .await;
+    server
+        .mock("GET", format!("/tx/{listing_txid}/status").as_str())
+        .with_status(404)
+        .create_async()
+        .await;
+    for vout in 0..listing_tx.output.len() {
+        server
+            .mock(
+                "GET",
+                format!("/tx/{listing_txid}/outspend/{vout}").as_str(),
+            )
+            .with_status(404)
+            .create_async()
+            .await;
+    }
+
+    let mut roots = vec![root.clone()];
+    if matches!(case, "multi-root-merge" | "rare-sat-external-input") {
+        roots.push(second_root.clone());
+    }
+    for r in &roots {
+        let rid = r.compute_txid();
+        server
+            .mock("GET", format!("/tx/{rid}/raw").as_str())
+            .with_body(bitcoin::consensus::serialize(r))
+            .create_async()
+            .await;
+        server
+            .mock("GET", format!("/tx/{rid}/status").as_str())
+            .with_body(
+                serde_json::json!({
+                    "confirmed": true,
+                    "block_height": 100,
+                    "block_hash": "00".repeat(32)
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        server
+            .mock("GET", format!("/tx/{rid}/outspend/0").as_str())
+            .with_body(serde_json::json!({"spent": false}).to_string())
+            .create_async()
+            .await;
+    }
+
+    server
+        .mock("GET", format!("/inscription/{inscription_id}").as_str())
+        .with_body(
+            serde_json::json!({
+                "id": inscription_id,
+                "number": 1,
+                "satpoint": format!("{root_id}:0:0"),
+                "value": root_value,
+                "content_type": "image/png"
+            })
+            .to_string(),
+        )
+        .create_async()
+        .await;
+
+    let seller_addr = bitcoin::Address::from_script(&seller_script, bitcoin::Network::Regtest)
+        .unwrap()
+        .to_string();
+    // Uncommon sat = block 1 first sat = 5_000_000_000.
+    // Rare sat = difficulty adjustment block 2016 first sat = 2016 * 5_000_000_000.
+    let uncommon_sat: u64 = 5_000_000_000;
+    let rare_sat: u64 = 2_016 * 5_000_000_000;
+
+    let root_sat_ranges: Vec<(u64, u64)> = match case {
+        "rare-sat-split-in-parent" => vec![
+            // Offset 0..600 common, offset 600 is uncommon (lands in listing output 1, NOT checkout).
+            (100_000, 100_600),
+            (uncommon_sat, uncommon_sat + 946),
+        ],
+        "rare-sat-external-input" => vec![(100_000, 100_546)],
+        "over-128-rare-sats" => {
+            // 129 distinct block-start uncommon sats + remaining common sats to reach 1000.
+            let mut ranges: Vec<(u64, u64)> = (1..=129u64)
+                .map(|h| (h * 5_000_000_000, h * 5_000_000_000 + 1))
+                .collect();
+            ranges.push((100_000, 100_000 + (1_000 - 129)));
+            ranges
+        }
+        _ => vec![(uncommon_sat, uncommon_sat + root_value)],
+    };
+
+    let mut ord_rows = vec![serde_json::json!({
+        "indexed": true,
+        "outpoint": format!("{root_id}:0"),
+        "transaction": root_id.to_string(),
+        "value": root_value,
+        "address": seller_addr,
+        "sat_ranges": root_sat_ranges,
+        "inscriptions": [inscription_id],
+        "runes": if case == "unconfirmed-rune" {
+            serde_json::json!({"UNCOMMONGOODS": {"amount": 1, "divisibility": 0}})
+        } else {
+            serde_json::json!({})
+        }
+    })];
+    if matches!(case, "multi-root-merge" | "rare-sat-external-input") {
+        let second_ranges = if case == "multi-root-merge" {
+            // Rare sat at offset 100 within second_root (shifts to offset 646 after merge).
+            vec![(200_000, 200_100), (rare_sat, rare_sat + 500)]
+        } else {
+            // Uncommon sat at offset 0 of second_root (goes to listing output 1 -> seller!).
+            vec![(2 * 5_000_000_000, 2 * 5_000_000_000 + 600)]
+        };
+        ord_rows.push(serde_json::json!({
+            "indexed": true,
+            "outpoint": format!("{second_root_id}:0"),
+            "transaction": second_root_id.to_string(),
+            "value": 600,
+            "address": seller_addr,
+            "sat_ranges": second_ranges,
+            "inscriptions": [],
+            "runes": {}
+        }));
+    }
+    if case == "unconfirmed-rune" {
+        server
+            .mock("GET", "/rune/UNCOMMONGOODS")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "id": "1:0",
+                    "entry": {
+                        "spaced_rune": "UNCOMMON•GOODS",
+                        "divisibility": 0,
+                        "symbol": "⧉"
+                    },
+                    "mintable": true
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+    }
+    server
+        .mock("POST", "/outputs")
+        .with_body(serde_json::to_string(&ord_rows).unwrap())
+        .create_async()
+        .await;
+
+    let resolved = capture
+        .resolve(
+            &crate::ordinals::OrdClient::new(server.url()),
+            &server.url(),
+        )
+        .await;
+
+    match case {
+        "rare-sat-split-in-parent" | "unconfirmed-rune" => {
+            let err = resolved.err().expect("must fail closed");
+            assert_eq!(
+                crate::review_facts::parse_review_blocked_error(&err)
+                    .unwrap()
+                    .code
+                    .upstream_code(),
+                "REVIEW_UNSUPPORTED_REQUEST"
+            );
+            return;
+        }
+        "over-128-rare-sats" => {
+            let err = resolved.err().expect("must enforce rare-sat cap");
+            assert_eq!(
+                crate::review_facts::parse_review_blocked_error(&err)
+                    .unwrap()
+                    .code
+                    .upstream_code(),
+                "REVIEW_PARENT_RESOURCE_LIMIT"
+            );
+            return;
+        }
+        _ => {}
+    }
+
+    let resolved = resolved.unwrap_or_else(|err| panic!("{case}: resolve failed: {err}"));
+    let analysis_res = if explicit {
+        wallet.apply_purchase_review(resolved).map(|r| {
+            entry.purchase.as_mut().unwrap().review_id = Some(r.action.review_id.clone());
+            r.analysis
+        })
+    } else {
+        wallet
+            .apply_generic_psbt_review(resolved)
+            .map(|r| r.analysis)
+    };
+
+    if matches!(
+        case,
+        "rare-sat-external-input" | "rare-sat-burned-to-fee" | "rare-sat-to-seller"
+    ) {
+        assert!(
+            analysis_res.is_err(),
+            "{case}: rare sat not preserved in buyer ordinals output must refuse"
+        );
+        return;
+    }
+
+    let analysis = analysis_res.unwrap_or_else(|err| panic!("{case}: apply failed: {err}"));
+    assert!(!analysis.assets_verified);
+    assert!(analysis.sat_flow_reliable);
+    assert!(analysis.inscriptions_burned.is_empty());
+    assert!(analysis.rare_sats_burned.is_empty());
+    assert!(analysis.unconfirmed_delivery.is_some());
+    assert!(analysis
+        .findings
+        .iter()
+        .any(|f| f.code == crate::review_facts::FindingCode::UnconfirmedAncestry));
+    assert!(analysis
+        .findings
+        .iter()
+        .any(|f| f.code == crate::review_facts::FindingCode::RareSatMovement));
+
+    let buyer_rare_sats = &analysis.outputs[0].rare_sats;
+    if case == "multi-root-merge" {
+        assert_eq!(buyer_rare_sats.len(), 2);
+        assert_eq!(buyer_rare_sats[0].number, uncommon_sat);
+        assert_eq!(buyer_rare_sats[0].offset, 0);
+        assert_eq!(buyer_rare_sats[0].rarity, "uncommon");
+        assert_eq!(
+            buyer_rare_sats[0].inscriptions,
+            vec![inscription_id.clone()]
+        );
+        assert_eq!(buyer_rare_sats[1].number, rare_sat);
+        assert_eq!(buyer_rare_sats[1].offset, 646);
+        assert_eq!(buyer_rare_sats[1].rarity, "rare");
+        assert!(buyer_rare_sats[1].inscriptions.is_empty());
+    } else {
+        assert_eq!(buyer_rare_sats.len(), 1);
+        assert_eq!(buyer_rare_sats[0].number, uncommon_sat);
+        assert_eq!(buyer_rare_sats[0].offset, 0);
+        assert_eq!(buyer_rare_sats[0].rarity, "uncommon");
+        assert_eq!(
+            buyer_rare_sats[0].inscriptions,
+            vec![inscription_id.clone()]
+        );
+    }
+
+    let request = PsbtBatchRequestV1 {
+        version: 1,
+        entries: vec![entry],
+        review: None,
+    };
+    let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
+    assert_eq!(
+        plan.entries[0].review_facts.level,
+        crate::ordinals::shield::WarningLevel::Warn
+    );
+    assert!(plan.entries[0]
+        .review_facts
+        .reasons
+        .iter()
+        .any(|r| r.code == crate::review_facts::ReviewReasonCodeV1::UnconfirmedAncestry));
+    plan.validate().unwrap();
+}
+
+#[tokio::test]
+async fn rare_sat_inscription_unpublished_parent_explicit_purchase() {
+    run_rare_sat_unpublished_case("valid", true).await;
+}
+
+#[tokio::test]
+async fn rare_sat_inscription_unpublished_parent_generic_review() {
+    run_rare_sat_unpublished_case("valid", false).await;
+}
+
+#[tokio::test]
+async fn rare_sat_inscription_unpublished_parent_witness_independent() {
+    run_rare_sat_unpublished_case("witness-mutated", true).await;
+}
+
+#[tokio::test]
+async fn rare_sat_multi_root_merge_shifts_offsets_and_preserves_highest_rarity() {
+    run_rare_sat_unpublished_case("multi-root-merge", true).await;
+}
+
+#[tokio::test]
+async fn rare_sat_split_off_in_unpublished_parent_is_refused() {
+    run_rare_sat_unpublished_case("rare-sat-split-in-parent", true).await;
+}
+
+#[tokio::test]
+async fn rare_sat_on_non_inscription_input_to_seller_is_refused() {
+    run_rare_sat_unpublished_case("rare-sat-external-input", true).await;
+}
+
+#[tokio::test]
+async fn rare_sat_burned_to_fee_in_unpublished_checkout_is_refused() {
+    run_rare_sat_unpublished_case("rare-sat-burned-to-fee", false).await;
+}
+
+#[tokio::test]
+async fn rare_sat_sent_to_seller_in_unpublished_checkout_is_refused() {
+    run_rare_sat_unpublished_case("rare-sat-to-seller", true).await;
+}
+
+#[tokio::test]
+async fn rare_sat_over_128_cap_in_unpublished_parent_is_refused() {
+    run_rare_sat_unpublished_case("over-128-rare-sats", true).await;
+}
+
+#[tokio::test]
+async fn unconfirmed_rune_ancestry_remains_refused() {
+    run_rare_sat_unpublished_case("unconfirmed-rune", true).await;
+}

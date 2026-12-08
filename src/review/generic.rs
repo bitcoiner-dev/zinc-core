@@ -191,7 +191,19 @@ impl ZincWallet {
                 .foreign
                 .get(&asset.satpoint.outpoint)
                 .is_none_or(|out| asset.satpoint.offset >= out.value.to_sat())
-        }) {
+        }) || resolved
+            .foreign_assets
+            .rare_sat_outpoints
+            .iter()
+            .any(|(outpoint, summary)| {
+                capture.foreign.get(outpoint).is_none_or(|out| {
+                    summary
+                        .sats
+                        .iter()
+                        .any(|sat| sat.offset >= out.value.to_sat())
+                })
+            })
+        {
             return Err("generic.asset_identity_unverified".into());
         }
         if let Some((account, input)) =

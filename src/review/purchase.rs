@@ -460,11 +460,31 @@ impl ZincWallet {
         if assets.inscriptions.is_empty() || assets.inscriptions.len() > 128 {
             return Err(capture.blocked("asset_identity_unverified", None));
         }
+        let total_rare_sats: usize = assets
+            .rare_sat_outpoints
+            .values()
+            .try_fold(0usize, |sum, summary| sum.checked_add(summary.sats.len()))
+            .ok_or_else(|| capture.blocked("parent_resource_limit", None))?;
+        if total_rare_sats > 128 {
+            return Err(capture.blocked("parent_resource_limit", None));
+        }
+        if !analysis.rare_sats_burned.is_empty() {
+            return Err(capture.blocked("unsupported_request", None));
+        }
         let carriers: BTreeSet<_> = assets
             .inscriptions
             .iter()
             .map(|asset| asset.satpoint.outpoint)
+            .chain(assets.rare_sat_outpoints.keys().copied())
             .collect();
+        if !carriers.iter().all(|op| {
+            psbt.unsigned_tx
+                .input
+                .iter()
+                .any(|i| i.previous_output == *op)
+        }) {
+            return Err(capture.blocked("asset_identity_unverified", None));
+        }
         let mut start = 0u64;
         for (index, input) in psbt.unsigned_tx.input.iter().enumerate() {
             let value = psbt
@@ -1066,12 +1086,22 @@ impl PurchaseReviewCapture {
         let unconfirmed = if evidence.unconfirmed.is_empty() {
             None
         } else {
-            // The first capability proves already-indexed inscriptions only.
-            // Rune transformations and rare-sat ancestry need separate claims.
-            if !assets.outpoint_runes.is_empty() || !assets.rare_sat_outpoints.is_empty() {
+            // Runestone/cenotaph transformations across unconfirmed ancestors
+            // need separate semantics and remain refused. Confirmed rare sats
+            // are witness-independent and follow the same FIFO sat-offset rule
+            // as already-indexed inscriptions.
+            if !assets.outpoint_runes.is_empty() {
                 return Err(self.blocked("unsupported_request", None));
             }
             if assets.inscriptions.len() > 128 {
+                return Err(self.blocked("parent_resource_limit", None));
+            }
+            let total_rare_sats: usize = assets
+                .rare_sat_outpoints
+                .values()
+                .try_fold(0usize, |sum, summary| sum.checked_add(summary.sats.len()))
+                .ok_or_else(|| self.blocked("parent_resource_limit", None))?;
+            if total_rare_sats > 128 {
                 return Err(self.blocked("parent_resource_limit", None));
             }
             let mut carried = Vec::new();
@@ -1110,11 +1140,65 @@ impl PurchaseReviewCapture {
             if carried.is_empty() {
                 return Err(self.blocked("asset_identity_unverified", None));
             }
+            let mut carried_rare_sats: HashMap<
+                OutPoint,
+                Vec<crate::ordinals::types::RareSatLocation>,
+            > = HashMap::new();
+            let mut seen_rare_sats = BTreeSet::new();
+            for (root_outpoint, summary) in std::mem::take(&mut assets.rare_sat_outpoints) {
+                if summary.sats.is_empty()
+                    || u64::try_from(summary.sats.len()).ok() != Some(summary.count)
+                {
+                    return Err(self.blocked("asset_identity_unverified", None));
+                }
+                for mut sat in summary.sats {
+                    if !seen_rare_sats.insert(sat.number) {
+                        return Err(self.blocked("evidence_inconsistent", None));
+                    }
+                    if ordinals::Sat(sat.number).rarity() == ordinals::Rarity::Common {
+                        return Err(self.blocked("asset_identity_unverified", None));
+                    }
+                    if let Some((outpoint, offset)) = evidence
+                        .trace(root_outpoint, sat.offset, &self.foreign)
+                        .map_err(|error| self.blocked(error.0, None))?
+                    {
+                        sat.offset = offset;
+                        carried_rare_sats.entry(outpoint).or_default().push(sat);
+                    } else {
+                        // Never silently drop an indexed rare sat that leaves the
+                        // reviewed input closure (fees, OP_RETURN, or unspent branch).
+                        return Err(self.blocked("unsupported_request", None));
+                    }
+                }
+            }
+            let mut remapped_rare_sats = HashMap::with_capacity(carried_rare_sats.len());
+            for (outpoint, mut sats) in carried_rare_sats {
+                sats.sort_unstable_by_key(|sat| (sat.offset, sat.number));
+                let highest = sats.iter().fold(ordinals::Rarity::Common, |highest, sat| {
+                    let rarity = ordinals::Sat(sat.number).rarity();
+                    if rarity > highest {
+                        rarity
+                    } else {
+                        highest
+                    }
+                });
+                let count = sats.len() as u64;
+                remapped_rare_sats.insert(
+                    outpoint,
+                    crate::ordinals::types::RareSatSummary {
+                        count,
+                        highest_rarity: highest.to_string(),
+                        sats,
+                    },
+                );
+            }
             assets.inscriptions = carried;
+            assets.rare_sat_outpoints = remapped_rare_sats;
             assets.protected_outpoints = assets
                 .inscriptions
                 .iter()
                 .map(|i| i.satpoint.outpoint)
+                .chain(assets.rare_sat_outpoints.keys().copied())
                 .collect();
             Some(UnconfirmedEvidence {
                 ancestors: evidence

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Architecture & Crate Organization (0.14.0)
+- **Verified rare-sat delivery through unconfirmed/unpublished ancestors (#201):**
+  Purchase and generic PSBT reviews now trace confirmed non-common sats
+  (`uncommon`..`mythic`) through unconfirmed/unpublished parent transactions
+  using the same witness-independent FIFO sat-offset proof as already-indexed
+  inscriptions, bounded to 128 traced rare sats and failing closed if any rare
+  sat leaves the reviewed input closure or is not delivered intact into wallet
+  ordinals outputs. Unconfirmed rune ancestry remains refused.
 - **Workspace split (`crates/zinc-core-wasm`):** Moved all `wasm-bindgen`
   exports, `ZincWasmWallet`, browser/extension discovery helpers, and WASM
   integration tests into the workspace-internal `crates/zinc-core-wasm` crate
