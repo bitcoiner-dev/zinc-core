@@ -1,5 +1,6 @@
 use super::{
     protocol::{Protocol, MAX_MESSAGE_BYTES, REQUEST_TIMEOUT},
+    websocket::WsStream,
     NotificationFailure, WatchScope,
 };
 use serde::Serialize;
@@ -18,21 +19,35 @@ use tokio::{
 };
 
 const KEEPALIVE: Duration = Duration::from_secs(120);
+// Cloudflare and common HTTP reverse proxies drop idle WebSockets around 100s;
+// keep Electrum WebSocket sessions alive and verified end-to-end every 45s.
+const KEEPALIVE_WS: Duration = Duration::from_secs(45);
 static DNS_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-/// TLS by default; plaintext is restricted to literal private/loopback addresses
-/// or localhost for leased tests. No URL credentials, path, query or fragment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transport {
+    Tcp,
+    WebSocket,
+}
+
+/// TLS by default (`ssl://` for raw Electrum TCP or `wss://` for Electrum over
+/// WebSocket). Plaintext (`tcp://` / `ws://`) is restricted to literal private
+/// or loopback addresses or `localhost` for leased tests. No URL credentials,
+/// query or fragment.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NotificationEndpoint {
     host: String,
     port: u16,
     tls: bool,
+    transport: Transport,
+    path: String,
 }
 
 impl fmt::Debug for NotificationEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NotificationEndpoint")
             .field("tls", &self.tls)
+            .field("transport", &self.transport)
             .finish_non_exhaustive()
     }
 }
@@ -48,14 +63,37 @@ impl NotificationEndpoint {
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
-            || !matches!(url.path(), "" | "/")
         {
             return Err(invalid);
         }
-        let tls = match url.scheme() {
-            "ssl" => true,
-            "tcp" => false,
+        let (tls, transport, default_port) = match url.scheme() {
+            "ssl" => (true, Transport::Tcp, None),
+            "tcp" => (false, Transport::Tcp, None),
+            "wss" => (true, Transport::WebSocket, Some(443)),
+            "ws" => (false, Transport::WebSocket, Some(80)),
             _ => return Err(invalid),
+        };
+        let path = match transport {
+            Transport::Tcp => {
+                if !matches!(url.path(), "" | "/") {
+                    return Err(invalid);
+                }
+                String::new()
+            }
+            Transport::WebSocket => {
+                let raw_path = url.path();
+                if raw_path
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+                {
+                    return Err(invalid);
+                }
+                if raw_path.is_empty() {
+                    "/".to_owned()
+                } else {
+                    raw_path.to_owned()
+                }
+            }
         };
         let host = url
             .host_str()
@@ -63,11 +101,24 @@ impl NotificationEndpoint {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_owned();
-        let port = url.port().filter(|port| *port != 0).ok_or(invalid)?;
+        if host.is_empty() || host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(invalid);
+        }
+        let port = url
+            .port()
+            .or(default_port)
+            .filter(|port| *port != 0)
+            .ok_or(invalid)?;
         if !tls && !plaintext_host(&host) {
             return Err(invalid);
         }
-        Ok(Self { host, port, tls })
+        Ok(Self {
+            host,
+            port,
+            tls,
+            transport,
+            path,
+        })
     }
 }
 
@@ -402,15 +453,79 @@ async fn connect(endpoint: &NotificationEndpoint) -> Result<Box<dyn Socket>, Not
     Ok(Box::new(stream))
 }
 
+enum NotificationStream<S> {
+    Tcp {
+        reader: BufReader<S>,
+        partial: Vec<u8>,
+    },
+    WebSocket(WsStream<S>),
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> NotificationStream<S> {
+    fn keepalive_interval(&self) -> Duration {
+        match self {
+            Self::Tcp { .. } => KEEPALIVE,
+            Self::WebSocket(_) => KEEPALIVE_WS,
+        }
+    }
+
+    async fn write_message(&mut self, bytes: &[u8]) -> Result<(), NotificationFailure> {
+        match self {
+            Self::Tcp { reader, .. } => write(reader, bytes).await,
+            Self::WebSocket(ws) => ws.write_text(bytes).await,
+        }
+    }
+
+    async fn read_message(&mut self) -> Result<Vec<u8>, NotificationFailure> {
+        match self {
+            Self::Tcp { reader, partial } => read_frame(reader, partial).await,
+            Self::WebSocket(ws) => ws.read_message().await,
+        }
+    }
+}
+
 async fn connection(request: &WatchRequest, output: &Publisher) -> Result<(), NotificationFailure> {
     let socket = timeout(REQUEST_TIMEOUT, connect(&request.endpoint))
         .await
         .map_err(|_| NotificationFailure::Timeout)??;
-    session(socket, request, output).await
+    let stream = match request.endpoint.transport {
+        Transport::Tcp => NotificationStream::Tcp {
+            reader: BufReader::new(socket),
+            partial: Vec::new(),
+        },
+        Transport::WebSocket => NotificationStream::WebSocket(
+            WsStream::handshake(
+                socket,
+                &request.endpoint.host,
+                request.endpoint.port,
+                request.endpoint.tls,
+                &request.endpoint.path,
+            )
+            .await?,
+        ),
+    };
+    run_session(stream, request, output).await
 }
 
+#[cfg(test)]
 async fn session(
     socket: impl Socket,
+    request: &WatchRequest,
+    output: &Publisher,
+) -> Result<(), NotificationFailure> {
+    run_session(
+        NotificationStream::Tcp {
+            reader: BufReader::new(socket),
+            partial: Vec::new(),
+        },
+        request,
+        output,
+    )
+    .await
+}
+
+async fn run_session<S: Socket>(
+    mut stream: NotificationStream<S>,
     request: &WatchRequest,
     output: &Publisher,
 ) -> Result<(), NotificationFailure> {
@@ -421,24 +536,23 @@ async fn session(
         None,
         false,
     );
-    let mut socket = BufReader::new(socket);
     let mut protocol = Protocol::new(&request.scope);
-    write(&mut socket, &protocol.start()).await?;
-    let mut partial = Vec::new();
-    let mut keepalive = Instant::now() + KEEPALIVE;
+    stream.write_message(&protocol.start()).await?;
+    let keepalive_interval = stream.keepalive_interval();
+    let mut keepalive = Instant::now() + keepalive_interval;
     loop {
         let deadline = protocol.deadline().unwrap_or(keepalive);
         tokio::select! {
             biased;
             () = sleep_until(deadline) => {
                 if protocol.deadline().is_some() { return Err(NotificationFailure::Timeout); }
-                if let Some(ping) = protocol.ping() { write(&mut socket, &ping).await?; }
-                keepalive = Instant::now() + KEEPALIVE;
+                if let Some(ping) = protocol.ping() { stream.write_message(&ping).await?; }
+                keepalive = Instant::now() + keepalive_interval;
             }
-            message = read_frame(&mut socket, &mut partial) => {
+            message = stream.read_message() => {
                 let (accepted, next) = protocol.accept(&message?)?;
-                if let Some(next) = next { write(&mut socket, &next).await?; }
-                for request in protocol.fill_window() { write(&mut socket, &request).await?; }
+                if let Some(next) = next { stream.write_message(&next).await?; }
+                for request in protocol.fill_window() { stream.write_message(&request).await?; }
                 if accepted.ready {
                     output.publish(Some(request.scope.generation()), NotificationStatus::Ready,
                         request.scope.script_count(), None, accepted.changed);
@@ -573,7 +687,8 @@ mod tests {
             "ssl://example.org:50002/path",
             "ssl://example.org:50002?q=secret",
             "ssl://example.org:50002#secret",
-            "wss://example.org:443",
+            "https://example.org:443",
+            "ws://example.org:80",
             "ssl://example.org",
             "ssl://example.org:0",
             "http://127.0.0.1:1",
@@ -858,5 +973,212 @@ mod tests {
         let mut failed = state;
         failed.status = NotificationStatus::Backoff;
         assert!(!failed.matches_completed_read(read));
+    }
+
+    #[test]
+    fn websocket_endpoint_policy_allows_remote_wss_and_rejects_remote_plaintext_ws() {
+        assert!(NotificationEndpoint::parse("wss://electrum-ws.zincwallet.app").is_ok());
+        assert!(NotificationEndpoint::parse("wss://electrum-ws.zincwallet.app:443/ws").is_ok());
+        assert!(NotificationEndpoint::parse("ws://127.0.0.1:60002").is_ok());
+        assert!(NotificationEndpoint::parse("ws://localhost:60002/").is_ok());
+        assert!(NotificationEndpoint::parse("ws://10.0.0.5:60002").is_ok());
+        // Remote plaintext ws:// must be rejected just like remote tcp://.
+        assert_eq!(
+            NotificationEndpoint::parse("ws://electrum-ws.zincwallet.app"),
+            Err(NotificationFailure::Endpoint)
+        );
+        assert_eq!(
+            NotificationEndpoint::parse("wss://user:pass@electrum-ws.zincwallet.app"),
+            Err(NotificationFailure::Endpoint)
+        );
+        assert_eq!(
+            NotificationEndpoint::parse("wss://electrum-ws.zincwallet.app/?token=1"),
+            Err(NotificationFailure::Endpoint)
+        );
+    }
+
+    async fn ws_server_handshake(socket: &mut BufReader<TcpStream>) {
+        let mut key = None;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            socket.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                    key = Some(val.trim().to_owned());
+                }
+            }
+        }
+        let accept = super::super::websocket::compute_accept_key(&key.expect("ws key"));
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        socket
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn ws_server_read_text(socket: &mut BufReader<TcpStream>) -> Value {
+        let mut hdr = [0u8; 2];
+        socket.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0] & 0x0f, 0x1, "expected masked client text frame");
+        assert_ne!(hdr[1] & 0x80, 0, "client frames must be masked");
+        let len_code = hdr[1] & 0x7f;
+        let len = if len_code == 126 {
+            let mut ext = [0u8; 2];
+            socket.read_exact(&mut ext).await.unwrap();
+            usize::from(u16::from_be_bytes(ext))
+        } else {
+            usize::from(len_code)
+        };
+        let mut mask = [0u8; 4];
+        socket.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0u8; len];
+        socket.read_exact(&mut payload).await.unwrap();
+        for (idx, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[idx & 3];
+        }
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    async fn ws_server_send_frame(socket: &mut BufReader<TcpStream>, opcode: u8, payload: &[u8]) {
+        let mut frame = Vec::with_capacity(payload.len() + 4);
+        frame.push(0x80 | (opcode & 0x0f));
+        if payload.len() <= 125 {
+            frame.push(payload.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        socket.get_mut().write_all(&frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_notification_owner_handshakes_reaches_ready_and_receives_push_hints() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = NotificationEndpoint::parse(&format!(
+            "ws://{}/ws",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+
+        let owner = NotificationOwner::start().unwrap();
+        let mut states = owner.subscribe();
+        owner.replace(Some(WatchRequest {
+            endpoint,
+            scope: scope(7, 0x51),
+        }));
+
+        let (raw_socket, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut server = BufReader::new(raw_socket);
+        ws_server_handshake(&mut server).await;
+
+        let version = ws_server_read_text(&mut server).await;
+        assert_eq!(version["method"], "server.version");
+        ws_server_send_frame(
+            &mut server,
+            0x1,
+            serde_json::to_vec(&json!({"id": version["id"], "result": ["ws-fixture", "1.4"]}))
+                .unwrap()
+                .as_slice(),
+        )
+        .await;
+
+        let genesis = ws_server_read_text(&mut server).await;
+        assert_eq!(genesis["method"], "blockchain.block.header");
+        let genesis_hex = hex::encode(serialize(
+            &bitcoin::blockdata::constants::genesis_block(Network::Regtest).header,
+        ));
+        ws_server_send_frame(
+            &mut server,
+            0x1,
+            serde_json::to_vec(&json!({"id": genesis["id"], "result": genesis_hex}))
+                .unwrap()
+                .as_slice(),
+        )
+        .await;
+
+        let header = ws_server_read_text(&mut server).await;
+        let script = ws_server_read_text(&mut server).await;
+        let scripthash = script["params"][0].as_str().unwrap().to_owned();
+        // Send a server Ping control frame before responses to exercise Ping/Pong handling.
+        ws_server_send_frame(&mut server, 0x9, b"hb").await;
+        // Batch both responses in a single newline-delimited WebSocket text frame.
+        let mut batched = serde_json::to_vec(
+            &json!({"id": header["id"], "result": {"height": 100, "hex": genesis_hex}}),
+        )
+        .unwrap();
+        batched.push(b'\n');
+        batched.extend_from_slice(
+            &serde_json::to_vec(&json!({"id": script["id"], "result": null})).unwrap(),
+        );
+        ws_server_send_frame(&mut server, 0x1, &batched).await;
+
+        // Read client Pong reply to our Ping.
+        let mut pong_hdr = [0u8; 2];
+        server.read_exact(&mut pong_hdr).await.unwrap();
+        assert_eq!(pong_hdr[0] & 0x0f, 0xA, "expected Pong reply");
+        let mut pong_mask = [0u8; 4];
+        server.read_exact(&mut pong_mask).await.unwrap();
+        let mut pong_body = vec![0u8; usize::from(pong_hdr[1] & 0x7f)];
+        server.read_exact(&mut pong_body).await.unwrap();
+        for (idx, b) in pong_body.iter_mut().enumerate() {
+            *b ^= pong_mask[idx & 3];
+        }
+        assert_eq!(pong_body, b"hb");
+
+        // Wait for Ready state.
+        let ready = timeout(Duration::from_secs(3), async {
+            loop {
+                let s = states.borrow_and_update().clone();
+                if s.status == NotificationStatus::Ready {
+                    break s;
+                }
+                states.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ready.covered_scripts, 1);
+        let initial_rev = ready.revision;
+
+        // Push a scripthash status change over WebSocket and confirm revision advances.
+        ws_server_send_frame(
+            &mut server,
+            0x1,
+            serde_json::to_vec(&json!({
+                "method": "blockchain.scripthash.subscribe",
+                "params": [scripthash, "b".repeat(64)]
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .await;
+
+        let updated = timeout(Duration::from_secs(3), async {
+            loop {
+                let s = states.borrow_and_update().clone();
+                if s.revision > initial_rev {
+                    break s;
+                }
+                states.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(updated.status, NotificationStatus::Ready);
+        assert_eq!(updated.revision, initial_rev + 1);
     }
 }

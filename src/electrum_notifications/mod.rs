@@ -4,6 +4,7 @@
 mod owner;
 mod protocol;
 mod scope;
+mod websocket;
 
 pub use crate::idle_refresh::{
     NotificationReconciliationCapture, NotificationReconciliationCheckpoint,

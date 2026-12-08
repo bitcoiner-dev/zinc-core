@@ -45,8 +45,9 @@ All notable changes to this project will be documented in this file.
     review resolvers. Disabling default features yields an offline/air-gapped
     core with zero HTTP, TLS, or async runtime dependencies.
   - `vault` (default): version-3 AES-GCM / Argon2 encryption helpers.
-  - `electrum-notifications` (opt-in): native read-only Electrum TLS
-    notification observer (`rustls`, `tokio-rustls`).
+  - `electrum-notifications` (opt-in): native read-only Electrum TLS (`ssl://`,
+    local `tcp://`) and WebSocket (`wss://`, local `ws://`) notification observer
+    (`rustls`, `tokio-rustls`, zero-dependency RFC 6455 client).
   - `sign-intent` (opt-in): Linked-Agents signed pairing and sign-intent
     protocol primitives (`nostr` NIP-44). Also opt-in in `crates/zinc-core-wasm`,
     keeping the canonical production WASM build free of `nostr` and Linked-Agents
