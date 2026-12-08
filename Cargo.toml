@@ -129,7 +129,7 @@ futures-util = { version = "0.3.32", optional = true }
 getrandom = { version = "0.2", features = ["js"] }
 
 [target.wasm32-unknown-unknown.dependencies]
-gloo-timers = { version = "0.3.0", features = ["futures"], optional = true }
+gloo-timers = { version = "0.4.1", features = ["futures"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "=0.3.68"
