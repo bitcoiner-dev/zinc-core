@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Generic signing interoperability
+- Plan an approved inscription-reveal input as its own operation kind,
+  `p2tr-inscription-reveal`, instead of `p2tr-script-path`. Hosts can accept a
+  reveal without a sale while still refusing every other script path outside
+  one. The plan validator accepts the kind only with sighash `DEFAULT` or
+  `ALL`, the `raw` key form, a leaf hash, and one operation per input. Sale
+  script paths keep `p2tr-script-path`.
+- Add the review blocker `commit_spends_protected_asset`
+  (`REVIEW_COMMIT_SPENDS_PROTECTED_ASSET`): a batch whose reveal spends a
+  sibling commit funded by a wallet coin holding an inscription, runes or rare
+  sats is refused with this code, from `batchRevealEntryIds` and batch
+  planning alike, instead of a generic refusal of the reveal. Without current
+  asset state the reveal is still left to backend review.
+
 ## [0.14.0] - 2026-12-08
 
 ### Architecture & Crate Organization

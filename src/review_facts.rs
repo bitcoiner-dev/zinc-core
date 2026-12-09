@@ -818,6 +818,10 @@ pub enum ReviewBlockedCodeV1 {
     FeePolicyExceeded,
     InscriptionBurn,
     PaymentAddressMismatch,
+    /// An inscription commit in the batch spends a wallet coin that holds an
+    /// inscription, runes or rare sats, which the commit would move to the
+    /// reveal and the reveal onto the new inscription.
+    CommitSpendsProtectedAsset,
 }
 impl ReviewBlockedCodeV1 {
     pub fn upstream_code(self) -> &'static str {
@@ -841,6 +845,7 @@ impl ReviewBlockedCodeV1 {
             Self::FeePolicyExceeded => "REVIEW_FEE_POLICY_EXCEEDED",
             Self::InscriptionBurn => "REVIEW_INSCRIPTION_BURN",
             Self::PaymentAddressMismatch => "REVIEW_PAYMENT_ADDRESS_MISMATCH",
+            Self::CommitSpendsProtectedAsset => "REVIEW_COMMIT_SPENDS_PROTECTED_ASSET",
         }
     }
 }

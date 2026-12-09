@@ -1151,7 +1151,9 @@ impl ZincWallet {
                         .to_string(),
                         outpoint: psbt.unsigned_tx.input[index].previous_output.to_string(),
                         value_sats: prevout.value.to_sat(),
-                        kind: "p2tr-script-path".into(),
+                        // A distinct kind: hosts must not need a sale to accept
+                        // the one script path Core approves outside a sale.
+                        kind: "p2tr-inscription-reveal".into(),
                         sighash: psbt.inputs[index]
                             .sighash_type
                             .map_or(0, |value| value.to_u32() as u8),
@@ -1538,6 +1540,19 @@ impl ZincWallet {
         })
     }
 
+    /// True when some input of `psbt` is a current wallet coin known to hold an
+    /// inscription, runes or rare sats. A commit spending one cannot be a
+    /// plain commit, and its reveal would carry the asset onto the new
+    /// inscription.
+    fn batch_commit_spends_protected_asset(&self, psbt: &Psbt) -> bool {
+        psbt.unsigned_tx.input.iter().any(|input| {
+            let outpoint = input.previous_output;
+            self.inscribed_utxos.contains(&outpoint)
+                || self.rare_sat_outpoints.contains_key(&outpoint)
+                || self.outpoint_runes.contains_key(&outpoint)
+        })
+    }
+
     /// True when entry `position` is an inscription reveal whose every input
     /// that is not a wallet script spends an output of a plain commit
     /// ([`Self::batch_commit_is_plain`]) carried by another entry of this
@@ -1601,9 +1616,21 @@ impl ZincWallet {
             let (Some(commit), None) = (commits.next(), commits.next()) else {
                 return Ok(false);
             };
-            if commit.unsigned_tx.output.get(outpoint.vout as usize) != Some(prevout)
-                || !self.batch_commit_is_plain(&commit)
-            {
+            if commit.unsigned_tx.output.get(outpoint.vout as usize) != Some(prevout) {
+                return Ok(false);
+            }
+            if !self.batch_commit_is_plain(&commit) {
+                // Name the one case a site can fix by choosing other coins,
+                // instead of leaving the reveal to a generic refusal.
+                if self.asset_state_is_current()
+                    && self.batch_commit_spends_protected_asset(&commit)
+                {
+                    return Err(crate::review_facts::blocked(
+                        "commit_spends_protected_asset",
+                        None,
+                        false,
+                    ));
+                }
                 return Ok(false);
             }
         }

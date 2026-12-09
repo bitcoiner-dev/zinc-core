@@ -217,7 +217,7 @@ fn commit_and_reveal_in_one_batch_are_reviewed_signed_and_finalized() {
 
     let (plan, signed) = review_and_sign(&mut wallet, batch).unwrap();
     let operation = &plan.entries[1].operations[0];
-    assert_eq!(operation.kind, "p2tr-script-path");
+    assert_eq!(operation.kind, "p2tr-inscription-reveal");
     assert_eq!(operation.public_key, key.to_string());
     assert_eq!(operation.key_form.as_deref(), Some("raw"));
     assert_eq!(
@@ -248,7 +248,7 @@ fn commit_and_reveal_in_one_batch_are_reviewed_signed_and_finalized() {
 }
 
 #[test]
-fn a_reveal_alone_is_planned_as_a_script_path_after_its_review() {
+fn a_reveal_alone_is_planned_as_an_inscription_reveal_after_its_review() {
     let Case {
         mut wallet,
         commit,
@@ -265,7 +265,10 @@ fn a_reveal_alone_is_planned_as_a_script_path_after_its_review() {
         .contains("review_required"));
     crate::purchase::prepare_generic_fixture_reviews(&mut wallet, &batch.entries).unwrap();
     let (plan, signed) = review_and_sign(&mut wallet, batch).unwrap();
-    assert_eq!(plan.entries[0].operations[0].kind, "p2tr-script-path");
+    assert_eq!(
+        plan.entries[0].operations[0].kind,
+        "p2tr-inscription-reveal"
+    );
     assert_complete_reveal_witness(&decode(&signed[0].psbt), key, &envelope(key));
 }
 
@@ -464,7 +467,7 @@ fn a_commit_that_is_not_a_plain_wallet_spend_does_not_vouch_for_its_reveal() {
         .inscribed_utxos
         .insert(commit.unsigned_tx.input[0].previous_output);
     let batch = commit_and_reveal(&commit, &reveal);
-    assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
+    assert_commit_spends_protected_asset(wallet.batch_reveal_entry_ids(&batch).unwrap_err());
 
     // A reveal that misstates the commit output's value is not its child.
     let Case {
@@ -488,5 +491,120 @@ fn a_commit_that_is_not_a_plain_wallet_spend_does_not_vouch_for_its_reveal() {
     } = case();
     let mut batch = commit_and_reveal(&commit, &reveal);
     batch.entries.push(batch_entry("again", &commit, 0, true));
+    assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
+}
+
+#[test]
+fn an_inscription_reveal_operation_is_accepted_only_in_its_exact_shape() {
+    let Case {
+        mut wallet,
+        commit,
+        reveal,
+    } = case();
+    let batch = commit_and_reveal(&commit, &reveal);
+    crate::purchase::prepare_generic_fixture_reviews(&mut wallet, &batch.entries[..1]).unwrap();
+    let plan = wallet.preflight_psbt_batch_plan(&batch).unwrap();
+    plan.validate().expect("Core's own reveal plan is valid");
+    assert_eq!(plan.entries[1].operations.len(), 1);
+
+    type Tamper = fn(&mut crate::psbt_batch::ResolvedPsbtOperationV1);
+    let tampers: [(&str, Tamper); 7] = [
+        ("sighash none", |op| op.sighash = 2),
+        ("sighash single|acp", |op| op.sighash = 0x83),
+        ("anyone can pay", |op| op.sighash = 0x81),
+        ("tweaked key form", |op| op.key_form = Some("bip86".into())),
+        ("no key form", |op| op.key_form = None),
+        ("no leaf", |op| op.leaf_hash = None),
+        ("bad leaf", |op| op.leaf_hash = Some("00".into())),
+    ];
+    for (name, tamper) in tampers {
+        let mut tampered = plan.clone();
+        tamper(&mut tampered.entries[1].operations[0]);
+        assert!(tampered.validate().is_err(), "{name} must be refused");
+    }
+
+    // One signature per reveal input: a second operation on the same input
+    // is refused even under another leaf.
+    let mut doubled = plan.clone();
+    let mut second = doubled.entries[1].operations[0].clone();
+    second.leaf_hash =
+        Some(TapLeafHash::from_script(&ScriptBuf::new(), LeafVersion::TapScript).to_string());
+    doubled.entries[1].operations.push(second);
+    assert!(doubled.validate().is_err());
+
+    // A key-path operation cannot borrow the reveal's leaf or key form.
+    let mut borrowed = plan.clone();
+    borrowed.entries[0].operations[0].leaf_hash = plan.entries[1].operations[0].leaf_hash.clone();
+    assert!(borrowed.validate().is_err());
+}
+
+fn assert_commit_spends_protected_asset(error: String) {
+    let blocked = crate::review_facts::parse_review_blocked_error(&error)
+        .expect("a closed review blocker, not a generic refusal");
+    assert_eq!(
+        blocked.code,
+        crate::review_facts::ReviewBlockedCodeV1::CommitSpendsProtectedAsset
+    );
+    assert_eq!(blocked.input_index, None);
+}
+
+#[test]
+fn a_commit_funded_by_a_protected_coin_blocks_with_a_closed_code() {
+    type Mark = fn(&mut ZincWallet, OutPoint);
+    let marks: [(&str, Mark); 3] = [
+        ("inscription", |wallet, outpoint| {
+            wallet.inscribed_utxos.insert(outpoint);
+        }),
+        ("rune", |wallet, outpoint| {
+            wallet
+                .outpoint_runes
+                .insert(outpoint, vec![("UNCOMMON•GOODS".into(), 1)]);
+        }),
+        ("rare sat", |wallet, outpoint| {
+            wallet.rare_sat_outpoints.insert(
+                outpoint,
+                crate::ordinals::client::RareSatSummary {
+                    count: 1,
+                    highest_rarity: "uncommon".into(),
+                    sats: vec![crate::ordinals::client::RareSatLocation {
+                        number: 0,
+                        offset: 0,
+                        rarity: "uncommon".into(),
+                    }],
+                },
+            );
+        }),
+    ];
+    for (name, mark) in marks {
+        let Case {
+            mut wallet,
+            commit,
+            reveal,
+        } = case();
+        mark(&mut wallet, commit.unsigned_tx.input[0].previous_output);
+        let batch = commit_and_reveal(&commit, &reveal);
+        // Every path a host takes names the same blocker.
+        assert_commit_spends_protected_asset(wallet.batch_reveal_entry_ids(&batch).unwrap_err());
+        let error = wallet.preflight_psbt_batch_plan(&batch).unwrap_err();
+        assert!(
+            crate::review_facts::parse_review_blocked_error(&error)
+                .is_some_and(|b| b.code
+                    == crate::review_facts::ReviewBlockedCodeV1::CommitSpendsProtectedAsset),
+            "{name}: {error}"
+        );
+    }
+
+    // Without current asset state Core cannot say why, so it stays generic.
+    let Case {
+        mut wallet,
+        commit,
+        reveal,
+    } = case();
+    wallet.outpoint_runes.insert(
+        commit.unsigned_tx.input[0].previous_output,
+        vec![("X".into(), 1)],
+    );
+    wallet.ordinals_verified = false;
+    let batch = commit_and_reveal(&commit, &reveal);
     assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
 }

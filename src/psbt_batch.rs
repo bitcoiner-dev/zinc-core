@@ -550,6 +550,7 @@ impl PsbtBatchSigningPlanV1 {
                 if !matches!(
                     operation.kind.as_str(),
                     "p2tr-script-path"
+                        | "p2tr-inscription-reveal"
                         | "p2tr-sale-authorization"
                         | "p2tr-recovery-authorization"
                         | "p2tr-partial-authorization"
@@ -589,6 +590,19 @@ impl PsbtBatchSigningPlanV1 {
                                 .key_form
                                 .as_ref()
                                 .is_some_and(|form| ["raw", "bip86"].contains(&form.as_str())) => {}
+                    // Core emits this only for an approved inscription-reveal
+                    // leaf that pushes the wallet's own untweaked key: one
+                    // signature per input, committing to every output.
+                    "p2tr-inscription-reveal"
+                        if [0, 1].contains(&operation.sighash)
+                            && operation
+                                .public_key
+                                .parse::<bitcoin::secp256k1::XOnlyPublicKey>()
+                                .is_ok()
+                            && operation.leaf_hash.as_ref().is_some_and(|leaf| {
+                                leaf.parse::<bitcoin::TapLeafHash>().is_ok()
+                            })
+                            && operation.key_form.as_deref() == Some("raw") => {}
                     "p2tr-partial-authorization"
                         if [3, 129, 131].contains(&operation.sighash)
                             && operation
