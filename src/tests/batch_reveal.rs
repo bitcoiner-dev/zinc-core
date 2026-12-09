@@ -1,7 +1,10 @@
 //! Inscription reveals (taproot script-path spends) in PSBT batches.
+use crate::builder::PaymentAddressType;
 use crate::builder::{AddressScheme, ZincWallet};
 use crate::psbt_batch::PsbtBatchRequestV1;
-use crate::tests::scoped_signing::{batch_entry, decode, encode, ready_utxos, setup};
+use crate::tests::scoped_signing::{
+    batch_entry, decode, encode, ready_utxos, setup, setup_versioned,
+};
 use bitcoin::opcodes::all::{OP_CHECKSIG, OP_ENDIF, OP_IF};
 use bitcoin::opcodes::OP_FALSE;
 use bitcoin::psbt::Psbt;
@@ -69,6 +72,20 @@ pub(crate) fn commit_psbt(fixture: &Psbt, commit_spk: ScriptBuf) -> Psbt {
     psbt
 }
 
+/// The commit as it will be broadcast, for the txid its reveal spends: a
+/// nested `SegWit` input's scriptSig is a push of its redeem script.
+pub(crate) fn signed_shape(commit: &Psbt) -> Transaction {
+    let mut tx = commit.unsigned_tx.clone();
+    for (txin, input) in tx.input.iter_mut().zip(&commit.inputs) {
+        if let Some(redeem) = &input.redeem_script {
+            txin.script_sig = bitcoin::script::Builder::new()
+                .push_slice(bitcoin::script::PushBytesBuf::try_from(redeem.to_bytes()).unwrap())
+                .into_script();
+        }
+    }
+    tx
+}
+
 /// The reveal a site builds: spend the commit output through the envelope
 /// leaf, carrying the empty-fingerprint origin and no internal key.
 pub(crate) fn reveal_psbt(
@@ -115,14 +132,27 @@ pub(crate) struct Case {
 }
 
 pub(crate) fn case() -> Case {
-    let (mut wallet, fixture, _) = setup(AddressScheme::Unified);
+    case_for(AddressScheme::Unified, PaymentAddressType::NativeSegwit)
+}
+
+/// The same commit and reveal for a wallet of `scheme` whose commit spends
+/// its payment coin.
+pub(crate) fn case_for(scheme: AddressScheme, payment: PaymentAddressType) -> Case {
+    let (mut wallet, fixture, _) =
+        setup_versioned(scheme, payment, bitcoin::transaction::Version::TWO, 1_000);
     ready_utxos(&mut wallet);
     let key = wallet_key(&wallet);
     let leaf = envelope(key);
     let (commit_spk, control) = taptree(key, &leaf);
-    let commit = commit_psbt(&fixture, commit_spk);
+    let mut commit = commit_psbt(&fixture, commit_spk);
+    // The shared fixture's nested input declares a redeem script that does
+    // not hash to its coin; a real builder declares the wallet's own.
+    if commit.inputs[0].redeem_script.is_some() {
+        let coin = commit.spend_utxo(0).unwrap().script_pubkey.clone();
+        commit.inputs[0].redeem_script = wallet.own_nested_redeem_script(&coin);
+    }
     let destination = wallet.peek_taproot_address(0).script_pubkey();
-    let reveal = reveal_psbt(&commit.unsigned_tx, key, &leaf, control, destination);
+    let reveal = reveal_psbt(&signed_shape(&commit), key, &leaf, control, destination);
     Case {
         wallet,
         commit,
@@ -624,4 +654,74 @@ fn a_commit_funded_by_an_unclassified_coin_is_not_named_protected() {
     wallet.inscribed_utxos.insert(funding);
     let batch = commit_and_reveal(&commit, &reveal);
     assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
+}
+
+#[test]
+fn a_reveal_is_recognized_for_every_payment_branch_that_funds_its_commit() {
+    for (scheme, payment) in [
+        (AddressScheme::Unified, PaymentAddressType::NativeSegwit),
+        (AddressScheme::Dual, PaymentAddressType::NativeSegwit),
+        (AddressScheme::Dual, PaymentAddressType::NestedSegwit),
+    ] {
+        let Case {
+            mut wallet,
+            commit,
+            reveal,
+        } = case_for(scheme, payment);
+        let batch = commit_and_reveal(&commit, &reveal);
+        assert_eq!(
+            wallet.batch_reveal_entry_ids(&batch).unwrap(),
+            vec!["reveal".to_string()],
+            "{scheme:?} {payment:?}"
+        );
+        let (plan, signed) = review_and_sign(&mut wallet, batch).expect("plans and signs");
+        assert_eq!(
+            plan.entries[1].operations[0].kind,
+            "p2tr-inscription-reveal"
+        );
+        // The reveal spends the commit Core actually signed.
+        let commit_tx = decode(&signed[0].psbt)
+            .extract_tx()
+            .expect("complete commit");
+        assert_eq!(
+            reveal.unsigned_tx.input[0].previous_output.txid,
+            commit_tx.compute_txid(),
+            "{scheme:?} {payment:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reveal_of_a_nested_commit_by_its_unsigned_txid_is_not_vouched_for() {
+    // The unsigned txid of a nested SegWit commit is never broadcast: signing
+    // adds the redeem script to its scriptSig. A reveal spending it could
+    // never confirm, so the batch does not vouch for it.
+    let Case {
+        wallet,
+        commit,
+        reveal,
+    } = case_for(AddressScheme::Dual, PaymentAddressType::NestedSegwit);
+    let mut stale = reveal.clone();
+    stale.unsigned_tx.input[0].previous_output.txid = commit.unsigned_tx.compute_txid();
+    assert_ne!(
+        stale.unsigned_tx.input[0].previous_output,
+        reveal.unsigned_tx.input[0].previous_output
+    );
+    let batch = commit_and_reveal(&commit, &stale);
+    assert!(wallet.batch_reveal_entry_ids(&batch).unwrap().is_empty());
+}
+
+#[test]
+fn a_nested_commit_whose_redeem_script_disagrees_is_not_vouched_for() {
+    use bitcoin::hashes::Hash;
+    let Case {
+        wallet,
+        mut commit,
+        reveal,
+    } = case_for(AddressScheme::Dual, PaymentAddressType::NestedSegwit);
+    commit.inputs[0].redeem_script = Some(ScriptBuf::new_p2wpkh(
+        &bitcoin::WPubkeyHash::from_byte_array([0; 20]),
+    ));
+    let batch = commit_and_reveal(&commit, &reveal);
+    assert!(wallet.batch_reveal_entry_ids(&batch).unwrap().is_empty());
 }

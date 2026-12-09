@@ -20,6 +20,14 @@ All notable changes to this project will be documented in this file.
   A coin ordinals has not classified yet, such as unconfirmed change, is held
   as protected without being known to hold anything, so it never names this
   cause.
+- Link a batch reveal to its commit, and a staged purchase to its prep
+  transaction, by the txid the earlier entry will have once the wallet signs
+  it. A nested SegWit (P2SH-P2WPKH) input's scriptSig carries its redeem
+  script, so its signed txid differs from the unsigned one: reveals funded by
+  a nested SegWit payment coin were refused, and a reveal spending the
+  unsigned txid, which can never confirm, was vouched for. The redeem script
+  comes from the wallet's own descriptor; a declared one that disagrees, a
+  legacy input or a foreign P2SH input leaves the entry unlinked.
 
 ## [0.14.0] - 2026-12-08
 

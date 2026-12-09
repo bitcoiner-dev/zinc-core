@@ -758,8 +758,18 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
     .unwrap();
     prep_psbt.inputs[0].witness_utxo = Some(own_prev.clone());
     prep_psbt.inputs[0].non_witness_utxo = Some(own_tx.clone());
-    let prep_tx = prep_psbt.unsigned_tx.clone();
+    // Later entries spend the prep as it will be broadcast: the nested
+    // SegWit input's scriptSig carries the wallet's redeem script, which
+    // changes the txid from the unsigned one.
+    let redeem = wallet
+        .own_nested_redeem_script(&payment_script)
+        .expect("nested payment coin");
+    let mut prep_tx = prep_psbt.unsigned_tx.clone();
+    prep_tx.input[0].script_sig = bitcoin::script::Builder::new()
+        .push_slice(bitcoin::script::PushBytesBuf::try_from(redeem.to_bytes()).unwrap())
+        .into_script();
     let prep_txid = prep_tx.compute_txid();
+    assert_ne!(prep_txid, prep_psbt.unsigned_tx.compute_txid());
 
     // Entry 1 (`purchase`): seller's confirmed inscription + wallet's prep:0 -> escrow (546) + seller payout (14,500).
     let mut purchase_psbt = Psbt::from_unsigned_tx(Transaction {
@@ -925,6 +935,25 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
     request.review = Some(plan.review_binding());
     let signed = wallet.sign_psbt_batch(&request)?;
     assert_eq!(signed.len(), 3);
+    // The purchase and transfer spend the prep as the wallet signed it: the
+    // entry is left unfinalized, and finalizing its nested input puts the
+    // signed redeem script in the scriptSig.
+    let signed_prep = crate::tests::scoped_signing::decode(&signed[0].psbt);
+    let mut broadcast = signed_prep.unsigned_tx.clone();
+    broadcast.input[0].script_sig = bitcoin::script::Builder::new()
+        .push_slice(
+            bitcoin::script::PushBytesBuf::try_from(
+                signed_prep.inputs[0]
+                    .redeem_script
+                    .clone()
+                    .unwrap()
+                    .into_bytes(),
+            )
+            .unwrap(),
+        )
+        .into_script();
+    assert_eq!(signed_prep.inputs[0].partial_sigs.len(), 1);
+    assert_eq!(broadcast.compute_txid(), prep_txid);
     Ok(())
 }
 

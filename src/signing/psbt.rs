@@ -1496,13 +1496,19 @@ impl ZincWallet {
             let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&entry.psbt) else {
                 continue;
             };
-            let Ok(psbt) = Psbt::deserialize(&bytes) else {
+            let Ok(mut psbt) = Psbt::deserialize(&bytes) else {
                 continue;
             };
             if !self.is_verified_plain_wallet_parent(&psbt.unsigned_tx) {
                 continue;
             }
-            let txid = psbt.unsigned_tx.compute_txid();
+            // Its final txid depends on each input's script type.
+            if self.enrich_and_validate_prevouts(&mut psbt).is_err() {
+                continue;
+            }
+            let Some(txid) = self.batch_final_txid(&psbt) else {
+                continue;
+            };
             for (vout, output) in psbt.unsigned_tx.output.iter().enumerate() {
                 if self.owns_output_script(&output.script_pubkey) {
                     outputs.insert(bitcoin::OutPoint::new(txid, vout as u32), output.clone());
@@ -1510,6 +1516,65 @@ impl ZincWallet {
             }
         }
         outputs
+    }
+
+    /// The redeem script of a nested `SegWit` (P2SH-P2WPKH) output this wallet
+    /// owns, derived from its own descriptor.
+    pub(crate) fn own_nested_redeem_script(
+        &self,
+        script_pubkey: &bitcoin::ScriptBuf,
+    ) -> Option<bitcoin::ScriptBuf> {
+        let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+        std::iter::once(&self.vault_wallet)
+            .chain(self.payment_wallet.iter())
+            .find_map(|wallet| {
+                let (keychain, index) = wallet.derivation_of_spk(script_pubkey.clone())?;
+                let redeem = wallet
+                    .public_descriptor(keychain)
+                    .at_derivation_index(index)
+                    .ok()?
+                    .derived_descriptor(&secp)
+                    .ok()?
+                    .explicit_script()
+                    .ok()?;
+                (redeem.is_p2wpkh()
+                    && bitcoin::ScriptBuf::new_p2sh(&redeem.script_hash()) == *script_pubkey)
+                    .then_some(redeem)
+            })
+    }
+
+    /// The txid `psbt` will have once this wallet signs it, which is the txid
+    /// a later transaction in the batch must spend. `SegWit` and taproot inputs
+    /// keep an empty scriptSig, so their txid is the unsigned one; a nested
+    /// `SegWit` input's scriptSig is exactly a push of its redeem script, which
+    /// the wallet derives from its own descriptor. Any other input (a legacy
+    /// one, a foreign P2SH one, a redeem script that disagrees) makes the
+    /// final txid unknown before signing, and this returns `None`.
+    pub(crate) fn batch_final_txid(&self, psbt: &Psbt) -> Option<bitcoin::Txid> {
+        let mut tx = psbt.unsigned_tx.clone();
+        for (index, txin) in tx.input.iter_mut().enumerate() {
+            let prevout = psbt.spend_utxo(index).ok()?;
+            let script_pubkey = &prevout.script_pubkey;
+            if !txin.script_sig.is_empty() {
+                return None;
+            }
+            if script_pubkey.is_witness_program() {
+                continue;
+            }
+            let redeem = self.own_nested_redeem_script(script_pubkey)?;
+            if psbt.inputs[index]
+                .redeem_script
+                .as_ref()
+                .is_some_and(|declared| *declared != redeem)
+            {
+                return None;
+            }
+            let push = bitcoin::script::PushBytesBuf::try_from(redeem.into_bytes()).ok()?;
+            txin.script_sig = bitcoin::script::Builder::new()
+                .push_slice(push)
+                .into_script();
+        }
+        Some(tx.compute_txid())
     }
 
     /// A commit this batch may vouch for: every input is a classified,
@@ -1615,7 +1680,7 @@ impl ZincWallet {
                 .enumerate()
                 .filter(|(other, _)| *other != position)
                 .filter_map(|(_, sibling)| decode(sibling))
-                .filter(|commit| commit.unsigned_tx.compute_txid() == outpoint.txid);
+                .filter(|commit| self.batch_final_txid(commit) == Some(outpoint.txid));
             let (Some(commit), None) = (commits.next(), commits.next()) else {
                 return Ok(false);
             };
