@@ -82,8 +82,7 @@ impl UnconfirmedDeliveryV1 {
                         .parse::<ordinals::RuneId>()
                         .ok()
                         .is_none_or(|parsed| {
-                            parsed == ordinals::RuneId::default()
-                                || parsed.to_string() != r.rune_id
+                            parsed == ordinals::RuneId::default() || parsed.to_string() != r.rune_id
                         })
                     || r.amount
                         .parse::<u128>()

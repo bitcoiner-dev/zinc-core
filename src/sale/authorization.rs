@@ -176,7 +176,8 @@ impl AuthorizationReviewCapture {
                 let psbt = &self.psbts[*pos];
                 let mut entry_targets = BTreeMap::new();
                 for input in &psbt.unsigned_tx.input {
-                    if let Some(out) = self.unconfirmed_foreign_targets.get(&input.previous_output) {
+                    if let Some(out) = self.unconfirmed_foreign_targets.get(&input.previous_output)
+                    {
                         entry_targets.insert(input.previous_output, out.clone());
                     }
                 }

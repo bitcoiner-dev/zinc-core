@@ -2,9 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.14.0] - 2026-12-08
 
-### Architecture & Crate Organization (0.14.0)
+### Architecture & Crate Organization
 - **Verified rare-sat and rune delivery through unconfirmed/unpublished ancestors (#201):**
   Purchase and generic PSBT reviews now trace confirmed non-common sats
   (`uncommon`..`mythic`) and confirmed runes through unconfirmed/unpublished

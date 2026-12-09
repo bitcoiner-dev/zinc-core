@@ -1203,7 +1203,8 @@ fn two_step_rune_split_then_list_succeeds_for_vault_outputs_and_refuses_theft() 
 
         let vault_list_script = wallet.peek_taproot_address(1).script_pubkey();
         let vault_change_script = wallet.peek_taproot_address(3).script_pubkey();
-        let attacker_script = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_slice(&[7; 20]).unwrap());
+        let attacker_script =
+            ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_slice(&[7; 20]).unwrap());
 
         let split_rs = match case {
             "parent-cenotaph" => ScriptBuf::from_bytes(vec![
@@ -1381,7 +1382,10 @@ fn two_step_rune_split_then_list_succeeds_for_vault_outputs_and_refuses_theft() 
 
         let res = wallet.apply_signature_authorization_review(proof);
         if case != "valid" {
-            assert!(res.is_err(), "{case}: unsafe rune split-then-list must refuse");
+            assert!(
+                res.is_err(),
+                "{case}: unsafe rune split-then-list must refuse"
+            );
             assert!(wallet.authorization_reviews.is_empty());
             continue;
         }
@@ -1390,8 +1394,14 @@ fn two_step_rune_split_then_list_succeeds_for_vault_outputs_and_refuses_theft() 
         assert_eq!(review.entries.len(), 1);
         assert_eq!(review.entries[0].id, "rune-list");
         assert_eq!(review.entries[0].authorization.inputs[0].runes.len(), 1);
-        assert_eq!(review.entries[0].authorization.inputs[0].runes[0].rune_id, dog_str);
-        assert_eq!(review.entries[0].authorization.inputs[0].runes[0].amount, "2000");
+        assert_eq!(
+            review.entries[0].authorization.inputs[0].runes[0].rune_id,
+            dog_str
+        );
+        assert_eq!(
+            review.entries[0].authorization.inputs[0].runes[0].amount,
+            "2000"
+        );
 
         let plan = wallet.preflight_psbt_batch_plan(&request).unwrap();
         request.review = Some(plan.review_binding());

@@ -1065,11 +1065,9 @@ mod tests {
     #[tokio::test]
     async fn websocket_notification_owner_handshakes_reaches_ready_and_receives_push_hints() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = NotificationEndpoint::parse(&format!(
-            "ws://{}/ws",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let endpoint =
+            NotificationEndpoint::parse(&format!("ws://{}/ws", listener.local_addr().unwrap()))
+                .unwrap();
 
         let owner = NotificationOwner::start().unwrap();
         let mut states = owner.subscribe();

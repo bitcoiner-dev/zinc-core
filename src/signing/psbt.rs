@@ -475,13 +475,14 @@ impl ZincWallet {
                         .to_string(),
                 );
             }
-            if let Some((_, outpoint)) = selected_wallet_outpoints.iter().find(|(index, outpoint)| {
-                !self.signing_input_is_classified(outpoint)
-                    && psbt
-                        .spend_utxo(*index)
-                        .ok()
-                        .is_none_or(|prev| extra_clean_wallet_outputs.get(outpoint) != Some(prev))
-            }) {
+            if let Some((_, outpoint)) =
+                selected_wallet_outpoints.iter().find(|(index, outpoint)| {
+                    !self.signing_input_is_classified(outpoint)
+                        && psbt.spend_utxo(*index).ok().is_none_or(|prev| {
+                            extra_clean_wallet_outputs.get(outpoint) != Some(prev)
+                        })
+                })
+            {
                 return Err(format!(
                     "Security Violation: Wallet input {outpoint} was not classified by the current Ord snapshot"
                 ));

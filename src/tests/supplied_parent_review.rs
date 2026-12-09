@@ -1304,9 +1304,14 @@ async fn run_unconfirmed_rune_case(case: &str) {
             )
         } else {
             let parent = match case {
-                "seller-split-parent" | "witness-mutated" | "checkout-default-transfer-external"
-                | "checkout-zero-to-buyer" | "checkout-to-payment-wallet"
-                | "checkout-dust-rune-output" | "checkout-cenotaph" | "checkout-burn"
+                "seller-split-parent"
+                | "witness-mutated"
+                | "checkout-default-transfer-external"
+                | "checkout-zero-to-buyer"
+                | "checkout-to-payment-wallet"
+                | "checkout-dust-rune-output"
+                | "checkout-cenotaph"
+                | "checkout-burn"
                 | "checkout-mixes-wallet-runes" => {
                     let rs = Runestone {
                         edicts: vec![
@@ -1346,9 +1351,8 @@ async fn run_unconfirmed_rune_case(case: &str) {
                         ],
                     };
                     if case == "witness-mutated" {
-                        tx.input[0].witness = bitcoin::Witness::from_slice(&[vec![
-                            0, 99, 3, b'o', b'r', b'd', 104,
-                        ]]);
+                        tx.input[0].witness =
+                            bitcoin::Witness::from_slice(&[vec![0, 99, 3, b'o', b'r', b'd', 104]]);
                     }
                     tx
                 }
@@ -2017,7 +2021,10 @@ async fn run_unconfirmed_rune_case(case: &str) {
     let analysis = &reviewed.analysis;
     assert!(!analysis.assets_verified);
     assert!(analysis.sat_flow_reliable);
-    assert_eq!(analysis.warning_level, crate::ordinals::shield::WarningLevel::Warn);
+    assert_eq!(
+        analysis.warning_level,
+        crate::ordinals::shield::WarningLevel::Warn
+    );
     assert!(analysis
         .findings
         .iter()
@@ -2040,7 +2047,10 @@ async fn run_unconfirmed_rune_case(case: &str) {
     assert_eq!(analysis.outputs[0].runes.len(), 1);
     assert_eq!(analysis.outputs[0].runes[0].rune_id, dog_str);
     assert_eq!(analysis.outputs[0].runes[0].amount, expected_delivered);
-    assert_eq!(analysis.outputs[0].runes[0].name.as_deref(), Some("DOG•TEST"));
+    assert_eq!(
+        analysis.outputs[0].runes[0].name.as_deref(),
+        Some("DOG•TEST")
+    );
     if case == "checkout-split-explicit" {
         assert_eq!(analysis.outputs[1].runes.len(), 1);
         assert_eq!(analysis.outputs[1].runes[0].amount, "8000");

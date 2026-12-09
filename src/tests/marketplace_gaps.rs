@@ -25,8 +25,9 @@ fn seed_chain_mocks(
     ord_inscriptions: &[(String, serde_json::Value)],
 ) -> Vec<mockito::Mock> {
     let tip_hash = wallet.vault_wallet.local_chain().tip().hash().to_string();
-    let genesis =
-        bitcoin::blockdata::constants::genesis_block(wallet.network()).block_hash().to_string();
+    let genesis = bitcoin::blockdata::constants::genesis_block(wallet.network())
+        .block_hash()
+        .to_string();
     let mut mocks = vec![
         server
             .mock("GET", "/blocks/tip/height")
@@ -162,8 +163,12 @@ fn seed_chain_mocks(
 // ---------------------------------------------------------------------------
 
 async fn run_lot_split_case(case: &str) -> Result<(), String> {
-    let (mut wallet, original, foreign) =
-        setup_versioned(AddressScheme::Dual, PaymentAddressType::NativeSegwit, Version::TWO, 1000);
+    let (mut wallet, original, foreign) = setup_versioned(
+        AddressScheme::Dual,
+        PaymentAddressType::NativeSegwit,
+        Version::TWO,
+        1000,
+    );
     ready_utxos(&mut wallet);
     let height = wallet.chain_tip_height();
     let own_op = original.unsigned_tx.input[1].previous_output;
@@ -308,7 +313,10 @@ async fn run_lot_split_case(case: &str) -> Result<(), String> {
         ],
     );
     let _not_found = server
-        .mock("GET", mockito::Matcher::Regex(format!(r"^/tx/{parent_txid}/.*$")))
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(format!(r"^/tx/{parent_txid}/.*$")),
+        )
         .with_status(404)
         .create();
 
@@ -344,7 +352,11 @@ async fn multi_inscription_lot_split_into_vault_outputs_succeeds_and_tampering_r
     run_lot_split_case("valid-lot-split")
         .await
         .expect("clean lot split into two buyer vault outputs should succeed");
-    for bad in ["leak-one-sat-to-seller", "payment-wallet-dest", "external-dest"] {
+    for bad in [
+        "leak-one-sat-to-seller",
+        "payment-wallet-dest",
+        "external-dest",
+    ] {
         assert!(
             run_lot_split_case(bad).await.is_err(),
             "lot split negative case {bad} must fail closed"
@@ -399,7 +411,8 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
     let insc_op = OutPoint::new(insc_funding_tx.compute_txid(), 0);
     let insc_id = format!("{}i0", insc_funding_tx.compute_txid());
     {
-        let mut graph = bdk_wallet::chain::TxGraph::<bdk_wallet::chain::ConfirmationBlockTime>::default();
+        let mut graph =
+            bdk_wallet::chain::TxGraph::<bdk_wallet::chain::ConfirmationBlockTime>::default();
         let _ = graph.insert_tx(insc_funding_tx.clone());
         let anchor = bdk_wallet::chain::ConfirmationBlockTime {
             block_id: wallet.vault_wallet.local_chain().tip().block_id(),
@@ -416,18 +429,20 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
     }
     wallet.classified_outpoints.insert(insc_op);
     wallet.inscribed_utxos.insert(insc_op);
-    wallet.inscriptions.push(crate::ordinals::types::Inscription {
-        id: insc_id.clone(),
-        number: 1,
-        satpoint: crate::ordinals::types::Satpoint {
-            outpoint: insc_op,
-            offset: 0,
-        },
-        value: Some(546),
-        content_type: Some("text/plain".into()),
-        content_length: None,
-        timestamp: None,
-    });
+    wallet
+        .inscriptions
+        .push(crate::ordinals::types::Inscription {
+            id: insc_id.clone(),
+            number: 1,
+            satpoint: crate::ordinals::types::Satpoint {
+                outpoint: insc_op,
+                offset: 0,
+            },
+            value: Some(546),
+            content_type: Some("text/plain".into()),
+            content_length: None,
+            timestamp: None,
+        });
 
     // Bidder's confirmed root + unpublished v3 deposit tx.
     let mut bidder_root = Transaction {
@@ -473,7 +488,11 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
     };
     let deposit_txid = deposit_tx.compute_txid();
 
-    let sighash = if case == "v3-partial-acp" { 0x81u8 } else { 1u8 };
+    let sighash = if case == "v3-partial-acp" {
+        0x81u8
+    } else {
+        1u8
+    };
     let mut psbt = if case == "v3-partial-acp" {
         let mut p = Psbt::from_unsigned_tx(Transaction {
             version: Version::non_standard(3),
@@ -527,7 +546,8 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
         p.inputs[2].witness_utxo = Some(deposit_tx.output[0].clone());
         p
     };
-    psbt.inputs[0].sighash_type = Some(bitcoin::psbt::PsbtSighashType::from_u32(u32::from(sighash)));
+    psbt.inputs[0].sighash_type =
+        Some(bitcoin::psbt::PsbtSighashType::from_u32(u32::from(sighash)));
 
     let mut entry = crate::psbt_batch::PsbtSigningEntryV1 {
         id: "v3-accept".into(),
@@ -651,8 +671,8 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
 }
 
 #[tokio::test]
-async fn v3_exact_bid_accept_with_unconfirmed_plain_btc_deposit_succeeds_and_adversarial_cases_refuse()
-{
+async fn v3_exact_bid_accept_with_unconfirmed_plain_btc_deposit_succeeds_and_adversarial_cases_refuse(
+) {
     run_v3_bid_accept_case("valid")
         .await
         .expect("exact V3 bid accept with verified plain-BTC unconfirmed deposit should succeed");
@@ -692,7 +712,8 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
         .address
         .script_pubkey();
     let seller_script = foreign.output[0].script_pubkey.clone();
-    let escrow_script = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_slice(&[0x77; 32]).unwrap());
+    let escrow_script =
+        ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_slice(&[0x77; 32]).unwrap());
 
     if case == "prep-spends-inscribed-coin" {
         wallet.inscribed_utxos.insert(own_op);
@@ -859,7 +880,10 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
         )],
     );
     let _nf_prep = server
-        .mock("GET", mockito::Matcher::Regex(format!(r"^/tx/{prep_txid}/.*$")))
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(format!(r"^/tx/{prep_txid}/.*$")),
+        )
         .with_status(404)
         .create();
     let _nf_purchase = server

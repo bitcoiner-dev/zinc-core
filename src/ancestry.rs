@@ -961,7 +961,8 @@ impl AncestryEvidence {
                             if *balance == 0 {
                                 continue;
                             }
-                            let output = usize::try_from(edict.output).map_err(|_| inconsistent())?;
+                            let output =
+                                usize::try_from(edict.output).map_err(|_| inconsistent())?;
                             match output.cmp(&tx.output.len()) {
                                 std::cmp::Ordering::Equal => {
                                     if edict.amount == 0 {
