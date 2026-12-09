@@ -5,10 +5,12 @@ ignore = [
     # chrono is unmaintained. It is only an optional dependency of serde_with
     # (via ordinals) whose chrono feature is off: locked, never built.
     "RUSTSEC-2026-0543",
-    # heapless 0.8 unsoundness. faster-hex 0.10 declares heapless only for builds
-    # without its `alloc` feature; Cargo cannot gate that target-table dependency
-    # on a feature, so heapless is built but unused (zinc-core and nostr enable
-    # `alloc`). Every fixed faster-hex release needs Rust 1.95, above the 1.88 MSRV.
+    # heapless 0.8 unsoundness. Only `sign-intent` builds compile faster-hex
+    # (through nostr). faster-hex 0.10 declares heapless only for builds without
+    # its `alloc` feature; Cargo cannot gate that target-table dependency on a
+    # feature, so heapless is built but unused (nostr enables `alloc`). nostr
+    # 0.45 requires faster-hex 0.10, and every fixed faster-hex release needs
+    # Rust 1.95, above the 1.88 MSRV.
     "RUSTSEC-2026-0574",
     "RUSTSEC-2026-0575",
     "RUSTSEC-2026-0576",

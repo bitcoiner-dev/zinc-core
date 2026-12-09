@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Dependency security
+- The faster-hex 0.10.1 security floor is now optional and enabled by
+  `sign-intent`, the only feature that reaches faster-hex (through nostr).
+  Builds without `sign-intent` no longer compile faster-hex or heapless 0.8,
+  which has unsoundness advisories (RUSTSEC-2026-0574 to 0582). With
+  `sign-intent`, nostr 0.45 still requires faster-hex 0.10 and heapless 0.8;
+  no nostr release uses the fixed faster-hex 2.
+
 ## [0.15.0] - 2026-12-09
 
 ### Breaking
