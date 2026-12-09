@@ -255,7 +255,10 @@ impl ZincWallet {
         }
         // A foreign inscription is not permission to split its postage among
         // other recipients or fees. Preserve its entire source interval in its
-        // actual destination output; the destination need not be ours.
+        // actual destination output (the destination need not be ours), or when
+        // splitting a multi-inscription lot into separate buyer vault outputs,
+        // require every sat of the lot interval to land in non-dust vault
+        // outputs that each receive an inscription from that lot.
         let mut start = 0u64;
         for (index, input) in prepared.unsigned_tx.input.iter().enumerate() {
             let value = prepared
@@ -264,6 +267,7 @@ impl ZincWallet {
                 .value
                 .to_sat();
             let end = start.checked_add(value).ok_or("generic.money_overflow")?;
+            let mut dest_vouts = BTreeSet::new();
             for asset in resolved
                 .foreign_assets
                 .inscriptions
@@ -276,6 +280,10 @@ impl ZincWallet {
                     .and_then(|dest| dest.vout)
                     .ok_or("generic.asset_preservation_failed")?
                     as usize;
+                dest_vouts.insert(destination);
+            }
+            if dest_vouts.len() == 1 {
+                let destination = *dest_vouts.iter().next().unwrap();
                 let output_start = prepared
                     .unsigned_tx
                     .output
@@ -289,6 +297,31 @@ impl ZincWallet {
                     .checked_add(prepared.unsigned_tx.output[destination].value.to_sat())
                     .ok_or("generic.money_overflow")?;
                 if start < output_start || end > output_end {
+                    return Err("generic.postage_not_preserved".into());
+                }
+            } else if dest_vouts.len() > 1 {
+                let mut output_start = 0u64;
+                let mut preserved = 0u64;
+                for (vout, output) in prepared.unsigned_tx.output.iter().enumerate() {
+                    let output_end = output_start
+                        .checked_add(output.value.to_sat())
+                        .ok_or("generic.money_overflow")?;
+                    let overlap = end.min(output_end).saturating_sub(start.max(output_start));
+                    if overlap > 0 {
+                        if !dest_vouts.contains(&vout)
+                            || !self.vault_wallet.is_mine(output.script_pubkey.clone())
+                            || output.script_pubkey.is_op_return()
+                            || analysis.outputs.get(vout).is_none_or(|row| row.is_dust)
+                        {
+                            return Err("generic.postage_not_preserved".into());
+                        }
+                        preserved = preserved
+                            .checked_add(overlap)
+                            .ok_or("generic.money_overflow")?;
+                    }
+                    output_start = output_end;
+                }
+                if preserved != value {
                     return Err("generic.postage_not_preserved".into());
                 }
             }

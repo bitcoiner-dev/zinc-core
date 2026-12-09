@@ -41,6 +41,8 @@ pub mod v3_funding;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod supplied_parent_review;
+#[cfg(all(not(target_arch = "wasm32"), feature = "network"))]
+mod marketplace_gaps;
 
 pub mod rune_display;
 

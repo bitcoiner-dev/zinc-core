@@ -23,6 +23,20 @@ All notable changes to this project will be documented in this file.
   batches are permitted when every rune-carrying output of the `ALL`/`DEFAULT`
   split parent lands in non-dust `vault_wallet` outputs with exact `u128`
   conservation.
+- **Marketplace PSBT interoperability (lot splits, V3 exact bid accepts, staged batch buys):**
+  - Generic PSBT review now allows splitting a multi-inscription foreign lot
+    input across multiple non-dust `vault_wallet` outputs when every sat of the
+    source lot interval is preserved with zero leakage to fees or other
+    recipients.
+  - Exact (`ALL`/`DEFAULT`) software signature authorizations now support V3
+    (TRUC) transactions (keeping V3 partial `ANYONECANPAY` strictly refused) and
+    verify unconfirmed plain-BTC counterparty funding parents supplied via
+    `parent_evidence` through `AncestryEvidence::resolve` (refusing wallet
+    roots, assets, cenotaphs, etchings, mints, or burns).
+  - Multi-entry software batches (`prep` → `purchase` → `transfer`) now allow
+    later entries to spend wallet-owned outputs of a verified plain
+    confirmed-coin-prep sibling entry in the same batch (zero protected assets,
+    no runestone, enforced at batch preflight and signing).
 - **Workspace split (`crates/zinc-core-wasm`):** Moved all `wasm-bindgen`
   exports, `ZincWasmWallet`, browser/extension discovery helpers, and WASM
   integration tests into the workspace-internal `crates/zinc-core-wasm` crate

@@ -119,12 +119,15 @@ pub struct PurchaseReviewCapture {
     pub(super) psbt: Psbt,
     pub(super) foreign: BTreeMap<OutPoint, bitcoin::TxOut>,
     #[cfg_attr(not(feature = "network"), allow(dead_code))]
+    pub(super) plain_wallet_parent_txids: BTreeSet<Txid>,
+    pub(super) plain_wallet_outputs: BTreeMap<OutPoint, bitcoin::TxOut>,
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
     pub(super) network: bitcoin::Network,
     pub(super) generic_capture_id: Option<String>,
 }
 pub(super) struct UnconfirmedEvidence {
     pub(super) ancestors: Vec<String>,
-    pub(super) root_scripts: Vec<bitcoin::ScriptBuf>,
+    pub(super) root_outpoints: Vec<(OutPoint, bitcoin::ScriptBuf)>,
 }
 pub struct ResolvedPurchaseReview {
     pub(super) limited: bool,
@@ -256,6 +259,12 @@ impl ZincWallet {
                 false,
             ));
         }
+        let (plain_wallet_parent_txids, plain_wallet_outputs) =
+            if !external && !purchase && entry.sale.is_none() {
+                self.collect_plain_wallet_parent_outputs(&psbt, entry.parent_evidence.as_ref())
+            } else {
+                (BTreeSet::new(), BTreeMap::new())
+            };
         // Refreshing this same request retires its earlier visualization authority.
         let hash = entry_hash(entry)?;
         self.purchase_reviews.retain(|_, proof| {
@@ -277,6 +286,8 @@ impl ZincWallet {
             entry: entry.clone(),
             psbt,
             foreign,
+            plain_wallet_parent_txids,
+            plain_wallet_outputs,
             network: self.network(),
             generic_capture_id: None,
         })
@@ -296,8 +307,12 @@ impl ZincWallet {
             }
         }
         let options = capture.entry.effective_options()?;
-        let (_, prepared, indices) =
-            self.prepare_selected_psbt(&Self::encode_psbt_base64(&psbt), Some(&options), false)?;
+        let (_, prepared, indices) = self.prepare_selected_psbt_with_batch_outputs(
+            &Self::encode_psbt_base64(&psbt),
+            Some(&options),
+            false,
+            &capture.plain_wallet_outputs,
+        )?;
         // A generic review may cover an approved inscription reveal; a
         // purchase or sale never signs a script path here.
         let script_paths = if capture.entry.purchase.is_none() && capture.entry.sale.is_none() {
@@ -391,7 +406,7 @@ impl ZincWallet {
         )
         .map_err(|_| "purchase.analysis_failed")?;
         self.apply_wallet_context_to_analysis(&mut analysis);
-        for input in &mut analysis.inputs {
+        for (idx, input) in analysis.inputs.iter_mut().enumerate() {
             if !input.is_mine {
                 input.confirmation = Some(
                     input
@@ -401,6 +416,14 @@ impl ZincWallet {
                         .and_then(|txid| confirmations.get(&txid).copied())
                         .unwrap_or(crate::review_facts::InputConfirmationStatus::Unknown),
                 );
+            } else if let Some(txin) = prepared.unsigned_tx.input.get(idx) {
+                if capture
+                    .plain_wallet_outputs
+                    .contains_key(&txin.previous_output)
+                {
+                    input.confirmation =
+                        Some(crate::review_facts::InputConfirmationStatus::Unconfirmed);
+                }
             }
         }
         // Mint display metadata must come from the same terms read too.
@@ -435,13 +458,17 @@ impl ZincWallet {
         if !self.signer.is_seed() {
             return Err(capture.blocked("unsupported_request", None));
         }
-        // This first foreign-ancestry capability cannot dispose of a wallet root,
-        // nor use unconfirmed wallet funding (including a clean CPFP exception).
-        if evidence
-            .root_scripts
-            .iter()
-            .any(|script| self.owns_output_script(script))
-        {
+        // Foreign ancestry cannot dispose of protected wallet roots or unverified
+        // wallet funding. For generic staged-batch buys (non-Rune), allow confirmed,
+        // unspent, classified, asset-free wallet coins spent through a verified
+        // plain wallet coin-prep parent.
+        let allow_clean_staged_wallet_funding =
+            capture.entry.purchase.is_none() && assets.outpoint_runes.is_empty();
+        if evidence.root_outpoints.iter().any(|(op, script)| {
+            self.owns_output_script(script)
+                && !(allow_clean_staged_wallet_funding
+                    && self.is_confirmed_clean_wallet_coin(op, script))
+        }) {
             return Err(capture.blocked("unsupported_request", None));
         }
         let snapshots = self.collect_utxo_snapshots();
@@ -453,6 +480,8 @@ impl ZincWallet {
                 && !snapshots.iter().any(|(op, height, _)| {
                     *op == input.previous_output.to_string() && height.is_some()
                 })
+                && !(allow_clean_staged_wallet_funding
+                    && capture.plain_wallet_outputs.get(&input.previous_output) == Some(prevout))
             {
                 return Err(capture.blocked("unsupported_request", Some(&input.previous_output)));
             }
@@ -1114,12 +1143,13 @@ impl PurchaseReviewCapture {
             self.entry.parent_evidence.as_ref(),
         )
         .map_err(|error| self.blocked(error.0, None))?;
-        let evidence = crate::ancestry::AncestryEvidence::resolve(
+        let evidence = crate::ancestry::AncestryEvidence::resolve_with_exempt_required(
             &chain,
             &self.foreign,
             chain_height,
             ord_height,
             &supplied,
+            &self.plain_wallet_parent_txids,
         )
         .await;
         let evidence = match evidence {
@@ -1345,10 +1375,10 @@ impl PurchaseReviewCapture {
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
-                root_scripts: evidence
+                root_outpoints: evidence
                     .roots
-                    .values()
-                    .map(|out| out.script_pubkey.clone())
+                    .iter()
+                    .map(|(op, out)| (*op, out.script_pubkey.clone()))
                     .collect(),
             })
         };

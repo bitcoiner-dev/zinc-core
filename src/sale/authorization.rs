@@ -65,10 +65,16 @@ pub struct AuthorizationReviewCapture {
     affected: BTreeSet<usize>,
     psbts: Vec<Psbt>,
     ticket: String,
+    unconfirmed_foreign_targets: BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>,
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
+    unconfirmed_foreign_entries: Vec<(usize, crate::psbt_batch::ParentEvidenceV1)>,
 }
 pub struct ResolvedAuthorizationReview {
     capture: AuthorizationReviewCapture,
     source: ResolvedSaleReview,
+    unconfirmed_foreign_txs: BTreeMap<Txid, bitcoin::Transaction>,
+    unconfirmed_foreign_txids: BTreeSet<Txid>,
+    unconfirmed_foreign_roots: BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>,
 }
 pub(crate) struct VerifiedAuthorizationBatch {
     context: SaleContext,
@@ -151,9 +157,87 @@ impl AuthorizationReviewCapture {
         }
         .resolve(ord, chain)
         .await?;
+        let mut unconfirmed_foreign_txs = BTreeMap::new();
+        let mut unconfirmed_foreign_txids = BTreeSet::new();
+        let mut unconfirmed_foreign_roots = BTreeMap::new();
+        if !self.unconfirmed_foreign_entries.is_empty() {
+            let esplora = crate::builder::configured_esplora_client(chain)
+                .map_err(|_| "sale.backend_unavailable")?;
+            let (chain_height, ord_height) =
+                crate::ancestry::indexed_chain_tip(&esplora, ord, self.source.context.height)
+                    .await
+                    .map_err(|error| crate::review_facts::blocked(error.0, None, false))?;
+            if chain_height < self.source.context.height
+                || chain_height > self.source.context.height.saturating_add(2)
+            {
+                return Err(crate::review_facts::blocked("review_stale", None, false));
+            }
+            for (pos, parent_evidence) in &self.unconfirmed_foreign_entries {
+                let psbt = &self.psbts[*pos];
+                let mut entry_targets = BTreeMap::new();
+                for input in &psbt.unsigned_tx.input {
+                    if let Some(out) = self.unconfirmed_foreign_targets.get(&input.previous_output) {
+                        entry_targets.insert(input.previous_output, out.clone());
+                    }
+                }
+                if entry_targets.is_empty() {
+                    return Err("sale.prevout_unverified".into());
+                }
+                let supplied =
+                    crate::ancestry::SuppliedParents::collect(psbt, Some(parent_evidence))
+                        .map_err(|_| "sale.prevout_unverified".to_string())?;
+                let evidence = crate::ancestry::AncestryEvidence::resolve(
+                    &esplora,
+                    &entry_targets,
+                    chain_height,
+                    ord_height,
+                    &supplied,
+                )
+                .await
+                .map_err(|_| "sale.prevout_unverified".to_string())?;
+                // Refuse any cenotaph, etch, mint, or burn in unconfirmed counterparty ancestors.
+                evidence
+                    .trace_runes(&HashMap::new(), &entry_targets)
+                    .map_err(|_| "authorization.asset_flow_unverified".to_string())?;
+                let utxos = evidence
+                    .roots
+                    .iter()
+                    .map(|(op, out)| (op.to_string(), out.value.to_sat()))
+                    .collect::<Vec<_>>();
+                let scripts = evidence
+                    .roots
+                    .iter()
+                    .map(|(op, out)| (op.to_string(), out.script_pubkey.clone()))
+                    .collect();
+                let foreign_assets = ord
+                    .clone()
+                    .with_bounded_ancestry_assets()
+                    .resolve_assets_for_owned_utxos(&utxos, &scripts, self.source.network)
+                    .await
+                    .map_err(|_| "sale.classification_unavailable")?;
+                // Unconfirmed counterparty funding on exact authorizations must be plain BTC only.
+                if !foreign_assets.inscriptions.is_empty()
+                    || !foreign_assets.outpoint_runes.is_empty()
+                    || !foreign_assets.rare_sat_outpoints.is_empty()
+                    || !foreign_assets.protected_outpoints.is_empty()
+                {
+                    return Err("authorization.additional_assets_unsupported".into());
+                }
+                for (txid, tx) in evidence.transactions {
+                    unconfirmed_foreign_txs.insert(txid, tx);
+                }
+                unconfirmed_foreign_txids.extend(evidence.unconfirmed);
+                for (op, out) in evidence.roots {
+                    unconfirmed_foreign_roots.insert(op, out);
+                }
+            }
+        }
         Ok(ResolvedAuthorizationReview {
             capture: self,
             source,
+            unconfirmed_foreign_txs,
+            unconfirmed_foreign_txids,
+            unconfirmed_foreign_roots,
         })
     }
 }
@@ -280,7 +364,20 @@ impl ZincWallet {
             }
         }
         let mut roots = BTreeMap::new();
+        let mut unconfirmed_foreign_targets = BTreeMap::new();
+        let mut unconfirmed_foreign_entries = Vec::new();
         for index in &needed {
+            let entry = &request.entries[*index];
+            let entry_exact_with_parent_evidence = entry.parent_evidence.as_ref().filter(|_| {
+                self.authorization_input_indices(entry, &psbts[*index])
+                    .is_ok_and(|indices| {
+                        !indices.is_empty()
+                            && indices
+                                .iter()
+                                .all(|i| matches!(mode(entry, &psbts[*index], *i), Ok(0 | 1)))
+                    })
+            });
+            let mut has_foreign_for_evidence = false;
             let mut seen = BTreeSet::new();
             for (i, input) in psbts[*index].unsigned_tx.input.iter().enumerate() {
                 if !seen.insert(input.previous_output) {
@@ -290,16 +387,33 @@ impl ZincWallet {
                     .spend_utxo(i)
                     .map_err(|_| "authorization.missing_prevout")?
                     .clone();
-                if !txids.contains_key(&input.previous_output.txid)
-                    && roots
+                if !txids.contains_key(&input.previous_output.txid) {
+                    if entry_exact_with_parent_evidence.is_some()
+                        && !self.owns_output_script(&output.script_pubkey)
+                    {
+                        has_foreign_for_evidence = true;
+                        if unconfirmed_foreign_targets
+                            .insert(input.previous_output, output.clone())
+                            .is_some_and(|old| old != output)
+                        {
+                            return Err("authorization.parent_mismatch".into());
+                        }
+                    } else if roots
                         .insert(input.previous_output, output.clone())
                         .is_some_and(|old| old != output)
-                {
-                    return Err("authorization.parent_mismatch".into());
+                    {
+                        return Err("authorization.parent_mismatch".into());
+                    }
                 }
             }
+            if let Some(ev) = entry_exact_with_parent_evidence {
+                if !has_foreign_for_evidence {
+                    return Err("sale.prevout_unverified".into());
+                }
+                unconfirmed_foreign_entries.push((*index, ev.clone()));
+            }
         }
-        if roots.is_empty() || roots.len() > 32 {
+        if roots.is_empty() || roots.len() + unconfirmed_foreign_targets.len() > 32 {
             return Err("authorization.ancestry_limit".into());
         }
         let context = SaleContext {
@@ -334,6 +448,8 @@ impl ZincWallet {
             affected,
             psbts,
             ticket,
+            unconfirmed_foreign_targets,
+            unconfirmed_foreign_entries,
         })
     }
     pub fn apply_signature_authorization_review(
@@ -357,7 +473,13 @@ impl ZincWallet {
         &mut self,
         resolved: ResolvedAuthorizationReview,
     ) -> Result<SignatureAuthorizationBatchV1, String> {
-        let ResolvedAuthorizationReview { capture, source } = resolved;
+        let ResolvedAuthorizationReview {
+            capture,
+            source,
+            unconfirmed_foreign_txs,
+            unconfirmed_foreign_txids,
+            unconfirmed_foreign_roots,
+        } = resolved;
         let hash = request_hash(&capture.request)?;
         let key = format!("authorization:{hash}");
         if !current(self, &capture.source.context, source.observed_at)
@@ -444,6 +566,20 @@ impl ZincWallet {
         }
         for (outpoint, expected) in &capture.source.roots {
             if source.transactions.get(&outpoint.txid).is_none_or(|t| {
+                t.compute_txid() != outpoint.txid
+                    || t.output.get(outpoint.vout as usize) != Some(expected)
+            }) {
+                return Err("authorization.parent_mismatch".into());
+            }
+        }
+        if unconfirmed_foreign_roots
+            .values()
+            .any(|out| self.owns_output_script(&out.script_pubkey))
+        {
+            return Err("authorization.parent_mismatch".into());
+        }
+        for (outpoint, expected) in &capture.unconfirmed_foreign_targets {
+            if unconfirmed_foreign_txs.get(&outpoint.txid).is_none_or(|t| {
                 t.compute_txid() != outpoint.txid
                     || t.output.get(outpoint.vout as usize) != Some(expected)
             }) {
@@ -694,19 +830,19 @@ impl ZincWallet {
         for p in &mut psbts {
             for (i, input) in p.inputs.iter_mut().enumerate() {
                 let outpoint = p.unsigned_tx.input[i].previous_output;
-                if let Some(parent) =
-                    source
-                        .transactions
-                        .get(&outpoint.txid)
-                        .cloned()
-                        .or_else(|| {
-                            capture
-                                .source
-                                .psbts
-                                .iter()
-                                .find(|p| p.unsigned_tx.compute_txid() == outpoint.txid)
-                                .map(|p| p.unsigned_tx.clone())
-                        })
+                if let Some(parent) = source
+                    .transactions
+                    .get(&outpoint.txid)
+                    .cloned()
+                    .or_else(|| unconfirmed_foreign_txs.get(&outpoint.txid).cloned())
+                    .or_else(|| {
+                        capture
+                            .source
+                            .psbts
+                            .iter()
+                            .find(|p| p.unsigned_tx.compute_txid() == outpoint.txid)
+                            .map(|p| p.unsigned_tx.clone())
+                    })
                 {
                     input.non_witness_utxo = Some(parent);
                 }
@@ -760,13 +896,12 @@ impl ZincWallet {
                 ));
             }
             for input in &mut review.analysis.inputs {
+                let txid = input
+                    .txid
+                    .parse::<Txid>()
+                    .map_err(|_| "authorization.parent_mismatch")?;
                 input.confirmation = Some(
-                    if ancestors.contains(
-                        &input
-                            .txid
-                            .parse::<Txid>()
-                            .map_err(|_| "authorization.parent_mismatch")?,
-                    ) {
+                    if ancestors.contains(&txid) || unconfirmed_foreign_txids.contains(&txid) {
                         crate::review_facts::InputConfirmationStatus::Unconfirmed
                     } else {
                         crate::review_facts::InputConfirmationStatus::Confirmed
@@ -874,9 +1009,6 @@ impl ZincWallet {
         String,
     > {
         money(psbt.unsigned_tx.output.iter().map(|o| o.value.to_sat()))?;
-        if psbt.unsigned_tx.version.0 == 3 {
-            return Err("signing.authorization_transaction_version_unqualified".into());
-        }
         let indices = self.authorization_input_indices(entry, psbt)?;
         if indices.is_empty() {
             return Err("authorization.invalid_selection".into());
@@ -1144,6 +1276,11 @@ impl ZincWallet {
                 signing_address,
                 conditions,
             });
+        }
+        // V3 (TRUC) is qualified only for exact ALL/DEFAULT authorizations where
+        // every input and output is committed; partial (ACP) V3 stays refused.
+        if psbt.unsigned_tx.version.0 == 3 && partial {
+            return Err("signing.authorization_transaction_version_unqualified".into());
         }
         if !standard.is_empty() {
             self.selected_signing_inputs(&working, Some(&entry.options))?;

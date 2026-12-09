@@ -54,7 +54,13 @@ fn resolved(
         sources_sha256: sources("https://ord.test", "https://chain.test"),
         resolved_height: capture.source.context.height,
     };
-    ResolvedAuthorizationReview { capture, source }
+    ResolvedAuthorizationReview {
+        capture,
+        source,
+        unconfirmed_foreign_txs: BTreeMap::new(),
+        unconfirmed_foreign_txids: BTreeSet::new(),
+        unconfirmed_foreign_roots: BTreeMap::new(),
+    }
 }
 fn prepare(
     wallet: &mut ZincWallet,

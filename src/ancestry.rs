@@ -480,6 +480,24 @@ impl AncestryEvidence {
         ord_height: u32,
         supplied: &SuppliedParents,
     ) -> std::result::Result<Self, ResolveFailure> {
+        Self::resolve_with_exempt_required(
+            chain,
+            targets,
+            chain_height,
+            ord_height,
+            supplied,
+            &BTreeSet::new(),
+        )
+        .await
+    }
+    pub async fn resolve_with_exempt_required(
+        chain: &esplora_client::AsyncClient<SyncSleeper>,
+        targets: &BTreeMap<OutPoint, TxOut>,
+        chain_height: u32,
+        ord_height: u32,
+        supplied: &SuppliedParents,
+        exempt_required: &BTreeSet<Txid>,
+    ) -> std::result::Result<Self, ResolveFailure> {
         let mut origin = None;
         Self::resolve_inner(
             chain,
@@ -487,6 +505,7 @@ impl AncestryEvidence {
             chain_height,
             ord_height,
             supplied,
+            exempt_required,
             &mut origin,
         )
         .await
@@ -501,6 +520,7 @@ impl AncestryEvidence {
         chain_height: u32,
         ord_height: u32,
         supplied: &SuppliedParents,
+        exempt_required: &BTreeSet<Txid>,
         failure_origin: &mut Option<OutPoint>,
     ) -> Result<Self> {
         let mut evidence = Self {
@@ -676,7 +696,7 @@ impl AncestryEvidence {
         if supplied
             .required
             .iter()
-            .any(|id| !evidence.transactions.contains_key(id))
+            .any(|id| !evidence.transactions.contains_key(id) && !exempt_required.contains(id))
         {
             return Err(inconsistent());
         }

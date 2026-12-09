@@ -437,11 +437,12 @@ impl ZincWallet {
         Ok(analysis)
     }
 
-    fn authorize_psbt_for_signing(
+    fn authorize_psbt_for_signing_with_batch_outputs(
         &self,
         psbt: &Psbt,
         inputs_to_sign: Option<&[usize]>,
         allow_validated_rune_default_transfer: bool,
+        extra_clean_wallet_outputs: &std::collections::BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>,
     ) -> Result<(), String> {
         let selected = |index: usize| inputs_to_sign.is_none_or(|indices| indices.contains(&index));
         let mut wallet_outpoints = std::collections::HashSet::new();
@@ -464,7 +465,7 @@ impl ZincWallet {
                     && (wallet_outpoints.contains(&input.previous_output)
                         || self.owns_psbt_prevout(psbt, *index))
             })
-            .map(|(_, input)| input.previous_output)
+            .map(|(index, input)| (index, input.previous_output))
             .collect();
 
         if !selected_wallet_outpoints.is_empty() {
@@ -474,10 +475,13 @@ impl ZincWallet {
                         .to_string(),
                 );
             }
-            if let Some(outpoint) = selected_wallet_outpoints
-                .iter()
-                .find(|outpoint| !self.signing_input_is_classified(outpoint))
-            {
+            if let Some((_, outpoint)) = selected_wallet_outpoints.iter().find(|(index, outpoint)| {
+                !self.signing_input_is_classified(outpoint)
+                    && psbt
+                        .spend_utxo(*index)
+                        .ok()
+                        .is_none_or(|prev| extra_clean_wallet_outputs.get(outpoint) != Some(prev))
+            }) {
                 return Err(format!(
                     "Security Violation: Wallet input {outpoint} was not classified by the current Ord snapshot"
                 ));
@@ -705,6 +709,21 @@ impl ZincWallet {
         options: Option<&SignOptions>,
         allow_validated_rune_default_transfer: bool,
     ) -> Result<(Psbt, Psbt, Vec<usize>), String> {
+        self.prepare_selected_psbt_with_batch_outputs(
+            psbt_base64,
+            options,
+            allow_validated_rune_default_transfer,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    pub(crate) fn prepare_selected_psbt_with_batch_outputs(
+        &self,
+        psbt_base64: &str,
+        options: Option<&SignOptions>,
+        allow_validated_rune_default_transfer: bool,
+        extra_clean_wallet_outputs: &std::collections::BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>,
+    ) -> Result<(Psbt, Psbt, Vec<usize>), String> {
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(psbt_base64)
@@ -767,10 +786,11 @@ impl ZincWallet {
             }
         }
         self.audit_rare_sat_flow(&psbt)?;
-        self.authorize_psbt_for_signing(
+        self.authorize_psbt_for_signing_with_batch_outputs(
             &psbt,
             Some(&indices),
             allow_validated_rune_default_transfer,
+            extra_clean_wallet_outputs,
         )?;
         let enriched = self.enrich_psbt_key_origins(&Self::encode_psbt_base64(&psbt))?;
         let enriched = base64::engine::general_purpose::STANDARD
@@ -920,13 +940,29 @@ impl ZincWallet {
         options: Option<SignOptions>,
         allow_validated_rune_default_transfer: bool,
     ) -> Result<String, String> {
+        self.sign_psbt_with_policy_and_batch_outputs(
+            psbt_base64,
+            options,
+            allow_validated_rune_default_transfer,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    fn sign_psbt_with_policy_and_batch_outputs(
+        &mut self,
+        psbt_base64: &str,
+        options: Option<SignOptions>,
+        allow_validated_rune_default_transfer: bool,
+        extra_clean_wallet_outputs: &std::collections::BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>,
+    ) -> Result<String, String> {
         let (true, Some(layout)) = (self.signer.is_seed(), self.signing_layout) else {
             return Err(ZincError::CapabilityMissing.to_string());
         };
-        let (original, mut psbt, indices) = self.prepare_selected_psbt(
+        let (original, mut psbt, indices) = self.prepare_selected_psbt_with_batch_outputs(
             psbt_base64,
             options.as_ref(),
             allow_validated_rune_default_transfer,
+            extra_clean_wallet_outputs,
         )?;
         self.sign_selected_with_temporary_signers(
             &self.vault_wallet,
@@ -1007,6 +1043,7 @@ impl ZincWallet {
         if self.is_syncing {
             return Err("Wallet busy preparing signing review".into());
         }
+        let plain_batch_outputs = self.plain_batch_wallet_outputs(request, external);
         for (index, entry) in request.entries.iter().enumerate() {
             if self.signature_authorization_plan(request, index)?.is_some() || entry.sale.is_some()
             {
@@ -1017,8 +1054,12 @@ impl ZincWallet {
                 self.require_generic_review_if_foreign(entry)?;
             }
             let options = entry.effective_options()?;
-            let (_, psbt, indices) =
-                self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
+            let (_, psbt, indices) = self.prepare_selected_psbt_with_batch_outputs(
+                &entry.psbt,
+                Some(&options),
+                false,
+                &plain_batch_outputs,
+            )?;
             let script_paths = self.batch_script_path_keys(&psbt, &indices, external)?;
             entry.verify_prepared_operations_with_script_paths(
                 &psbt,
@@ -1066,6 +1107,7 @@ impl ZincWallet {
             .as_ref()
             .map(|r| self.sale_signing_plan(r))
             .transpose()?;
+        let plain_batch_outputs = self.plain_batch_wallet_outputs(request, external);
         let mut entries = Vec::with_capacity(request.entries.len());
         for (position, entry) in request.entries.iter().enumerate() {
             if let Some(plan) = self.signature_authorization_plan(request, position)? {
@@ -1083,8 +1125,12 @@ impl ZincWallet {
                 continue;
             }
             let options = entry.effective_options()?;
-            let (_, psbt, indices) =
-                self.prepare_selected_psbt(&entry.psbt, Some(&options), false)?;
+            let (_, psbt, indices) = self.prepare_selected_psbt_with_batch_outputs(
+                &entry.psbt,
+                Some(&options),
+                false,
+                &plain_batch_outputs,
+            )?;
             let script_paths = self.batch_script_path_inputs(&psbt, &indices, external)?;
             let mut operations = Vec::with_capacity(indices.len());
             for index in indices {
@@ -1290,6 +1336,179 @@ impl ZincWallet {
             .collect())
     }
 
+    /// True when `outpoint` is a confirmed, currently unspent, classified wallet
+    /// coin carrying zero inscriptions, runes, or rare sats and matching `script`.
+    pub(crate) fn is_confirmed_clean_wallet_coin(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+        script: &bitcoin::ScriptBuf,
+    ) -> bool {
+        if !self.asset_state_is_current()
+            || !self.owns_output_script(script)
+            || !self.classified_outpoints.contains(outpoint)
+            || self.inscribed_utxos.contains(outpoint)
+            || self.rare_sat_outpoints.contains_key(outpoint)
+            || self.outpoint_runes.contains_key(outpoint)
+        {
+            return false;
+        }
+        std::iter::once(&self.vault_wallet)
+            .chain(self.payment_wallet.iter())
+            .flat_map(|wallet| self.current_unspent(wallet))
+            .any(|utxo| {
+                utxo.outpoint == *outpoint
+                    && utxo.chain_position.is_confirmed()
+                    && utxo.txout.script_pubkey == *script
+            })
+    }
+
+    /// True when `tx` is a software-seed plain wallet coin-prep transaction whose
+    /// every input is a confirmed, unspent, classified, asset-free wallet coin,
+    /// with no Runestone and valid value conservation.
+    pub(crate) fn is_verified_plain_wallet_parent(&self, tx: &bitcoin::Transaction) -> bool {
+        if !self.signer.is_seed()
+            || !self.asset_state_is_current()
+            || tx.is_coinbase()
+            || tx.input.is_empty()
+            || tx.output.is_empty()
+            || ordinals::Runestone::decipher(tx).is_some()
+        {
+            return false;
+        }
+        let unspent: std::collections::HashMap<_, _> = std::iter::once(&self.vault_wallet)
+            .chain(self.payment_wallet.iter())
+            .flat_map(|wallet| self.current_unspent(wallet))
+            .filter(|utxo| utxo.chain_position.is_confirmed())
+            .map(|utxo| (utxo.outpoint, utxo.txout))
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut input_total = 0u64;
+        for input in &tx.input {
+            let op = input.previous_output;
+            if !seen.insert(op) {
+                return false;
+            }
+            let Some(prev) = unspent.get(&op) else {
+                return false;
+            };
+            if !self.owns_output_script(&prev.script_pubkey)
+                || !self.classified_outpoints.contains(&op)
+                || self.inscribed_utxos.contains(&op)
+                || self.rare_sat_outpoints.contains_key(&op)
+                || self.outpoint_runes.contains_key(&op)
+            {
+                return false;
+            }
+            let Some(sum) = input_total.checked_add(prev.value.to_sat()) else {
+                return false;
+            };
+            input_total = sum;
+        }
+        let Some(output_total) = tx
+            .output
+            .iter()
+            .try_fold(0u64, |sum, o| sum.checked_add(o.value.to_sat()))
+        else {
+            return false;
+        };
+        output_total <= input_total
+    }
+
+    /// Collect verified plain wallet parent txids and wallet outputs referenced
+    /// by unconfirmed wallet-owned inputs of `psbt`.
+    pub(crate) fn collect_plain_wallet_parent_outputs(
+        &self,
+        psbt: &Psbt,
+        parent_evidence: Option<&crate::psbt_batch::ParentEvidenceV1>,
+    ) -> (
+        std::collections::BTreeSet<bitcoin::Txid>,
+        std::collections::BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>,
+    ) {
+        let mut txids = std::collections::BTreeSet::new();
+        let mut outputs = std::collections::BTreeMap::new();
+        if !self.signer.is_seed() || !self.asset_state_is_current() {
+            return (txids, outputs);
+        }
+        let mut candidates = std::collections::BTreeMap::new();
+        for (input, txin) in psbt.inputs.iter().zip(&psbt.unsigned_tx.input) {
+            if let Some(parent) = &input.non_witness_utxo {
+                let id = parent.compute_txid();
+                if id == txin.previous_output.txid {
+                    candidates.insert(id, parent.clone());
+                }
+            }
+        }
+        if let Some(ev) = parent_evidence {
+            for item in &ev.transactions {
+                if let (Ok(id), Ok(raw)) = (
+                    item.txid.parse::<bitcoin::Txid>(),
+                    hex::decode(&item.raw_tx_hex),
+                ) {
+                    if let Ok(tx) = bitcoin::consensus::deserialize::<bitcoin::Transaction>(&raw) {
+                        if tx.compute_txid() == id {
+                            candidates.entry(id).or_insert(tx);
+                        }
+                    }
+                }
+            }
+        }
+        for (index, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+            let Ok(prevout) = psbt.spend_utxo(index) else {
+                continue;
+            };
+            let op = txin.previous_output;
+            if !self.owns_output_script(&prevout.script_pubkey)
+                || self.signing_input_is_classified(&op)
+            {
+                continue;
+            }
+            if let Some(parent) = candidates.get(&op.txid) {
+                if parent.output.get(op.vout as usize) == Some(prevout)
+                    && self.is_verified_plain_wallet_parent(parent)
+                {
+                    txids.insert(op.txid);
+                    outputs.insert(op, prevout.clone());
+                }
+            }
+        }
+        (txids, outputs)
+    }
+
+    /// Wallet-owned outputs created by plain confirmed-coin-prep entries in
+    /// this exact batch (software seed signer only).
+    pub(crate) fn plain_batch_wallet_outputs(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        external: bool,
+    ) -> std::collections::BTreeMap<bitcoin::OutPoint, bitcoin::TxOut> {
+        use base64::Engine;
+        let mut outputs = std::collections::BTreeMap::new();
+        if external || !self.signer.is_seed() || !self.asset_state_is_current() {
+            return outputs;
+        }
+        for entry in &request.entries {
+            if entry.purchase.is_some() || entry.sale.is_some() || entry.parent_evidence.is_some() {
+                continue;
+            }
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&entry.psbt) else {
+                continue;
+            };
+            let Ok(psbt) = Psbt::deserialize(&bytes) else {
+                continue;
+            };
+            if !self.is_verified_plain_wallet_parent(&psbt.unsigned_tx) {
+                continue;
+            }
+            let txid = psbt.unsigned_tx.compute_txid();
+            for (vout, output) in psbt.unsigned_tx.output.iter().enumerate() {
+                if self.owns_output_script(&output.script_pubkey) {
+                    outputs.insert(bitcoin::OutPoint::new(txid, vout as u32), output.clone());
+                }
+            }
+        }
+        outputs
+    }
+
     /// A commit this batch may vouch for: every input is a classified,
     /// currently unspent wallet coin that carries no inscription, rune or rare
     /// sat, and the transaction has no runestone. Its outputs therefore hold
@@ -1428,6 +1647,7 @@ impl ZincWallet {
             .map(|r| self.sign_sale_batch(r))
             .transpose()?
             .unwrap_or_default();
+        let plain_batch_outputs = self.plain_batch_wallet_outputs(request, false);
         let mut results = Vec::with_capacity(request.entries.len());
         for (position, entry) in request.entries.iter().enumerate() {
             if let Some(prepared) = self.signature_authorization_prepared(request, position)? {
@@ -1444,7 +1664,12 @@ impl ZincWallet {
                 );
                 continue;
             }
-            let psbt = self.sign_psbt(&entry.psbt, Some(entry.effective_options()?))?;
+            let psbt = self.sign_psbt_with_policy_and_batch_outputs(
+                &entry.psbt,
+                Some(entry.effective_options()?),
+                false,
+                &plain_batch_outputs,
+            )?;
             results.push(crate::psbt_batch::SignedPsbtEntryV1 {
                 id: entry.id.clone(),
                 psbt,
