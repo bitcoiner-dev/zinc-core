@@ -17,6 +17,9 @@ All notable changes to this project will be documented in this file.
   sats is refused with this code, from `batchRevealEntryIds` and batch
   planning alike, instead of a generic refusal of the reveal. Without current
   asset state the reveal is still left to backend review.
+  A coin ordinals has not classified yet, such as unconfirmed change, is held
+  as protected without being known to hold anything, so it never names this
+  cause.
 
 ## [0.14.0] - 2026-12-08
 

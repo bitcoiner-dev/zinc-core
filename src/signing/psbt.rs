@@ -1543,11 +1543,14 @@ impl ZincWallet {
     /// True when some input of `psbt` is a current wallet coin known to hold an
     /// inscription, runes or rare sats. A commit spending one cannot be a
     /// plain commit, and its reveal would carry the asset onto the new
-    /// inscription.
+    /// inscription. A coin ordinals has not classified yet, such as an
+    /// unconfirmed one, is held as protected without being known to hold
+    /// anything, so it never names this cause.
     fn batch_commit_spends_protected_asset(&self, psbt: &Psbt) -> bool {
         psbt.unsigned_tx.input.iter().any(|input| {
             let outpoint = input.previous_output;
-            self.inscribed_utxos.contains(&outpoint)
+            (self.classified_outpoints.contains(&outpoint)
+                && self.inscribed_utxos.contains(&outpoint))
                 || self.rare_sat_outpoints.contains_key(&outpoint)
                 || self.outpoint_runes.contains_key(&outpoint)
         })

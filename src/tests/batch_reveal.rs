@@ -608,3 +608,20 @@ fn a_commit_funded_by_a_protected_coin_blocks_with_a_closed_code() {
     let batch = commit_and_reveal(&commit, &reveal);
     assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
 }
+
+#[test]
+fn a_commit_funded_by_an_unclassified_coin_is_not_named_protected() {
+    // Sync holds a coin ordinals has not classified yet (an unconfirmed one)
+    // as protected without knowing what it carries. Its reveal stays a
+    // generic refusal instead of claiming the coin holds assets.
+    let Case {
+        mut wallet,
+        commit,
+        reveal,
+    } = case();
+    let funding = commit.unsigned_tx.input[0].previous_output;
+    wallet.classified_outpoints.remove(&funding);
+    wallet.inscribed_utxos.insert(funding);
+    let batch = commit_and_reveal(&commit, &reveal);
+    assert_eq!(wallet.batch_reveal_entry_ids(&batch).unwrap().len(), 0);
+}
