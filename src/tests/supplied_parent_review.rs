@@ -2035,7 +2035,7 @@ async fn run_unconfirmed_rune_case(case: &str) {
         _ => "2000",
     };
     let delivery = analysis.unconfirmed_delivery.as_ref().unwrap();
-    assert!(delivery.inscription_ids.is_empty());
+    assert_eq!(delivery.inscription_ids, Vec::<String>::new());
     assert!(delivery.incomplete_output_classification);
     assert_eq!(
         delivery.runes,

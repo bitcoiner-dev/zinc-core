@@ -712,18 +712,17 @@ impl ZincWallet {
                         uncertain.insert(id);
                     }
                     match ordinals::Runestone::decipher(&parent.unsigned_tx) {
-                        None => {}
                         Some(ordinals::Artifact::Cenotaph(_)) => {
                             return Err("authorization.asset_flow_unverified".into());
                         }
-                        Some(ordinals::Artifact::Runestone(rs)) => {
+                        Some(ordinals::Artifact::Runestone(rs))
                             if rs.etching.is_some()
                                 || rs.mint.is_some()
-                                || rs.edicts.len() > crate::ancestry::MAX_ANCESTOR_RUNE_EDICTS
-                            {
-                                return Err("authorization.asset_flow_unverified".into());
-                            }
+                                || rs.edicts.len() > crate::ancestry::MAX_ANCESTOR_RUNE_EDICTS =>
+                        {
+                            return Err("authorization.asset_flow_unverified".into());
                         }
+                        None | Some(ordinals::Artifact::Runestone(_)) => {}
                     }
                     let analysis = self.authorization_analysis(parent, &known, &known_runes)?;
                     require_authorization_asset_flow(&analysis)?;
@@ -1328,21 +1327,20 @@ impl ZincWallet {
             return Err("authorization.asset_creation_unqualified".into());
         }
         match ordinals::Runestone::decipher(&working.unsigned_tx) {
-            None => {}
             Some(_) if partial => {
                 return Err("authorization.asset_creation_unqualified".into());
             }
             Some(ordinals::Artifact::Cenotaph(_)) => {
                 return Err("authorization.asset_flow_unverified".into());
             }
-            Some(ordinals::Artifact::Runestone(rs)) => {
+            Some(ordinals::Artifact::Runestone(rs))
                 if rs.etching.is_some()
                     || rs.mint.is_some()
-                    || rs.edicts.len() > crate::ancestry::MAX_ANCESTOR_RUNE_EDICTS
-                {
-                    return Err("authorization.asset_creation_unqualified".into());
-                }
+                    || rs.edicts.len() > crate::ancestry::MAX_ANCESTOR_RUNE_EDICTS =>
+            {
+                return Err("authorization.asset_creation_unqualified".into());
             }
+            None | Some(ordinals::Artifact::Runestone(_)) => {}
         }
 
         if partial {

@@ -967,9 +967,9 @@ impl AncestryEvidence {
                                 std::cmp::Ordering::Equal => {
                                     if edict.amount == 0 {
                                         let count = non_op_return.len() as u128;
-                                        if count > 0 {
-                                            let share = *balance / count;
-                                            let rem = (*balance % count) as usize;
+                                        if let Some(share) = balance.checked_div(count) {
+                                            let rem =
+                                                balance.checked_rem(count).unwrap_or(0) as usize;
                                             for (pos, &vout) in non_op_return.iter().enumerate() {
                                                 let allocation = share + u128::from(pos < rem);
                                                 allocate(vout, edict.id, allocation)?;

@@ -126,10 +126,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         if payload.len() <= 125 {
             frame.push(0x80 | (payload.len() as u8));
         } else if let Ok(len) = u16::try_from(payload.len()) {
-            frame.push(0x80 | 126);
+            frame.push(0x80 | 0x7e);
             frame.extend_from_slice(&len.to_be_bytes());
         } else {
-            frame.push(0x80 | 127);
+            frame.push(0x80 | 0x7f);
             frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
         }
         frame.extend_from_slice(&mask);
