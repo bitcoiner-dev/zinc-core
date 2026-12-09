@@ -1375,10 +1375,47 @@ fn offer_package_with_recovery(
     counter: bool,
     custom_recovery: Option<&str>,
 ) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    offer_package_funded_by(
+        setup(AddressScheme::Unified),
+        counter,
+        custom_recovery,
+        FundingLink::Unsigned,
+    )
+}
+/// Which form of the funding transaction its children spend.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FundingLink {
+    /// The unsigned transaction, scriptSigs empty.
+    Unsigned,
+    /// The transaction as broadcast: each nested `SegWit` input's scriptSig
+    /// pushes its redeem script.
+    Broadcast,
+}
+/// The funding transaction as `link` names it: for `Broadcast`, each input
+/// with a declared redeem script gets the scriptSig the wallet will sign.
+fn funding_tx(funding: &Psbt, link: FundingLink) -> Transaction {
+    let mut tx = funding.unsigned_tx.clone();
+    if link == FundingLink::Broadcast {
+        for (txin, input) in tx.input.iter_mut().zip(&funding.inputs) {
+            if let Some(redeem) = &input.redeem_script {
+                let push = bitcoin::script::PushBytesBuf::try_from(redeem.to_bytes()).unwrap();
+                txin.script_sig = bitcoin::script::Builder::new()
+                    .push_slice(push)
+                    .into_script();
+            }
+        }
+    }
+    tx
+}
+fn offer_package_funded_by(
+    (mut wallet, p, foreign): (ZincWallet, Psbt, Transaction),
+    counter: bool,
+    custom_recovery: Option<&str>,
+    link: FundingLink,
+) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
     use crate::generic_offer::OfferDeclarationV1;
     use crate::sale_package::PackageDeclarationV1;
     use bdk_wallet::miniscript::{Miniscript, Tap};
-    let (mut wallet, p, foreign) = setup(AddressScheme::Unified);
     ready_utxos(&mut wallet);
     let keys: Vec<_> = (0..3)
         .map(|i| XOnlyPublicKey::from_str(&wallet.get_taproot_public_key(i).unwrap()).unwrap())
@@ -1418,7 +1455,8 @@ fn offer_package_with_recovery(
     })
     .unwrap();
     funding.inputs[0] = p.inputs[1].clone();
-    let outpoint = OutPoint::new(funding.unsigned_tx.compute_txid(), 0);
+    let funding_tx = funding_tx(&funding, link);
+    let outpoint = OutPoint::new(funding_tx.compute_txid(), 0);
     let mut acceptance = Psbt::from_unsigned_tx(Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -1465,8 +1503,8 @@ fn offer_package_with_recovery(
     })
     .unwrap();
     for (tx, k) in [(&mut acceptance, 1), (&mut recovery, 0)] {
-        tx.inputs[k].non_witness_utxo = Some(funding.unsigned_tx.clone());
-        tx.inputs[k].witness_utxo = Some(funding.unsigned_tx.output[0].clone());
+        tx.inputs[k].non_witness_utxo = Some(funding_tx.clone());
+        tx.inputs[k].witness_utxo = Some(funding_tx.output[0].clone());
         tx.inputs[k].tap_internal_key = Some(keys[0]);
         tx.inputs[k].tap_merkle_root = tree.merkle_root();
         for script in [&accept_script, &recovery_script] {
@@ -3494,4 +3532,97 @@ fn conditional_recovery_rejects_unclassified_assets_devices_and_stale_approvals(
     request.entries[2].caption =
         Some("Different caption is still a different approved request".into());
     assert!(wallet.preflight_psbt_batch_plan(&request).is_err());
+}
+fn dual_offer_package(
+    payment_type: crate::builder::PaymentAddressType,
+    link: FundingLink,
+) -> (ZincWallet, PsbtBatchRequestV1, Vec<Inscription>) {
+    offer_package_funded_by(
+        crate::tests::scoped_signing::setup_versioned(
+            AddressScheme::Dual,
+            payment_type,
+            bitcoin::transaction::Version::TWO,
+            1_000,
+        ),
+        false,
+        None,
+        link,
+    )
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn offer_funded_from_native_segwit_links_by_its_final_txid_and_signs() {
+    // A native SegWit input leaves the scriptSig empty, so the txid the
+    // funding confirms under is its unsigned one.
+    let (mut wallet, mut req, assets) = dual_offer_package(
+        crate::builder::PaymentAddressType::NativeSegwit,
+        FundingLink::Unsigned,
+    );
+    let funding = decode(&req.entries[0].psbt);
+    assert!(funding.inputs[0]
+        .witness_utxo
+        .as_ref()
+        .unwrap()
+        .script_pubkey
+        .is_p2wpkh());
+    let review = authorize(&mut wallet, &mut req, assets);
+    assert_eq!(review.entries[0].action.cardinal_contribution_sats, 1000);
+    assert_eq!(review.entries[1].action.cardinal_contribution_sats, 11_000);
+    let results = wallet.sign_psbt_batch(&req).unwrap();
+    assert_eq!(results.len(), 3);
+    for (i, result) in results.iter().enumerate().skip(1) {
+        for op in req.entries[i]
+            .sale
+            .as_ref()
+            .unwrap()
+            .script_operations
+            .as_ref()
+            .unwrap()
+        {
+            independent_verify(&decode(&result.psbt), op);
+        }
+    }
+}
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn offer_funded_from_nested_segwit_is_refused_whichever_txid_it_cites() {
+    use crate::builder::PaymentAddressType;
+    // The unsigned txid of a nested SegWit funding never confirms: the
+    // package graph refuses it as a parent whose txid signing will change.
+    let (mut wallet, req, _) =
+        dual_offer_package(PaymentAddressType::NestedSegwit, FundingLink::Unsigned);
+    assert!(decode(&req.entries[0].psbt).inputs[0]
+        .witness_utxo
+        .as_ref()
+        .unwrap()
+        .script_pubkey
+        .is_p2sh());
+    assert_eq!(
+        wallet.capture_sale_review(&req).err().as_deref(),
+        Some("sale.unstable_parent_txid")
+    );
+    // The broadcast txid is the one that confirms, but sale packages link
+    // entries by unsigned txid, so the acceptance and refund are not
+    // children of the funding and their declared parent is refused.
+    let (mut wallet, mut req, _) =
+        dual_offer_package(PaymentAddressType::NestedSegwit, FundingLink::Broadcast);
+    assert_eq!(
+        wallet.capture_sale_review(&req).err().as_deref(),
+        Some("sale.invalid_ancestry")
+    );
+    // Nor can they be declared as unrelated to it.
+    for e in req.entries.iter_mut().skip(1) {
+        e.sale
+            .as_mut()
+            .unwrap()
+            .package
+            .as_mut()
+            .unwrap()
+            .parents
+            .clear();
+    }
+    assert_eq!(
+        wallet.capture_sale_review(&req).err().as_deref(),
+        Some("package.disconnected_graph")
+    );
 }

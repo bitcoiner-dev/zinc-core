@@ -219,8 +219,11 @@ pub(crate) fn validate(
         let mut verified_payment = None;
         match action {
             "fund-offer" => {
+                // The funding must be named by the txid it will confirm
+                // under, which for a nested SegWit input is not the unsigned
+                // one. For taproot and native SegWit inputs the two agree.
                 if !sale.inscription_ids.is_empty()
-                    || prepared[i].psbt.unsigned_tx.compute_txid() != funding.txid
+                    || wallet.batch_final_txid(&prepared[i].psbt) != Some(funding.txid)
                     || prepared[i]
                         .psbt
                         .unsigned_tx

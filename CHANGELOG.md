@@ -28,6 +28,12 @@ All notable changes to this project will be documented in this file.
   unsigned txid, which can never confirm, was vouched for. The redeem script
   comes from the wallet's own descriptor; a declared one that disagrees, a
   legacy input or a foreign P2SH input leaves the entry unlinked.
+- A `fund-offer` entry's funding outpoint must now name the txid the funding
+  transaction will have once the wallet signs it, not its unsigned txid. For
+  taproot and native SegWit funding the two are the same and nothing changes.
+  Offers funded by a nested SegWit coin are still refused: sale packages link
+  entries by unsigned txid and refuse a parent whose txid signing changes
+  (`sale.unstable_parent_txid`), so such an offer never reaches this check.
 
 ## [0.14.0] - 2026-12-08
 
