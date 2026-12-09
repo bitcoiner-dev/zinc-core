@@ -702,7 +702,10 @@ fn a_reveal_of_a_nested_commit_by_its_unsigned_txid_is_not_vouched_for() {
         reveal.unsigned_tx.input[0].previous_output
     );
     let batch = commit_and_reveal(&commit, &stale);
-    assert!(wallet.batch_reveal_entry_ids(&batch).unwrap().is_empty());
+    assert_eq!(
+        wallet.batch_reveal_entry_ids(&batch).unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -717,5 +720,8 @@ fn a_nested_commit_whose_redeem_script_disagrees_is_not_vouched_for() {
         &bitcoin::WPubkeyHash::from_byte_array([0; 20]),
     ));
     let batch = commit_and_reveal(&commit, &reveal);
-    assert!(wallet.batch_reveal_entry_ids(&batch).unwrap().is_empty());
+    assert_eq!(
+        wallet.batch_reveal_entry_ids(&batch).unwrap(),
+        Vec::<String>::new()
+    );
 }

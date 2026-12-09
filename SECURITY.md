@@ -2,16 +2,14 @@
 
 ## Supported Versions
 
-Security fixes are provided for the current release line (`0.14.x`, and `0.13.x`
-until `0.14.0` is published). Earlier pre-release lines are unsupported because
-the project intentionally removes obsolete security-sensitive APIs rather than
-maintaining compatibility shims.
+Security fixes are provided for the current release line (`0.15.x`). Earlier
+pre-release lines are unsupported because the project intentionally removes
+obsolete security-sensitive APIs rather than maintaining compatibility shims.
 
 | Version | Supported |
 |---|---|
-| `0.14.x` | Yes (upcoming) |
-| `0.13.x` | Yes |
-| `<= 0.12.x` | No |
+| `0.15.x` | Yes |
+| `<= 0.14.x` | No |
 
 ## Reporting a Vulnerability
 

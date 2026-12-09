@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-09
+
+### Breaking
+- `ReviewBlockedCodeV1` gains the variant `CommitSpendsProtectedAsset`. The
+  enum is exhaustive, so a downstream `match` on it needs the new arm.
+
 ### Generic signing interoperability
 - Plan an approved inscription-reveal input as its own operation kind,
   `p2tr-inscription-reveal`, instead of `p2tr-script-path`. Hosts can accept a
@@ -34,6 +40,10 @@ All notable changes to this project will be documented in this file.
   Offers funded by a nested SegWit coin are still refused: sale packages link
   entries by unsigned txid and refuse a parent whose txid signing changes
   (`sale.unstable_parent_txid`), so such an offer never reaches this check.
+
+### Maintenance
+- Move the lockfile to serde, serde_core and serde_derive 1.0.230; 1.0.229
+  was yanked.
 
 ## [0.14.0] - 2026-12-08
 
