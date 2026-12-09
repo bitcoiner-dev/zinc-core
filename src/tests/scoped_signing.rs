@@ -61,16 +61,16 @@ pub(crate) fn setup_versioned(
         .payment_wallet
         .as_mut()
         .unwrap_or(&mut wallet.vault_wallet);
-    let script = branch
-        .reveal_next_address(KeychainKind::External)
-        .address
-        .script_pubkey();
+    // The builder has already revealed the first address, so this coin's
+    // index is not necessarily 0.
+    let revealed = branch.reveal_next_address(KeychainKind::External);
+    let script = revealed.address.script_pubkey();
     let redeem_script = (scheme == AddressScheme::Dual
         && payment_type == PaymentAddressType::NestedSegwit)
         .then(|| {
             branch
                 .public_descriptor(KeychainKind::External)
-                .at_derivation_index(0)
+                .at_derivation_index(revealed.index)
                 .unwrap()
                 .derived_descriptor(&Secp256k1::new())
                 .unwrap()
@@ -125,6 +125,12 @@ pub(crate) fn setup_versioned(
     for (input, previous) in psbt.inputs.iter_mut().zip([&foreign, &first, &second]) {
         input.witness_utxo = Some(previous.output[0].clone());
         input.non_witness_utxo = Some(previous.clone());
+    }
+    if let Some(redeem) = &redeem_script {
+        assert_eq!(
+            redeem.to_p2sh(),
+            psbt.inputs[1].witness_utxo.as_ref().unwrap().script_pubkey
+        );
     }
     psbt.inputs[1].redeem_script.clone_from(&redeem_script);
     psbt.inputs[2].redeem_script = redeem_script;
@@ -646,5 +652,37 @@ fn core_signing_plan_resolves_keys_paths_and_revokes_stale_or_changed_reviews() 
         );
         wallet.asset_data_generation += 1;
         assert!(wallet.sign_psbt_batch(&request).is_err());
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_declared_redeem_script_is_replaced_by_the_wallets_own_before_signing() {
+    // A site may declare any redeem script. Core re-derives the input from
+    // the coin's own script and signs for that, never for the declared one.
+    let (mut wallet, original, _) = setup_versioned(
+        AddressScheme::Dual,
+        PaymentAddressType::NestedSegwit,
+        bitcoin::transaction::Version::TWO,
+        1000,
+    );
+    ready_utxos(&mut wallet);
+    let coin = original.spend_utxo(1).unwrap().script_pubkey.clone();
+    let own = wallet.own_nested_redeem_script(&coin).unwrap();
+    assert_eq!(original.inputs[1].redeem_script.as_ref(), Some(&own));
+    let foreign = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20]));
+    for declared in [Some(foreign), None] {
+        let mut psbt = original.clone();
+        psbt.inputs[1].redeem_script = declared.clone();
+        psbt.inputs[2].redeem_script = declared;
+        let options = crate::builder::SignOptions {
+            sign_inputs: Some(vec![1]),
+            sighash: None,
+            finalize: false,
+            signing_addresses: None,
+        };
+        let signed = decode(&wallet.sign_psbt(&encode(&psbt), Some(options)).unwrap());
+        assert_eq!(signed.inputs[1].redeem_script.as_ref(), Some(&own));
+        verify_selected(&signed, 1);
     }
 }

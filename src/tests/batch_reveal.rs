@@ -144,13 +144,7 @@ pub(crate) fn case_for(scheme: AddressScheme, payment: PaymentAddressType) -> Ca
     let key = wallet_key(&wallet);
     let leaf = envelope(key);
     let (commit_spk, control) = taptree(key, &leaf);
-    let mut commit = commit_psbt(&fixture, commit_spk);
-    // The shared fixture's nested input declares a redeem script that does
-    // not hash to its coin; a real builder declares the wallet's own.
-    if commit.inputs[0].redeem_script.is_some() {
-        let coin = commit.spend_utxo(0).unwrap().script_pubkey.clone();
-        commit.inputs[0].redeem_script = wallet.own_nested_redeem_script(&coin);
-    }
+    let commit = commit_psbt(&fixture, commit_spk);
     let destination = wallet.peek_taproot_address(0).script_pubkey();
     let reveal = reveal_psbt(&signed_shape(&commit), key, &leaf, control, destination);
     Case {
