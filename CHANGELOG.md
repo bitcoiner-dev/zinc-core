@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-10
+
 ### Ordinal Shield
 - New inscriptions are now read from decoded script instructions with the
   envelope rules of `ord`, in the new private module `ordinals::envelope`.

@@ -60,7 +60,7 @@ flowchart LR
 
 ```toml
 [dependencies]
-zinc-core = "0.15.1"
+zinc-core = "0.15.2"
 ```
 
 ### Cargo Features
@@ -79,7 +79,7 @@ derivation, PSBT construction, Ordinal Shield, Runestone simulation, and signing
 
 ```toml
 [dependencies]
-zinc-core = { version = "0.15.1", default-features = false }
+zinc-core = { version = "0.15.2", default-features = false }
 ```
 
 Core uses published BDK crates plus the explicitly named `zinc-esplora-client`

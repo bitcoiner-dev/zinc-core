@@ -3309,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "zinc-core"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3348,7 +3348,7 @@ dependencies = [
 
 [[package]]
 name = "zinc-core-wasm"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "base64 0.22.1",
  "bdk_wallet",
