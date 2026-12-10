@@ -415,4 +415,117 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(found[0].1.len() <= length * 4 / 3 + 4);
     }
+
+    /// A reveal like the inscription builder's: input 0 is the wallet's
+    /// inscribed 546-sat coin, input 1 reveals `leaf`, one 546-sat output.
+    fn reveal_onto_inscribed_coin(
+        leaf: Vec<u8>,
+        outputs: &[u64],
+    ) -> zinc_core::ordinals::shield::AnalysisResult {
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let p2tr = bitcoin::ScriptBuf::from_hex(&format!("5120{key}")).unwrap();
+        let control = bitcoin::taproot::ControlBlock::decode(
+            &<Vec<u8> as bitcoin::hex::FromHex>::from_hex(&format!("c0{key}")).unwrap(),
+        )
+        .unwrap();
+        let mut psbt = build_test_psbt(vec![
+            (
+                make_outpoint(1),
+                Some(TxOut {
+                    value: bitcoin::Amount::from_sat(546),
+                    script_pubkey: p2tr.clone(),
+                }),
+            ),
+            (
+                make_outpoint(2),
+                Some(TxOut {
+                    value: bitcoin::Amount::from_sat(400),
+                    script_pubkey: p2tr.clone(),
+                }),
+            ),
+        ]);
+        psbt.unsigned_tx.output = outputs
+            .iter()
+            .map(|value| TxOut {
+                value: bitcoin::Amount::from_sat(*value),
+                script_pubkey: p2tr.clone(),
+            })
+            .collect();
+        psbt.outputs = vec![Default::default(); outputs.len()];
+        psbt.inputs[1].tap_scripts.insert(
+            control,
+            (
+                bitcoin::ScriptBuf::from_bytes(leaf),
+                bitcoin::taproot::LeafVersion::TapScript,
+            ),
+        );
+        let existing = format!("{}i0", make_outpoint(1).txid);
+        let known =
+            std::collections::HashMap::from([((make_outpoint(1).txid, 0), vec![(existing, 0u64)])]);
+        analyze_psbt_with_scope(&psbt, &known, None, bitcoin::Network::Regtest).unwrap()
+    }
+
+    fn destination(analysis: &zinc_core::ordinals::shield::AnalysisResult) -> (Option<u32>, u64) {
+        let found = analysis.new_inscriptions[0]
+            .destination
+            .as_ref()
+            .expect("a reliable sat flow places the new inscription");
+        (found.vout, found.offset)
+    }
+
+    #[test]
+    fn test_new_inscription_follows_ords_pointer_rule() {
+        let existing = format!("{}i0", make_outpoint(1).txid);
+        // Pointer 0: the new inscription lands on the existing inscription's
+        // sat, so both destinations agree.
+        let analysis = reveal_onto_inscribed_coin(leaf(b"\x01\x02\x01\x00\x00\x02hi\x68"), &[546]);
+        assert_eq!(destination(&analysis), (Some(0), 0));
+        let old = &analysis.inscription_destinations[&existing];
+        assert_eq!((old.vout, old.offset), (Some(0), 0));
+
+        // No pointer: the first sat of input 1 is sat 546, past the only
+        // output, so the new inscription goes to the fee.
+        let analysis = reveal_onto_inscribed_coin(leaf(b"\x00\x02hi\x68"), &[546]);
+        assert_eq!(destination(&analysis), (None, 0));
+        // With a second output it lands at that output's first sat.
+        let analysis = reveal_onto_inscribed_coin(leaf(b"\x00\x02hi\x68"), &[546, 330]);
+        assert_eq!(destination(&analysis), (Some(1), 0));
+
+        // A pointer below the total output value is honoured.
+        let analysis =
+            reveal_onto_inscribed_coin(leaf(b"\x01\x02\x02\x23\x02\x00\x02hi\x68"), &[546, 330]);
+        assert_eq!(destination(&analysis), (Some(1), 1));
+        let analysis =
+            reveal_onto_inscribed_coin(leaf(b"\x01\x02\x02\x6b\x03\x00\x02hi\x68"), &[546, 330]);
+        assert_eq!(destination(&analysis), (Some(1), 329));
+        // One at the total output value (876) is ignored: input 1's first
+        // sat is used instead.
+        let analysis =
+            reveal_onto_inscribed_coin(leaf(b"\x01\x02\x02\x6c\x03\x00\x02hi\x68"), &[546, 330]);
+        assert_eq!(destination(&analysis), (Some(1), 0));
+    }
+
+    #[test]
+    fn test_new_inscription_reports_its_delegate() {
+        let mut tail = vec![0x01, 0x0b, 0x20];
+        tail.extend((0u8..32).rev());
+        tail.extend_from_slice(b"\x68");
+        let analysis = reveal_onto_inscribed_coin(leaf(&tail), &[546, 330]);
+        assert_eq!(
+            analysis.new_inscriptions[0].delegate.as_deref(),
+            Some("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fi0")
+        );
+        assert_eq!(analysis.new_inscriptions[0].content_type, "Unknown");
+
+        let json = serde_json::to_value(&analysis.new_inscriptions[0]).unwrap();
+        assert_eq!(
+            json["destination"],
+            serde_json::json!({"vout": 1, "offset": 0})
+        );
+        let plain = reveal_onto_inscribed_coin(leaf(b"\x00\x02hi\x68"), &[546, 330]);
+        assert!(serde_json::to_value(&plain.new_inscriptions[0])
+            .unwrap()
+            .get("delegate")
+            .is_none());
+    }
 }

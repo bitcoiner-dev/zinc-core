@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Ordinal Shield
+- Each `new_inscriptions` entry now carries two optional fields, so a review
+  can show delegates and reinscriptions accurately:
+  - `delegate`: the inscription named by the envelope's delegate field
+    (tag 11), as `<txid>i<index>`, decoded as `ord`'s
+    `InscriptionId::from_value` decodes it. Omitted when absent or invalid.
+  - `destination`: `{ vout, offset }` where `ord` puts the new inscription's
+    sat. The envelope's pointer (tag 2) counts when it is below the total
+    output value; otherwise the inscription takes the first sat of the input
+    that reveals it. `vout: null` means the fee or an `OP_RETURN` output.
+    Omitted when `sat_flow_reliable` is false. A new inscription whose
+    destination equals an entry of `inscription_destinations` is a
+    reinscription.
+- The envelope parser keeps the first value of a repeated pointer or delegate
+  field, as `ord` does.
+- Breaking for Rust callers that build `NewInscription` with a struct
+  literal: it has two more fields. The JSON contract only gains optional
+  fields.
+
 ## [0.15.2] - 2026-12-10
 
 ### Ordinal Shield

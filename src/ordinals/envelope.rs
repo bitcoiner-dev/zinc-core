@@ -16,30 +16,46 @@
 //!   the script before `OP_ENDIF`.
 //! - The payload is key/value pairs up to the first empty push at an even
 //!   position; every push after that one is body.
+//! - A field that appears more than once keeps its first value
+//!   (`Tag::take`). The pointer (tag 2) and delegate (tag 11) are decoded as
+//!   `Inscription::pointer` and `InscriptionId::from_value` decode them; a
+//!   value they reject carries nothing.
 //!
 //! Every instruction is consumed at most once and each push is copied at most
 //! once, so time and memory are linear in the script length.
 
+use bitcoin::hashes::Hash;
 use bitcoin::opcodes::all::{OP_ENDIF, OP_IF, OP_PUSHNUM_1, OP_PUSHNUM_16, OP_PUSHNUM_NEG1};
 use bitcoin::script::{Error, Instruction, Instructions};
-use bitcoin::Script;
+use bitcoin::{Script, Txid};
 use std::iter::Peekable;
 
 const PROTOCOL_ID: &[u8] = b"ord";
 /// `ord`'s tag for the content type field.
 const CONTENT_TYPE_TAG: &[u8] = &[1];
+/// `ord`'s tag for the pointer field: the sat offset, in the transaction's
+/// outputs, where the inscription should land.
+const POINTER_TAG: &[u8] = &[2];
+/// `ord`'s tag for the delegate field: the inscription whose content this
+/// one shows.
+const DELEGATE_TAG: &[u8] = &[11];
 /// What `OP_1NEGATE` pushes, as `ord` records it.
 const PUSHNUM_NEG1: &[u8] = &[0x81];
 /// What `OP_1` to `OP_16` push.
 static PUSHNUMS: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
 /// One inscription envelope, reduced to what the Shield reports.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Envelope {
     /// Raw value of the content type field, when the envelope has one.
     pub content_type: Option<Vec<u8>>,
     /// Concatenated body pushes; `None` when the envelope has no body.
     pub body: Option<Vec<u8>>,
+    /// Decoded pointer field. `ord` honours it only when it is below the
+    /// transaction's total output value.
+    pub pointer: Option<u64>,
+    /// Decoded delegate field, as an inscription id (`<txid>i<index>`).
+    pub delegate: Option<String>,
 }
 
 /// Every envelope `ord` would read from `script`, in script order.
@@ -119,19 +135,54 @@ impl Envelope {
             .iter()
             .enumerate()
             .position(|(index, push)| index % 2 == 0 && push.is_empty());
-        // `ord` takes the first value of a repeated content type field. A key
-        // left without a value is an incomplete field and carries nothing.
-        let content_type = payload[..body.unwrap_or(payload.len())]
-            .chunks(2)
-            .find_map(|field| match field {
-                [key, value] if *key == CONTENT_TYPE_TAG => Some(value.to_vec()),
+        // `ord` takes the first value of a repeated field. A key left without
+        // a value is an incomplete field and carries nothing.
+        let fields = &payload[..body.unwrap_or(payload.len())];
+        let first = |tag: &[u8]| {
+            fields.chunks(2).find_map(|field| match field {
+                [key, value] if *key == tag => Some(*value),
                 _ => None,
-            });
+            })
+        };
         Self {
-            content_type,
+            content_type: first(CONTENT_TYPE_TAG).map(<[u8]>::to_vec),
             body: body.map(|separator| payload[separator + 1..].concat()),
+            pointer: first(POINTER_TAG).and_then(pointer_value),
+            delegate: first(DELEGATE_TAG).and_then(inscription_id_value),
         }
     }
+}
+
+/// `ord`'s `Inscription::pointer`: little-endian, any length, but every byte
+/// past the eighth must be zero.
+fn pointer_value(value: &[u8]) -> Option<u64> {
+    if value.iter().skip(8).any(|byte| *byte != 0) {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    for (slot, byte) in bytes.iter_mut().zip(value) {
+        *slot = *byte;
+    }
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// `ord`'s `InscriptionId::from_value`: a txid in internal byte order, then
+/// an optional little-endian index of up to four bytes. A shorter index may
+/// not end in zero; a four-byte one may.
+fn inscription_id_value(value: &[u8]) -> Option<String> {
+    if value.len() < Txid::LEN || value.len() > Txid::LEN + 4 {
+        return None;
+    }
+    let (txid, index) = value.split_at(Txid::LEN);
+    if index.len() != 4 && index.last() == Some(&0) {
+        return None;
+    }
+    let txid = Txid::from_slice(txid).ok()?;
+    let mut bytes = [0u8; 4];
+    for (slot, byte) in bytes.iter_mut().zip(index) {
+        *slot = *byte;
+    }
+    Some(format!("{txid}i{}", u32::from_le_bytes(bytes)))
 }
 
 #[cfg(test)]
@@ -157,6 +208,7 @@ mod tests {
         Envelope {
             content_type: content_type.map(<[u8]>::to_vec),
             body: body.map(<[u8]>::to_vec),
+            ..Envelope::default()
         }
     }
 
@@ -208,7 +260,7 @@ mod tests {
             .into_script();
         assert_eq!(parse(script), [envelope(Some(b"text/plain"), Some(b"hi"))]);
 
-        // OP_2 is tag 2 (pointer): a field the Shield does not report.
+        // OP_2 is tag 2 (pointer).
         let script = header()
             .push_opcode(OP_PUSHNUM_2)
             .push_slice([0u8])
@@ -216,7 +268,13 @@ mod tests {
             .push_slice(b"hi")
             .push_opcode(OP_ENDIF)
             .into_script();
-        assert_eq!(parse(script), [envelope(None, Some(b"hi"))]);
+        assert_eq!(
+            parse(script),
+            [Envelope {
+                pointer: Some(0),
+                ..envelope(None, Some(b"hi"))
+            }]
+        );
     }
 
     #[test]
@@ -470,5 +528,74 @@ mod tests {
         let found = parse(ScriptBuf::from_bytes(open));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].body.as_ref().map(Vec::len), Some(7 * 32_000));
+    }
+
+    fn fields(fields: &[(&[u8], &[u8])]) -> Envelope {
+        let mut builder = header();
+        for (key, value) in fields {
+            builder = builder
+                .push_slice(<&bitcoin::script::PushBytes>::try_from(*key).unwrap())
+                .push_slice(<&bitcoin::script::PushBytes>::try_from(*value).unwrap());
+        }
+        let mut found = parse(builder.push_opcode(OP_ENDIF).into_script());
+        assert_eq!(found.len(), 1);
+        found.remove(0)
+    }
+
+    #[test]
+    fn pointer_is_little_endian_with_zero_padding_past_eight_bytes() {
+        assert_eq!(fields(&[(&[2], &[0x22, 0x02])]).pointer, Some(546));
+        assert_eq!(fields(&[(&[2], &[])]).pointer, Some(0));
+        assert_eq!(
+            fields(&[(&[2], &[1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0])]).pointer,
+            Some(u64::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8]))
+        );
+        assert_eq!(
+            fields(&[(&[2], &[1, 2, 3, 4, 5, 6, 7, 8, 0, 1])]).pointer,
+            None
+        );
+    }
+
+    #[test]
+    fn the_first_pointer_and_delegate_win() {
+        let mut id = [0u8; 32];
+        id[0] = 1;
+        let found = fields(&[(&[2], &[5]), (&[11], &id), (&[2], &[9]), (&[11], &[7; 32])]);
+        assert_eq!(found.pointer, Some(5));
+        assert_eq!(
+            found.delegate.as_deref(),
+            Some("0000000000000000000000000000000000000000000000000000000000000001i0")
+        );
+    }
+
+    #[test]
+    fn delegate_decodes_like_ords_inscription_id() {
+        let txid: Vec<u8> = (0u8..32).collect();
+        let display = "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100";
+        let with_index = |index: &[u8]| {
+            let mut value = txid.clone();
+            value.extend_from_slice(index);
+            fields(&[(&[11], &value)]).delegate
+        };
+        assert_eq!(with_index(&[]), Some(format!("{display}i0")));
+        assert_eq!(with_index(&[1]), Some(format!("{display}i1")));
+        assert_eq!(with_index(&[1, 2]), Some(format!("{display}i513")));
+        // A variable-length index may not end in zero; a four-byte one may.
+        assert_eq!(with_index(&[1, 0]), None);
+        assert_eq!(with_index(&[1, 0, 0]), None);
+        assert_eq!(with_index(&[1, 0, 0, 0]), Some(format!("{display}i1")));
+        assert_eq!(with_index(&[1, 0, 0, 0, 0]), None);
+        assert_eq!(fields(&[(&[11], &txid[..31])]).delegate, None);
+    }
+
+    #[test]
+    fn fields_after_the_body_separator_are_body() {
+        let script = header()
+            .push_slice(EMPTY)
+            .push_slice([2u8])
+            .push_slice([5u8])
+            .push_opcode(OP_ENDIF)
+            .into_script();
+        assert_eq!(parse(script), [envelope(None, Some(&[2, 5]))]);
     }
 }
