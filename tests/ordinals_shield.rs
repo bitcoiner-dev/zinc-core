@@ -291,4 +291,128 @@ mod tests {
             .iter()
             .any(|warning| warning.contains("overflow")));
     }
+
+    /// The envelope header: `OP_FALSE OP_IF "ord"`.
+    const ENVELOPE_HEADER: [u8; 6] = [0x00, 0x63, 0x03, 0x6f, 0x72, 0x64];
+
+    /// Analyze a PSBT, as a site would supply it, whose one input reveals
+    /// `leaf`. The analysis is bounded so a regression fails the test.
+    fn new_inscriptions_for_leaf(leaf: Vec<u8>) -> Vec<(String, String)> {
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let control = bitcoin::taproot::ControlBlock::decode(
+            &<Vec<u8> as bitcoin::hex::FromHex>::from_hex(&format!("c0{key}")).unwrap(),
+        )
+        .unwrap();
+        let mut psbt = build_test_psbt(vec![(
+            make_outpoint(1),
+            Some(TxOut {
+                value: bitcoin::Amount::from_sat(10_000),
+                script_pubkey: bitcoin::ScriptBuf::from_hex(&format!("5120{key}")).unwrap(),
+            }),
+        )]);
+        psbt.inputs[0].tap_scripts.insert(
+            control,
+            (
+                bitcoin::ScriptBuf::from_bytes(leaf),
+                bitcoin::taproot::LeafVersion::TapScript,
+            ),
+        );
+        let psbt = Psbt::deserialize(&psbt.serialize()).unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let analysis = analyze_psbt_with_scope(
+                &psbt,
+                &std::collections::HashMap::new(),
+                None,
+                bitcoin::Network::Regtest,
+            );
+            // The receiver is gone only if the test already timed out.
+            let _ = sender.send(analysis);
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the analysis returns promptly")
+            .expect("the analysis succeeds")
+            .new_inscriptions
+            .into_iter()
+            .map(|new| (new.content_type, new.body_base64))
+            .collect()
+    }
+
+    fn leaf(after_header: &[u8]) -> Vec<u8> {
+        [&ENVELOPE_HEADER[..], after_header].concat()
+    }
+
+    #[test]
+    fn test_analysis_returns_for_non_push_opcodes_in_an_envelope() {
+        let none: Vec<(String, String)> = Vec::new();
+        let text = |body: &str| vec![("text/plain".to_string(), body.to_string())];
+        let content_type = b"\x0atext/plain";
+
+        // OP_1 (0x51) counts as a push of 1 in ord: here it is the content
+        // type tag, then the content type value, then a body byte.
+        assert_eq!(
+            new_inscriptions_for_leaf(leaf(
+                &[&[0x51][..], content_type, b"\x00\x02hi\x68"].concat()
+            )),
+            text("aGk=")
+        );
+        assert_eq!(
+            new_inscriptions_for_leaf(leaf(b"\x01\x01\x51\x00\x02hi\x68")),
+            [("\u{1}".to_string(), "aGk=".to_string())]
+        );
+        assert_eq!(
+            new_inscriptions_for_leaf(leaf(
+                &[&[0x01, 0x01][..], content_type, b"\x00\x51\x02hi\x68"].concat()
+            )),
+            text("AWhp")
+        );
+
+        // OP_DUP (0x76) is not a push: ord discards the envelope.
+        assert_eq!(
+            new_inscriptions_for_leaf(leaf(
+                &[&[0x76][..], content_type, b"\x00\x02hi\x68"].concat()
+            )),
+            none
+        );
+        assert_eq!(
+            new_inscriptions_for_leaf(leaf(b"\x01\x01\x76\x00\x02hi\x68")),
+            none
+        );
+        assert_eq!(
+            new_inscriptions_for_leaf(leaf(
+                &[&[0x01, 0x01][..], content_type, b"\x00\x76\x02hi\x68"].concat()
+            )),
+            none
+        );
+
+        // Scripts that end inside the envelope or inside a push.
+        for tail in [
+            &[0x51][..],
+            &[0x76],
+            &[0x4c],
+            &[0x4d, 0x01],
+            &[0x4e, 0x01, 0, 0, 0, 0xaa],
+        ] {
+            assert_eq!(new_inscriptions_for_leaf(leaf(tail)), none, "{tail:02x?}");
+        }
+    }
+
+    #[test]
+    fn test_analysis_output_stays_linear_in_the_leaf_script() {
+        // Pushes that each hold envelope header bytes as data: one body.
+        let mut script = leaf(&[0x00]);
+        for _ in 0..8_000 {
+            script.push(0x07);
+            script.extend_from_slice(&ENVELOPE_HEADER);
+            script.push(0x00);
+        }
+        script.push(0x68);
+        let length = script.len();
+
+        let found = new_inscriptions_for_leaf(script);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].1.len() <= length * 4 / 3 + 4);
+    }
 }

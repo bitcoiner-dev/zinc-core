@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Ordinal Shield
+- New inscriptions are now read from decoded script instructions with the
+  envelope rules of `ord`, in the new private module `ordinals::envelope`.
+  Parsing always terminates and is linear in the script length. What
+  `new_inscriptions` reports changes where the old parser disagreed with `ord`:
+  - Now reported: envelopes without a body, tags and values pushed with
+    `OP_1NEGATE` or `OP_1` to `OP_16`, and pushes made with `OP_PUSHDATA4`.
+  - No longer reported: header bytes inside a data push, an envelope with no
+    `OP_ENDIF`, an envelope holding an opcode that is not a push, and any
+    envelope in a script that does not decode.
+- The `psbt_shield` fuzz target also runs its input as a Taproot leaf script,
+  with and without an envelope header.
+
 ## [0.15.1] - 2026-12-09
 
 ### Dependency security

@@ -5,6 +5,8 @@
 /// HTTP client helpers for ord server queries.
 #[cfg(feature = "network")]
 pub mod client;
+/// Inscription envelope parsing with `ord`'s rules.
+mod envelope;
 /// Error types used by ordinals integrations.
 pub mod error;
 /// Sealed current-chain classification reconciliation shared by all hosts.

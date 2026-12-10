@@ -931,165 +931,20 @@ pub fn analyze_psbt_with_scope(
             rare_sats: Vec::new(), // Filled by analyze_psbt_with_context
         });
 
-        // Look for Ordinal envelopes in the witness/tap_scripts
+        // Report the inscriptions each leaf script would reveal. The PSBT can
+        // carry several leaves for one input, and any of them may be the one
+        // that is spent.
         for (script, _) in input.tap_scripts.values() {
-            let script_bytes = script.as_bytes();
-            let envelope_marker = [0x00, 0x63, 0x03, 0x6f, 0x72, 0x64];
-            let mut search_pos = 0;
-
-            while let Some(pos) = script_bytes[search_pos..]
-                .windows(envelope_marker.len())
-                .position(|window| window == envelope_marker)
-            {
-                let absolute_pos = search_pos + pos;
-                let mut cursor = absolute_pos + envelope_marker.len();
-                let mut content_type = "Unknown".to_string();
-                let mut body = Vec::new();
-                let mut is_valid = false;
-
-                // Parse Tags until OP_0 (Separator) or OP_ENDIF
-                while cursor < script_bytes.len() {
-                    let opcode = script_bytes[cursor];
-                    if opcode == 0x00 {
-                        cursor += 1;
-                        is_valid = true;
-                        break;
-                    }
-                    if opcode == 0x68 {
-                        cursor += 1;
-                        break;
-                    }
-
-                    if opcode == 0x01 {
-                        // Tag Push (OP_PUSHBYTES_1)
-                        if cursor + 1 >= script_bytes.len() {
-                            break;
-                        }
-                        let tag = script_bytes[cursor + 1];
-                        cursor += 2;
-
-                        if cursor >= script_bytes.len() {
-                            break;
-                        }
-                        let val_opcode = script_bytes[cursor];
-                        let (val_len, header_len) = if val_opcode <= 75 {
-                            (val_opcode as usize, 1)
-                        } else if val_opcode == 0x4c {
-                            if cursor + 2 <= script_bytes.len() {
-                                (script_bytes[cursor + 1] as usize, 2)
-                            } else {
-                                (0, 0)
-                            }
-                        } else if val_opcode == 0x4d {
-                            if cursor + 3 <= script_bytes.len() {
-                                (
-                                    u16::from_le_bytes(
-                                        script_bytes[cursor + 1..cursor + 3].try_into().unwrap(),
-                                    ) as usize,
-                                    3,
-                                )
-                            } else {
-                                (0, 0)
-                            }
-                        } else {
-                            (0, 0)
-                        };
-
-                        if header_len > 0 && cursor + header_len + val_len <= script_bytes.len() {
-                            let val_bytes =
-                                &script_bytes[cursor + header_len..cursor + header_len + val_len];
-                            if tag == 1 {
-                                if let Ok(ct) = String::from_utf8(val_bytes.to_vec()) {
-                                    content_type = ct;
-                                }
-                            }
-                            cursor += header_len + val_len;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        // Skip unknown tags
-                        if cursor >= script_bytes.len() {
-                            break;
-                        }
-                        let op = script_bytes[cursor];
-                        let (skip_len, header_len) = if op <= 75 {
-                            (op as usize, 1)
-                        } else if op == 0x4c {
-                            if cursor + 2 <= script_bytes.len() {
-                                (script_bytes[cursor + 1] as usize, 2)
-                            } else {
-                                (0, 0)
-                            }
-                        } else if op == 0x4d {
-                            if cursor + 3 <= script_bytes.len() {
-                                (
-                                    u16::from_le_bytes(
-                                        script_bytes[cursor + 1..cursor + 3].try_into().unwrap(),
-                                    ) as usize,
-                                    3,
-                                )
-                            } else {
-                                (0, 0)
-                            }
-                        } else {
-                            (0, 0)
-                        };
-                        cursor += header_len + skip_len;
-                    }
-                }
-
-                if is_valid {
-                    // Extract body
-                    while cursor < script_bytes.len() {
-                        let opcode = script_bytes[cursor];
-                        if opcode == 0x68 {
-                            // OP_ENDIF
-                            break;
-                        }
-
-                        let (val_len, header_len) = if opcode <= 75 {
-                            (opcode as usize, 1)
-                        } else if opcode == 0x4c {
-                            if cursor + 2 <= script_bytes.len() {
-                                (script_bytes[cursor + 1] as usize, 2)
-                            } else {
-                                (0, 0)
-                            }
-                        } else if opcode == 0x4d {
-                            if cursor + 3 <= script_bytes.len() {
-                                (
-                                    u16::from_le_bytes(
-                                        script_bytes[cursor + 1..cursor + 3].try_into().unwrap(),
-                                    ) as usize,
-                                    3,
-                                )
-                            } else {
-                                (0, 0)
-                            }
-                        } else {
-                            (0, 0)
-                        };
-
-                        if header_len > 0 && cursor + header_len + val_len <= script_bytes.len() {
-                            body.extend_from_slice(
-                                &script_bytes[cursor + header_len..cursor + header_len + val_len],
-                            );
-                            cursor += header_len + val_len;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    use base64::{engine::general_purpose::STANDARD, Engine as _};
-                    new_inscriptions.push(NewInscription {
-                        content_type,
-                        body_base64: STANDARD.encode(&body),
-                        input_index: i,
-                    });
-                }
-
-                search_pos = absolute_pos + envelope_marker.len();
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            for envelope in super::envelope::parse_envelopes(script) {
+                new_inscriptions.push(NewInscription {
+                    content_type: envelope
+                        .content_type
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                    body_base64: STANDARD.encode(envelope.body.unwrap_or_default()),
+                    input_index: i,
+                });
             }
         }
 
