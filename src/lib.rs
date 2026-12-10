@@ -49,10 +49,10 @@
 //! `message_proof_vectors`, and `scan_derivation_evidence`.
 #![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
 #![doc(
-    html_logo_url = "https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/v0.15.0/assets/zinc-icon.svg"
+    html_logo_url = "https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/v0.15.1/assets/zinc-icon.svg"
 )]
 #![doc(
-    html_favicon_url = "https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/v0.15.0/assets/zinc-icon.svg"
+    html_favicon_url = "https://raw.githubusercontent.com/bitcoiner-dev/zinc-core/v0.15.1/assets/zinc-icon.svg"
 )]
 
 /// Maximum logical accounts a first-party host may discover in one bounded scan.

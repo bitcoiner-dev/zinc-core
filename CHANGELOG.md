@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-09
+
 ### Dependency security
 - The faster-hex 0.10.1 security floor is now optional and enabled by
   `sign-intent`, the only feature that reaches faster-hex (through nostr).
