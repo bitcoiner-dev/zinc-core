@@ -4,6 +4,7 @@ use super::{
     AddressScheme, DerivationMode, PaymentAddressType, ProfileMode, ScanPolicy, Seed64, WalletKind,
     ZincMnemonic, ZincWallet,
 };
+use crate::error::ZincError;
 use crate::keys::signer::{
     standard_signing_layout, validate_public_hardware_descriptors, WalletSigner,
 };
@@ -108,6 +109,19 @@ impl WalletBuilder {
         let seed = mnemonic.to_seed("");
         let master_xprv = Xpriv::new_master(network, seed.as_ref()).expect("valid seed");
         Self::new(network).kind(WalletKind::Seed { master_xprv })
+    }
+
+    /// Create a builder from a mnemonic and an optional BIP-39 passphrase.
+    ///
+    /// An empty passphrase builds exactly the wallet [`Self::from_mnemonic`] builds. A
+    /// passphrase longer than [`crate::keys::MAX_BIP39_PASSPHRASE_BYTES`] is refused.
+    pub fn from_mnemonic_with_passphrase(
+        network: Network,
+        mnemonic: &ZincMnemonic,
+        passphrase: &str,
+    ) -> Result<Self, ZincError> {
+        let seed = mnemonic.to_seed_with_passphrase(passphrase)?;
+        Ok(Self::from_seed(network, Seed64::from_array(*seed)))
     }
 
     /// Shortcut for creating a builder from a seed (used by discovery).

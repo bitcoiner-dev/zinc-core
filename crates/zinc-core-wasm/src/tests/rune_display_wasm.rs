@@ -9,6 +9,7 @@ fn test_wasm_rune_balances_keep_plain_objects_and_resolved_null_parents() {
         "regtest",
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         Some("unified".into()), None, Some(0), None, None,
+        None,
     ).unwrap();
     {
         let mut inner = wallet.inner.try_borrow_mut().unwrap();

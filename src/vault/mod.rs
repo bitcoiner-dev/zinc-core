@@ -65,10 +65,130 @@ pub fn decrypt_wallet_with_key(
     let key = parse_vault_key_hex(key_hex)?;
     let encrypted: crypto::EncryptedVault = serde_json::from_str(encrypted_json)
         .map_err(|e| ZincError::SerializationError(e.to_string()))?;
-    let phrase = decrypted_utf8(crypto::decrypt_with_key(&encrypted, &key)?)?;
+    let plaintext = decrypted_utf8(crypto::decrypt_with_key(&encrypted, &key)?)?;
+    if plaintext.starts_with(WALLET_SECRET_V1_HEADER) {
+        // Fail closed: returning only the phrase would rebuild the wallet without its
+        // passphrase, which opens a different wallet without any error.
+        return Err(ZincError::MnemonicError(
+            "vault holds a BIP-39 passphrase; read it with decrypt_wallet_secret_with_key"
+                .to_string(),
+        ));
+    }
 
-    let mnemonic = ZincMnemonic::parse(&phrase)?;
+    let mnemonic = ZincMnemonic::parse(&plaintext)?;
     Ok(wallet_result_from_mnemonic(&mnemonic))
+}
+
+/// First line of a version-3 vault plaintext that carries a BIP-39 passphrase.
+///
+/// The plaintext is `HEADER`, the normalized phrase, a newline, then the passphrase
+/// exactly as entered (it may itself contain newlines). Vaults without a passphrase keep
+/// the original plaintext, the bare phrase, so they stay byte-compatible with every
+/// earlier release. A release that predates passphrases cannot parse this header as a
+/// mnemonic and refuses the vault instead of opening the passphrase-less wallet.
+const WALLET_SECRET_V1_HEADER: &str = "zinc-wallet-secret-v1\n";
+
+/// Mnemonic and BIP-39 passphrase recovered from a version-3 vault.
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct WalletSecret {
+    /// Full normalized BIP-39 mnemonic phrase.
+    pub phrase: String,
+    /// Phrase split into individual words.
+    pub words: Vec<String>,
+    /// BIP-39 passphrase exactly as entered; empty when the wallet has none.
+    pub passphrase: String,
+}
+
+impl WalletSecret {
+    /// Whether the wallet uses a non-empty BIP-39 passphrase.
+    #[must_use]
+    pub fn has_passphrase(&self) -> bool {
+        !self.passphrase.is_empty()
+    }
+}
+
+impl std::fmt::Debug for WalletSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalletSecret")
+            .field("phrase", &"[REDACTED]")
+            .field("words", &"[REDACTED]")
+            .field("passphrase", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Encrypt a mnemonic and optional BIP-39 passphrase into a version-3 vault.
+///
+/// With an empty passphrase the result is exactly what [`encrypt_wallet_with_key`]
+/// produces. The passphrase is stored as entered, never trimmed or normalized, and is
+/// bounded by [`crate::keys::MAX_BIP39_PASSPHRASE_BYTES`].
+pub fn encrypt_wallet_secret_with_key(
+    mnemonic: &str,
+    passphrase: &str,
+    key_hex: &str,
+) -> Result<String, ZincError> {
+    if passphrase.is_empty() {
+        return encrypt_wallet_with_key(mnemonic, key_hex);
+    }
+    crate::keys::validate_bip39_passphrase(passphrase)?;
+    let key = parse_vault_key_hex(key_hex)?;
+    let m = ZincMnemonic::parse(mnemonic)?;
+    let phrase = zeroize::Zeroizing::new(m.phrase());
+    let mut plaintext = zeroize::Zeroizing::new(String::with_capacity(
+        WALLET_SECRET_V1_HEADER.len() + phrase.len() + 1 + passphrase.len(),
+    ));
+    plaintext.push_str(WALLET_SECRET_V1_HEADER);
+    plaintext.push_str(&phrase);
+    plaintext.push('\n');
+    plaintext.push_str(passphrase);
+    let encrypted = crypto::encrypt_with_key(plaintext.as_bytes(), &key)?;
+    serde_json::to_string(&encrypted).map_err(|e| ZincError::SerializationError(e.to_string()))
+}
+
+/// Decrypt a version-3 vault into its mnemonic and BIP-39 passphrase.
+///
+/// Reads both vaults with and without a passphrase; `passphrase` is empty for the latter.
+pub fn decrypt_wallet_secret_with_key(
+    encrypted_json: &str,
+    key_hex: &str,
+) -> Result<WalletSecret, ZincError> {
+    let key = parse_vault_key_hex(key_hex)?;
+    let encrypted: crypto::EncryptedVault = serde_json::from_str(encrypted_json)
+        .map_err(|e| ZincError::SerializationError(e.to_string()))?;
+    let plaintext = decrypted_utf8(crypto::decrypt_with_key(&encrypted, &key)?)?;
+
+    let (phrase, passphrase) = match plaintext.strip_prefix(WALLET_SECRET_V1_HEADER) {
+        None => (plaintext.as_str(), ""),
+        Some(body) => {
+            let (phrase, passphrase) = body.split_once('\n').ok_or_else(|| {
+                ZincError::SerializationError("malformed wallet secret".to_string())
+            })?;
+            // Exactly one encoding per secret: a vault without a passphrase must use the
+            // bare-phrase form, so an empty passphrase here is corruption.
+            if passphrase.is_empty() {
+                return Err(ZincError::SerializationError(
+                    "malformed wallet secret".to_string(),
+                ));
+            }
+            crate::keys::validate_bip39_passphrase(passphrase)?;
+            (phrase, passphrase)
+        }
+    };
+
+    let mnemonic = ZincMnemonic::parse(phrase)?;
+    // Only the canonical phrase is accepted inside the passphrase form.
+    let canonical = zeroize::Zeroizing::new(mnemonic.phrase());
+    if !passphrase.is_empty() && *canonical != phrase {
+        return Err(ZincError::SerializationError(
+            "malformed wallet secret".to_string(),
+        ));
+    }
+    let mut result = wallet_result_from_mnemonic(&mnemonic);
+    Ok(WalletSecret {
+        phrase: std::mem::take(&mut result.phrase),
+        words: std::mem::take(&mut result.words),
+        passphrase: passphrase.to_string(),
+    })
 }
 
 /// Encrypt arbitrary UTF-8 secret material under a version-3 data encryption key.

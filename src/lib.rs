@@ -168,8 +168,9 @@ pub use external_signing::{
 };
 pub use history::{TransactionPage, TxItem, MAX_TRANSACTION_PAGE_SIZE};
 pub use keys::{
-    derive_address, generate_wallet, taproot_descriptors, validate_mnemonic, DescriptorPair,
-    Seed64, WalletKind, WalletResult, ZincMnemonic,
+    derive_address, generate_wallet, taproot_descriptors, validate_bip39_passphrase,
+    validate_mnemonic, DescriptorPair, Seed64, WalletKind, WalletResult, ZincMnemonic,
+    MAX_BIP39_PASSPHRASE_BYTES,
 };
 pub use layout::{derive_layout_addresses, BranchSpec, LayoutAddresses, LayoutSpec, ScriptKind};
 #[cfg(feature = "network")]
@@ -203,8 +204,9 @@ pub use sign_intent::{
 };
 #[cfg(feature = "vault")]
 pub use vault::{
-    create_password_verifier, decrypt_secret_with_key, decrypt_wallet_with_key,
-    encrypt_secret_with_key, encrypt_wallet_with_key, generate_vault_key_hex, verify_password,
+    create_password_verifier, decrypt_secret_with_key, decrypt_wallet_secret_with_key,
+    decrypt_wallet_with_key, encrypt_secret_with_key, encrypt_wallet_secret_with_key,
+    encrypt_wallet_with_key, generate_vault_key_hex, verify_password, WalletSecret,
 };
 #[cfg(feature = "network")]
 pub use wallet::SyncSleeper;

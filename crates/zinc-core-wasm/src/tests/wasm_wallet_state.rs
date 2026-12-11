@@ -20,6 +20,7 @@ mod tests {
             Some(0),
             None,
             None,
+            None,
         )
         .expect("wallet should initialize")
     }
@@ -120,6 +121,7 @@ mod tests {
             Some("unified".into()),
             None,
             Some(1),
+            None,
             None,
             None,
         )
@@ -362,5 +364,97 @@ mod tests {
             .as_string()
             .unwrap_or_else(|| format!("non-string error: {err:?}"));
         assert!(text.contains("account index 0 only"));
+    }
+
+    mod passphrase {
+        use crate::ZincWasmWallet;
+        use zinc_core::{Network, WalletBuilder, ZincMnemonic};
+
+        const PHRASE: &str = super::TEST_PHRASE;
+
+        fn core_address(passphrase: &str, account: u32) -> String {
+            let mnemonic = ZincMnemonic::parse(PHRASE).unwrap();
+            WalletBuilder::from_mnemonic_with_passphrase(Network::Regtest, &mnemonic, passphrase)
+                .unwrap()
+                .with_account_index(account)
+                .build()
+                .unwrap()
+                .peek_taproot_address(0)
+                .to_string()
+        }
+
+        fn wasm_wallet(passphrase: Option<&str>) -> ZincWasmWallet {
+            ZincWasmWallet::new(
+                "regtest",
+                PHRASE,
+                Some("unified".to_string()),
+                None,
+                Some(0),
+                None,
+                None,
+                passphrase.map(str::to_string),
+            )
+            .unwrap()
+        }
+
+        fn address(wallet: &ZincWasmWallet) -> String {
+            wallet.inner.borrow().peek_taproot_address(0).to_string()
+        }
+
+        #[test]
+        fn omitted_and_empty_passphrase_build_the_plain_wallet() {
+            assert_eq!(address(&wasm_wallet(None)), core_address("", 0));
+            assert_eq!(address(&wasm_wallet(Some(""))), core_address("", 0));
+        }
+
+        #[test]
+        fn passphrase_builds_the_passphrase_wallet_on_every_account() {
+            let wallet = wasm_wallet(Some("TREZOR"));
+            assert_eq!(address(&wallet), core_address("TREZOR", 0));
+            assert_ne!(address(&wallet), core_address("", 0));
+            wallet.set_active_account_with_persistence(1, None).unwrap();
+            assert_eq!(address(&wallet), core_address("TREZOR", 1));
+            wallet.set_active_account(2).unwrap();
+            assert_eq!(address(&wallet), core_address("TREZOR", 2));
+        }
+
+        #[test]
+        fn seed_used_by_discovery_carries_the_passphrase() {
+            let mnemonic = ZincMnemonic::parse(PHRASE).unwrap();
+            let expected = mnemonic.to_seed_with_passphrase("TREZOR").unwrap();
+            let seed = wasm_wallet(Some("TREZOR")).seed().unwrap();
+            assert_eq!(seed.as_ref(), &expected[..]);
+            let plain = wasm_wallet(None).seed().unwrap();
+            assert_ne!(plain.as_ref(), &expected[..]);
+        }
+
+        #[test]
+        fn passphrase_vault_unlocks_the_passphrase_wallet() {
+            let key = zinc_core::generate_vault_key_hex();
+            let vault = crate::encrypt_wallet_secret_with_key(PHRASE, "TREZOR", &key).unwrap();
+            let wallet = ZincWasmWallet::new_encrypted_with_key(
+                "regtest",
+                &vault,
+                &key,
+                Some("unified".to_string()),
+                None,
+                Some(0),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(address(&wallet), core_address("TREZOR", 0));
+            wallet.set_active_account(1).unwrap();
+            assert_eq!(address(&wallet), core_address("TREZOR", 1));
+        }
+
+        #[test]
+        fn passphrase_bound_is_exposed() {
+            // The refusing constructor path builds a JsValue, so it is covered by the
+            // wasm32 contract suite; native tests check the shared predicate.
+            let long = "a".repeat(zinc_core::MAX_BIP39_PASSPHRASE_BYTES + 1);
+            assert!(!crate::validate_bip39_passphrase(&long));
+            assert!(crate::validate_bip39_passphrase(" spaced "));
+        }
     }
 }

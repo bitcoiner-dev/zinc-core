@@ -9,7 +9,7 @@ pub mod seed;
 pub mod signer;
 
 pub use derivation::{taproot_descriptors, DescriptorPair};
-pub use mnemonic::ZincMnemonic;
+pub use mnemonic::{validate_bip39_passphrase, ZincMnemonic, MAX_BIP39_PASSPHRASE_BYTES};
 pub use seed::Seed64;
 pub use signer::WalletKind;
 

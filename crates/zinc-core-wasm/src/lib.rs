@@ -815,7 +815,58 @@ pub fn encrypt_wallet_with_key(mnemonic: &str, key_hex: &str) -> Result<String, 
         .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
+/// Encrypt a mnemonic and optional BIP-39 passphrase into a version-3 vault.
+///
+/// An empty passphrase produces the same vault as `encrypt_wallet_with_key`.
+#[wasm_bindgen]
+pub fn encrypt_wallet_secret_with_key(
+    mnemonic: &str,
+    passphrase: &str,
+    key_hex: &str,
+) -> Result<String, JsValue> {
+    zinc_core::vault::encrypt_wallet_secret_with_key(mnemonic, passphrase, key_hex)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BorrowedDecryptSecretResponse<'a> {
+    success: bool,
+    phrase: &'a str,
+    words: &'a [String],
+    passphrase: &'a str,
+    has_passphrase: bool,
+}
+
+/// Decrypt a version-3 vault into its mnemonic and BIP-39 passphrase.
+///
+/// Reads vaults with and without a passphrase; `passphrase` is empty for the latter.
+#[wasm_bindgen]
+pub fn decrypt_wallet_secret_with_key(
+    encrypted_json: &str,
+    key_hex: &str,
+) -> Result<JsValue, JsValue> {
+    let result = zinc_core::vault::decrypt_wallet_secret_with_key(encrypted_json, key_hex)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let response = BorrowedDecryptSecretResponse {
+        success: true,
+        phrase: &result.phrase,
+        words: &result.words,
+        passphrase: &result.passphrase,
+        has_passphrase: result.has_passphrase(),
+    };
+    serde_wasm_bindgen::to_value(&response).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Whether `passphrase` is an acceptable BIP-39 passphrase (bounded length; never trimmed).
+#[wasm_bindgen]
+pub fn validate_bip39_passphrase(passphrase: &str) -> bool {
+    zinc_core::keys::validate_bip39_passphrase(passphrase).is_ok()
+}
+
 /// Decrypt a version-3 vault with the hardware-keystore vault key (hex) and recover the mnemonic.
+///
+/// Refuses a vault that holds a BIP-39 passphrase; use `decrypt_wallet_secret_with_key`.
 #[wasm_bindgen]
 pub fn decrypt_wallet_with_key(encrypted_json: &str, key_hex: &str) -> Result<JsValue, JsValue> {
     let result = zinc_core::vault::decrypt_wallet_with_key(encrypted_json, key_hex)
@@ -881,9 +932,15 @@ struct WalletState {
 
 #[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 enum WalletMaterial {
-    MnemonicPhrase(String),
+    /// Seed wallet: BIP-39 phrase and its passphrase (empty when the wallet has none).
+    MnemonicPhrase {
+        phrase: String,
+        passphrase: String,
+    },
     WatchAddress(String),
-    Hardware { fingerprint: [u8; 4] },
+    Hardware {
+        fingerprint: [u8; 4],
+    },
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1128,9 +1185,11 @@ impl ZincWasmWallet {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_seed_wallet(
         network: Network,
         phrase: &str,
+        passphrase: &str,
         scheme: AddressScheme,
         derivation_mode: DerivationMode,
         payment_address_type: PaymentAddressType,
@@ -1139,7 +1198,9 @@ impl ZincWasmWallet {
     ) -> Result<ZincWallet, JsValue> {
         let mnemonic =
             ZincMnemonic::parse(phrase).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let mut builder = WalletBuilder::from_mnemonic(network, &mnemonic);
+        let mut builder =
+            WalletBuilder::from_mnemonic_with_passphrase(network, &mnemonic, passphrase)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
         builder = builder
             .with_scheme(scheme)
             .with_derivation_mode(derivation_mode)
@@ -1269,9 +1330,10 @@ impl ZincWasmWallet {
         next_state: WalletState,
     ) -> Result<ZincWallet, JsValue> {
         match material {
-            WalletMaterial::MnemonicPhrase(phrase) => Self::build_seed_wallet(
+            WalletMaterial::MnemonicPhrase { phrase, passphrase } => Self::build_seed_wallet(
                 next_state.network,
                 phrase,
+                passphrase,
                 next_state.scheme,
                 next_state.derivation_mode,
                 next_state.payment_address_type,
@@ -1293,10 +1355,18 @@ impl ZincWasmWallet {
         }
     }
 
+    /// BIP-39 seed of this seed wallet, derived with its passphrase.
     #[allow(dead_code)]
-    fn seed_phrase(&self) -> Result<&str, JsValue> {
+    fn seed(&self) -> Result<zinc_core::builder::Seed64, JsValue> {
         match &self.material {
-            WalletMaterial::MnemonicPhrase(phrase) => Ok(phrase.as_str()),
+            WalletMaterial::MnemonicPhrase { phrase, passphrase } => {
+                let mnemonic = zinc_core::keys::ZincMnemonic::parse(phrase)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                let seed = mnemonic
+                    .to_seed_with_passphrase(passphrase)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                Ok(zinc_core::builder::Seed64::from_array(*seed))
+            }
             WalletMaterial::WatchAddress(_) | WalletMaterial::Hardware { .. } => {
                 Err(JsValue::from_str(
                     "Operation is unavailable for watch-address and hardware profiles",
@@ -1307,9 +1377,11 @@ impl ZincWasmWallet {
 
     #[wasm_bindgen(constructor)]
     #[allow(clippy::needless_pass_by_value)]
-    /// Create a wallet from a plaintext mnemonic phrase.
+    /// Create a wallet from a plaintext mnemonic phrase and optional BIP-39 passphrase.
     ///
     /// `network` accepts: `mainnet`, `bitcoin`, `testnet`, `signet`, `regtest`.
+    /// `passphrase` is used exactly as given (never trimmed); omitted or empty means none.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         network: &str,
         phrase: &str,
@@ -1318,7 +1390,9 @@ impl ZincWasmWallet {
         account_index: Option<u32>,
         derivation_mode_str: Option<String>,
         payment_address_type_str: Option<String>,
+        passphrase: Option<String>,
     ) -> Result<ZincWasmWallet, JsValue> {
+        let passphrase = passphrase.unwrap_or_default();
         let network_enum = Self::parse_network_label(network)?;
         let scheme = Self::parse_scheme_label(scheme_str.as_deref());
         let derivation_mode = Self::parse_derivation_mode_label(derivation_mode_str.as_deref())?;
@@ -1328,6 +1402,7 @@ impl ZincWasmWallet {
         let wallet = Self::build_seed_wallet(
             network_enum,
             phrase,
+            &passphrase,
             scheme,
             derivation_mode,
             payment_address_type,
@@ -1337,7 +1412,10 @@ impl ZincWasmWallet {
 
         Ok(ZincWasmWallet {
             inner: Rc::new(RefCell::new(wallet)),
-            material: WalletMaterial::MnemonicPhrase(phrase.to_string()),
+            material: WalletMaterial::MnemonicPhrase {
+                phrase: phrase.to_string(),
+                passphrase,
+            },
             state: Cell::new(WalletState {
                 network: network_enum,
                 scheme,
@@ -1370,11 +1448,12 @@ impl ZincWasmWallet {
             Self::parse_payment_address_type_label(payment_address_type_str.as_deref())?;
         let active_index = account_index.unwrap_or(0);
 
-        let mut result = zinc_core::vault::decrypt_wallet_with_key(encrypted_json, key_hex)
+        let mut result = zinc_core::vault::decrypt_wallet_secret_with_key(encrypted_json, key_hex)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let wallet = Self::build_seed_wallet(
             network_enum,
             &result.phrase,
+            &result.passphrase,
             scheme,
             derivation_mode,
             payment_address_type,
@@ -1384,10 +1463,11 @@ impl ZincWasmWallet {
 
         // Transfer the existing allocation into the long-lived zeroizing owner without cloning it.
         let phrase = std::mem::take(&mut result.phrase);
+        let passphrase = std::mem::take(&mut result.passphrase);
 
         Ok(ZincWasmWallet {
             inner: Rc::new(RefCell::new(wallet)),
-            material: WalletMaterial::MnemonicPhrase(phrase),
+            material: WalletMaterial::MnemonicPhrase { phrase, passphrase },
             state: Cell::new(WalletState {
                 network: network_enum,
                 scheme,
@@ -1596,7 +1676,7 @@ impl ZincWasmWallet {
     ) -> Result<bool, JsValue> {
         self.check_vitality()?;
         let state = self.state_snapshot();
-        let WalletMaterial::MnemonicPhrase(phrase) = &self.material else {
+        let WalletMaterial::MnemonicPhrase { phrase, passphrase } = &self.material else {
             return Err(JsValue::from_str(
                 "Account snapshot restore requires an unlocked seed wallet",
             ));
@@ -1632,6 +1712,7 @@ impl ZincWasmWallet {
         let next_wallet = Self::build_seed_wallet(
             next_state.network,
             phrase,
+            passphrase,
             next_state.scheme,
             next_state.derivation_mode,
             next_state.payment_address_type,
@@ -2503,9 +2584,7 @@ impl ZincWasmWallet {
     ) -> Result<js_sys::Promise, JsValue> {
         self.check_vitality()?;
 
-        let mnemonic = zinc_core::keys::ZincMnemonic::parse(self.seed_phrase()?)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let seed = zinc_core::builder::Seed64::from_array(*mnemonic.to_seed(""));
+        let seed = self.seed()?;
         let state = self.state_snapshot();
         let network = state.network;
         let scheme = state.scheme;
@@ -2719,9 +2798,7 @@ impl ZincWasmWallet {
             _ => return Err(JsValue::from_str("Invalid import discovery branch")),
         };
 
-        let mnemonic = zinc_core::keys::ZincMnemonic::parse(self.seed_phrase()?)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let seed = zinc_core::builder::Seed64::from_array(*mnemonic.to_seed(""));
+        let seed = self.seed()?;
         let state = self.state_snapshot();
         let network = state.network;
         let scheme = state.scheme;
@@ -3003,9 +3080,7 @@ impl ZincWasmWallet {
         };
         let scope = zinc_core::restore_batch::RestoreActivityScope::parse(scope_str)
             .ok_or_else(|| JsValue::from_str("Invalid restore lookup scope"))?;
-        let mnemonic = zinc_core::keys::ZincMnemonic::parse(self.seed_phrase()?)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let seed = zinc_core::builder::Seed64::from_array(*mnemonic.to_seed(""));
+        let seed = self.seed()?;
         let state = self.state_snapshot();
         let network = state.network;
         let wallet_scheme = state.scheme;

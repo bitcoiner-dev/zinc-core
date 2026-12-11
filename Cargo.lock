@@ -3338,6 +3338,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "unicode-normalization",
  "wasm-bindgen-test",
  "web-time",
  "webpki-roots",

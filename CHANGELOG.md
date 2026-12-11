@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### BIP-39 passphrase
+- `ZincMnemonic::to_seed_with_passphrase` derives the seed for an optional
+  BIP-39 passphrase. The passphrase is used exactly as given (never trimmed),
+  NFKD-normalized as BIP-39 requires, into zeroizing memory, and bounded by
+  `MAX_BIP39_PASSPHRASE_BYTES` (1024). `validate_bip39_passphrase` checks it.
+- `WalletBuilder::from_mnemonic_with_passphrase` builds the passphrase wallet.
+  An empty passphrase builds exactly what `from_mnemonic` builds.
+- Version-3 vaults can carry the passphrase with the phrase:
+  `encrypt_wallet_secret_with_key` and `decrypt_wallet_secret_with_key`, which
+  returns the new `WalletSecret`. A vault without a passphrase is byte-for-byte
+  the same as before. A vault with one starts its plaintext with
+  `zinc-wallet-secret-v1`, so earlier releases refuse it instead of opening the
+  passphrase-less wallet.
+- `decrypt_wallet_with_key` now fails closed on a vault that holds a
+  passphrase, so no caller can rebuild that wallet from the phrase alone.
+- WASM: `ZincWasmWallet` takes an optional trailing `passphrase` argument,
+  keeps it with the phrase for account switching, discovery and restore
+  lookups, and `new_encrypted_with_key` reads it from the vault. New bindings
+  `encrypt_wallet_secret_with_key`, `decrypt_wallet_secret_with_key` (returns
+  `passphrase` and `hasPassphrase`) and `validate_bip39_passphrase`.
+
 ## [0.15.2] - 2026-12-10
 
 ### Ordinal Shield

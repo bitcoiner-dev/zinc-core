@@ -10,6 +10,7 @@ fn indexed_ownership_is_read_only_account_scoped_and_revoked_on_lock() {
         "regtest",
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         Some("dual".to_string()), None, Some(0), None, None,
+        None,
     ).unwrap();
     let addresses: serde_json::Value =
         serde_wasm_bindgen::from_value(wallet.get_addresses().unwrap()).unwrap();
@@ -55,6 +56,7 @@ fn test_get_accounts_returns_public_keys() {
         Some("unified".to_string()),
         None,
         Some(0),
+        None,
         None,
         None,
     )
@@ -107,6 +109,7 @@ fn test_get_accounts_dual_returns_public_keys() {
         Some(0),
         None,
         None,
+        None,
     )
     .expect("Failed to create wallet");
 
@@ -144,6 +147,7 @@ fn test_get_rune_balances_returns_stable_empty_array_shape() {
         Some(0),
         None,
         None,
+        None,
     )
     .expect("Failed to create wallet");
 
@@ -167,6 +171,7 @@ fn test_shared_receiver_methods_do_not_alias_trap() {
         Some("unified".to_string()),
         None,
         Some(0),
+        None,
         None,
         None,
     )
@@ -204,6 +209,7 @@ fn test_account_and_address_views_stay_coherent_after_switches() {
         Some("unified".to_string()),
         None,
         Some(0),
+        None,
         None,
         None,
     )
@@ -259,6 +265,7 @@ fn test_index_mode_addresses_follow_active_account() {
         Some("dual".to_string()),
         None,
         Some(0),
+        None,
         None,
         None,
     )

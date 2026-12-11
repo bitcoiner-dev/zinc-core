@@ -8,8 +8,10 @@
 use wasm_bindgen::JsValue;
 use wasm_bindgen_test::*;
 use zinc_core_wasm::{
-    decrypt_secret_with_key, decrypt_wallet_with_key, derive_address, encrypt_secret_with_key,
-    encrypt_wallet_with_key, generate_vault_key, validate_mnemonic, ZincWasmWallet,
+    decrypt_secret_with_key, decrypt_wallet_secret_with_key, decrypt_wallet_with_key,
+    derive_address, encrypt_secret_with_key, encrypt_wallet_secret_with_key,
+    encrypt_wallet_with_key, generate_vault_key, validate_bip39_passphrase, validate_mnemonic,
+    ZincWasmWallet,
 };
 
 const PHRASE: &str =
@@ -26,6 +28,7 @@ fn wallet() -> ZincWasmWallet {
         Some("unified".to_string()),
         None,
         Some(0),
+        None,
         None,
         None,
     )
@@ -376,6 +379,7 @@ fn analysis_wasm_serializes_typed_findings_without_warning_text_authority() {
         Some(0),
         None,
         None,
+        None,
     )
     .unwrap();
     let result: serde_json::Value = serde_json::from_str(
@@ -397,4 +401,77 @@ fn analysis_wasm_serializes_typed_findings_without_warning_text_authority() {
             .unwrap()
             .keys()
             .all(|key| ["code", "severity", "inputIndex"].contains(&key.as_str()))));
+}
+
+// ---------------- BIP-39 passphrase ----------------
+
+fn vault_key() -> String {
+    JsValue::from(generate_vault_key())
+        .as_string()
+        .expect("vault key string")
+}
+
+#[wasm_bindgen_test]
+fn passphrase_vault_round_trips_through_the_js_boundary() {
+    let key = vault_key();
+    let enc = encrypt_wallet_secret_with_key(PHRASE, " TREZOR\n", &key).expect("encrypt");
+    let out = to_json(decrypt_wallet_secret_with_key(&enc, &key).expect("decrypt"));
+    assert_eq!(out["success"], true);
+    assert_eq!(out["phrase"], PHRASE);
+    assert_eq!(out["words"].as_array().expect("words").len(), 12);
+    assert_eq!(out["passphrase"], " TREZOR\n");
+    assert_eq!(out["hasPassphrase"], true);
+    // The phrase-only reader fails closed rather than dropping the passphrase.
+    assert!(decrypt_wallet_with_key(&enc, &key).is_err());
+}
+
+#[wasm_bindgen_test]
+fn plain_vault_reads_through_the_secret_reader() {
+    let key = vault_key();
+    let enc = encrypt_wallet_with_key(PHRASE, &key).expect("encrypt");
+    let out = to_json(decrypt_wallet_secret_with_key(&enc, &key).expect("decrypt"));
+    assert_eq!(out["phrase"], PHRASE);
+    assert_eq!(out["passphrase"], "");
+    assert_eq!(out["hasPassphrase"], false);
+}
+
+#[wasm_bindgen_test]
+fn overlong_passphrase_is_refused_at_the_js_boundary() {
+    let long = "a".repeat(1025);
+    assert!(!validate_bip39_passphrase(&long));
+    assert!(encrypt_wallet_secret_with_key(PHRASE, &long, &vault_key()).is_err());
+    assert!(ZincWasmWallet::new(
+        "regtest",
+        PHRASE,
+        None,
+        None,
+        Some(0),
+        None,
+        None,
+        Some(long),
+    )
+    .is_err());
+}
+
+#[wasm_bindgen_test]
+fn passphrase_changes_the_wallet_built_at_the_js_boundary() {
+    let build = |passphrase: Option<String>| {
+        let w = ZincWasmWallet::new(
+            "regtest",
+            PHRASE,
+            Some("unified".to_string()),
+            None,
+            Some(0),
+            None,
+            None,
+            passphrase,
+        )
+        .expect("wallet");
+        to_json(w.get_addresses().expect("addresses"))["taproot"]
+            .as_str()
+            .expect("taproot")
+            .to_string()
+    };
+    assert_eq!(build(None), build(Some(String::new())));
+    assert_ne!(build(None), build(Some("TREZOR".to_string())));
 }

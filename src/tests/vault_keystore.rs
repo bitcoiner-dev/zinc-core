@@ -110,3 +110,145 @@ fn password_verifier_authenticates_without_encrypting_material() {
     assert!(verify_password(&verifier, "correct horse").unwrap());
     assert!(!verify_password(&verifier, "wrong battery").unwrap());
 }
+
+mod passphrase {
+    use super::TEST_MNEMONIC;
+    use crate::{
+        crypto, decrypt_wallet_secret_with_key, decrypt_wallet_with_key, encrypt_secret_with_key,
+        encrypt_wallet_secret_with_key, encrypt_wallet_with_key, generate_vault_key_hex,
+        ZincMnemonic, MAX_BIP39_PASSPHRASE_BYTES,
+    };
+
+    fn plaintext(vault: &str, key: &str) -> String {
+        let encrypted: crypto::EncryptedVault = serde_json::from_str(vault).unwrap();
+        let key = crate::vault::parse_vault_key_hex(key).unwrap();
+        String::from_utf8(crypto::decrypt_with_key(&encrypted, &key).unwrap().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn empty_passphrase_keeps_the_legacy_bare_phrase_vault() {
+        let key = generate_vault_key_hex();
+        let vault = encrypt_wallet_secret_with_key(TEST_MNEMONIC, "", &key).unwrap();
+        assert_eq!(plaintext(&vault, &key), TEST_MNEMONIC);
+        // Every earlier reader still opens it.
+        assert_eq!(
+            decrypt_wallet_with_key(&vault, &key).unwrap().phrase,
+            TEST_MNEMONIC
+        );
+        let secret = decrypt_wallet_secret_with_key(&vault, &key).unwrap();
+        assert_eq!(secret.phrase, TEST_MNEMONIC);
+        assert!(!secret.has_passphrase());
+    }
+
+    #[test]
+    fn legacy_vault_reads_as_no_passphrase() {
+        let key = generate_vault_key_hex();
+        let vault = encrypt_wallet_with_key(TEST_MNEMONIC, &key).unwrap();
+        let secret = decrypt_wallet_secret_with_key(&vault, &key).unwrap();
+        assert_eq!(secret.phrase, TEST_MNEMONIC);
+        assert_eq!(secret.words.len(), 12);
+        assert_eq!(secret.passphrase, "");
+    }
+
+    #[test]
+    fn passphrase_round_trips_exactly_as_entered() {
+        let key = generate_vault_key_hex();
+        for passphrase in [
+            "TREZOR",
+            " leading and trailing ",
+            "multi\nline\n",
+            "caf\u{e9} \u{1f511}",
+            "\n",
+        ] {
+            let vault = encrypt_wallet_secret_with_key(TEST_MNEMONIC, passphrase, &key).unwrap();
+            let secret = decrypt_wallet_secret_with_key(&vault, &key).unwrap();
+            assert_eq!(secret.phrase, TEST_MNEMONIC);
+            assert_eq!(secret.passphrase, passphrase);
+            assert!(secret.has_passphrase());
+        }
+    }
+
+    #[test]
+    fn phrase_only_reader_refuses_a_passphrase_vault() {
+        let key = generate_vault_key_hex();
+        let vault = encrypt_wallet_secret_with_key(TEST_MNEMONIC, "TREZOR", &key).unwrap();
+        assert!(decrypt_wallet_with_key(&vault, &key).is_err());
+        // A release that predates passphrases parses the plaintext as a mnemonic and fails.
+        assert!(ZincMnemonic::parse(&plaintext(&vault, &key)).is_err());
+    }
+
+    #[test]
+    fn overlong_passphrase_is_never_stored() {
+        let key = generate_vault_key_hex();
+        let long = "a".repeat(MAX_BIP39_PASSPHRASE_BYTES + 1);
+        assert!(encrypt_wallet_secret_with_key(TEST_MNEMONIC, &long, &key).is_err());
+    }
+
+    #[test]
+    fn noncanonical_or_malformed_secret_plaintexts_are_refused() {
+        let key = generate_vault_key_hex();
+        for body in [
+            // Empty passphrase must use the bare form.
+            format!("zinc-wallet-secret-v1\n{TEST_MNEMONIC}\n"),
+            // No passphrase separator.
+            format!("zinc-wallet-secret-v1\n{TEST_MNEMONIC}"),
+            // Non-canonical phrase spacing and case.
+            format!("zinc-wallet-secret-v1\n {TEST_MNEMONIC}\nx"),
+            format!("zinc-wallet-secret-v1\n{}\nx", TEST_MNEMONIC.to_uppercase()),
+            // Overlong passphrase.
+            format!(
+                "zinc-wallet-secret-v1\n{TEST_MNEMONIC}\n{}",
+                "a".repeat(MAX_BIP39_PASSPHRASE_BYTES + 1)
+            ),
+            // Invalid mnemonic.
+            "zinc-wallet-secret-v1\nnot a phrase\nx".to_string(),
+        ] {
+            let vault = encrypt_secret_with_key(&body, &key).unwrap();
+            assert!(
+                decrypt_wallet_secret_with_key(&vault, &key).is_err(),
+                "accepted {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn passphrase_vault_rebuilds_the_passphrase_wallet() {
+        use crate::{Network, WalletBuilder};
+        let key = generate_vault_key_hex();
+        let vault = encrypt_wallet_secret_with_key(TEST_MNEMONIC, "TREZOR", &key).unwrap();
+        let secret = decrypt_wallet_secret_with_key(&vault, &key).unwrap();
+        let mnemonic = ZincMnemonic::parse(&secret.phrase).unwrap();
+        let address = |passphrase: &str| {
+            let mut wallet = WalletBuilder::from_mnemonic_with_passphrase(
+                Network::Regtest,
+                &mnemonic,
+                passphrase,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+            wallet.next_taproot_address().unwrap().to_string()
+        };
+        let with = address(&secret.passphrase);
+        assert_eq!(with, address("TREZOR"));
+        assert_ne!(with, address(""));
+        let mut plain = WalletBuilder::from_mnemonic(Network::Regtest, &mnemonic)
+            .build()
+            .unwrap();
+        assert_eq!(
+            address(""),
+            plain.next_taproot_address().unwrap().to_string()
+        );
+    }
+
+    #[test]
+    fn wallet_secret_debug_is_redacted() {
+        let key = generate_vault_key_hex();
+        let vault = encrypt_wallet_secret_with_key(TEST_MNEMONIC, "TREZOR", &key).unwrap();
+        let shown = format!(
+            "{:?}",
+            decrypt_wallet_secret_with_key(&vault, &key).unwrap()
+        );
+        assert!(!shown.contains("TREZOR") && !shown.contains("abandon"));
+    }
+}
