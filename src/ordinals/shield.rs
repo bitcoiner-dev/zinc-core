@@ -27,6 +27,17 @@ pub struct NewInscription {
     pub body_base64: String,
     /// Index of the PSBT input that contains the inscription tapscript.
     pub input_index: usize,
+    /// The inscription whose content this one shows (envelope tag 11), as
+    /// `<txid>i<index>`. `None` when the envelope has no valid delegate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<String>,
+    /// Where `ord` would put the new inscription's sat: the envelope's
+    /// pointer when it is below the total output value, otherwise the first
+    /// sat of the input that reveals it. `vout: None` means the sat goes to
+    /// the fee or an `OP_RETURN` output. `None` when the sat flow is not
+    /// reliable, as for `inscription_destinations`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<InscriptionDestination>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +254,33 @@ pub struct AnalysisResult {
 /// Returns false if it IS inscribed (unsafe).
 pub fn is_safe_to_spend(outpoint: &OutPoint, inscribed_utxos: &HashSet<OutPoint>) -> bool {
     !inscribed_utxos.contains(outpoint)
+}
+
+/// The output, and the offset inside it, holding absolute sat `offset` of a
+/// transaction's outputs. `vout: None` when the sat is past every output (it
+/// goes to the fee) or lands in an `OP_RETURN` output.
+fn new_inscription_destination(outputs: &[bitcoin::TxOut], offset: u64) -> InscriptionDestination {
+    let mut start = 0u64;
+    for (vout, output) in outputs.iter().enumerate() {
+        let end = start.saturating_add(output.value.to_sat());
+        if offset < end {
+            return match u32::try_from(vout) {
+                Ok(vout) if !output.script_pubkey.is_op_return() => InscriptionDestination {
+                    vout: Some(vout),
+                    offset: offset - start,
+                },
+                _ => InscriptionDestination {
+                    vout: None,
+                    offset: 0,
+                },
+            };
+        }
+        start = end;
+    }
+    InscriptionDestination {
+        vout: None,
+        offset: 0,
+    }
 }
 
 /// Analyze full PSBT sat flow and inscription movement.
@@ -740,6 +778,8 @@ pub fn analyze_psbt_with_scope(
     let mut inputs_info = Vec::new();
     let mut outputs_info = Vec::new();
     let mut new_inscriptions = Vec::new();
+    // Per new inscription: (pointer, first sat of its input), both absolute.
+    let mut new_inscription_offsets: Vec<(Option<u64>, u64)> = Vec::new();
 
     // Check SIGHASH safety
     // Only checking ECDSA sighash for now as we key off psbt.inputs[i].sighash_type
@@ -937,6 +977,7 @@ pub fn analyze_psbt_with_scope(
         for (script, _) in input.tap_scripts.values() {
             use base64::{engine::general_purpose::STANDARD, Engine as _};
             for envelope in super::envelope::parse_envelopes(script) {
+                new_inscription_offsets.push((envelope.pointer, accumulated_input_offset));
                 new_inscriptions.push(NewInscription {
                     content_type: envelope
                         .content_type
@@ -944,6 +985,8 @@ pub fn analyze_psbt_with_scope(
                         .unwrap_or_else(|| "Unknown".to_string()),
                     body_base64: STANDARD.encode(envelope.body.unwrap_or_default()),
                     input_index: i,
+                    delegate: envelope.delegate,
+                    destination: None,
                 });
             }
         }
@@ -1076,6 +1119,20 @@ pub fn analyze_psbt_with_scope(
 
     // 3. Check for Burns (Fees)
     let total_output_value = current_output_offset;
+
+    // Place each new inscription the way `ord` does: a pointer counts only
+    // when it is below the total output value.
+    for (inscription, (pointer, input_start)) in
+        new_inscriptions.iter_mut().zip(&new_inscription_offsets)
+    {
+        let absolute = pointer
+            .filter(|pointer| *pointer < total_output_value)
+            .unwrap_or(*input_start);
+        inscription.destination = Some(new_inscription_destination(
+            &analysis_psbt.unsigned_tx.output,
+            absolute,
+        ));
+    }
     if total_input_value >= total_output_value {
         fee_sats = total_input_value - total_output_value;
     }
@@ -1183,6 +1240,9 @@ pub fn analyze_psbt_with_scope(
 
         inscription_destinations.clear();
         inscriptions_burned.clear();
+        for inscription in &mut new_inscriptions {
+            inscription.destination = None;
+        }
         fee_sats = 0;
         for output in &mut outputs_info {
             output.inscriptions.clear();
