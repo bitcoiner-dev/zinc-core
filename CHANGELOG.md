@@ -15,7 +15,12 @@ All notable changes to this project will be documented in this file.
   the transaction against the returned `RuneBatchTransferIntent` before signing:
   every approved Rune must arrive alone and in the approved amount on its
   approved output, every other output must be the runestone or belong to the
-  wallet, and nothing may be burned. Software signers only in this release.
+  wallet, and nothing may be burned.
+- Hardware wallets: `create_external_rune_batch_transfer` builds the same
+  transaction for a wallet whose keys live on an external signer, and
+  `prepare_external_rune_batch_transfer_signing_request` runs the same check
+  before the PSBT may reach the device. A wallet that only watches one address
+  is refused. The Companion protocol has no batch operation yet.
 - A batch must fit a runestone script of at most
   `MAX_STANDARD_RUNESTONE_SCRIPT_BYTES` (83). A larger request is refused with
   the number that fits; `rune_batch_transfer_capacity` returns that number so a

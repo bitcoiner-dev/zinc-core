@@ -6,6 +6,10 @@ mod tests {
         WalletBuilder, WalletKind, ZincWallet, MAX_STANDARD_RUNESTONE_SCRIPT_BYTES,
     };
     use crate::error::ZincError;
+    use crate::external_signing::{
+        ExternalSignerCapabilitiesV2, ExternalSignerInputPolicyV2, ExternalSigningInputTypeV1,
+        ExternalSigningOutputTypeV1, PrepareExternalSigningErrorV2,
+    };
     use crate::ordinals::shield::{AnalysisResult, WarningLevel};
     use crate::ordinals::types::{Inscription, Satpoint};
     use base64::Engine;
@@ -621,5 +625,367 @@ mod tests {
         wallet
             .sign_rune_batch_transfer_psbt(&result.psbt, &result.intent, Some(finalize()))
             .unwrap();
+    }
+
+    /// The capability set of a hardware signer that handles Taproot key-path
+    /// inputs and, when `runestones` is set, runestone outputs.
+    fn device_capabilities(runestones: bool) -> ExternalSignerCapabilitiesV2 {
+        let mut capabilities = ExternalSignerCapabilitiesV2::deny_all("test:hardware");
+        capabilities.input_signing_policies = vec![ExternalSignerInputPolicyV2 {
+            input_type: ExternalSigningInputTypeV1::P2trKeyPath,
+            supported_sighash_types: [0].into_iter().collect(),
+            default_sighash_type: 0,
+        }];
+        capabilities
+            .supported_output_types
+            .insert(ExternalSigningOutputTypeV1::P2tr);
+        if runestones {
+            capabilities
+                .supported_output_types
+                .insert(ExternalSigningOutputTypeV1::Runestone);
+        }
+        capabilities
+    }
+
+    #[test]
+    fn a_hardware_wallet_builds_a_batch_only_through_the_external_signer_entry() {
+        let coins: &[(u64, &[(&str, u128)])] = &[
+            (10_000, &[(DOG, 100)]),
+            (10_000, &[(CAT, 50)]),
+            (50_000, &[]),
+        ];
+        let request = batch(&[(DOG, "60"), (CAT, "50")]);
+
+        let (software, _) = rune_wallet(coins);
+        let expected = software.create_rune_batch_transfer(&request).unwrap();
+
+        let (mut hardware, _) = rune_wallet(coins);
+        hardware.signer.set_kind_for_test(WalletKind::Hardware {
+            fingerprint: [0; 4],
+            taproot_external: "test-descriptor".to_string(),
+            payment_external: None,
+        });
+        assert!(matches!(
+            hardware.create_rune_batch_transfer(&request),
+            Err(ZincError::CapabilityMissing)
+        ));
+        let result = hardware
+            .create_external_rune_batch_transfer(&request)
+            .unwrap();
+        // The same transaction and the same approval as a software wallet builds.
+        assert_eq!(result.psbt, expected.psbt);
+        assert_eq!(result.intent, expected.intent);
+        // Its keys are on the device, so it cannot sign here.
+        assert_eq!(
+            hardware
+                .sign_rune_batch_transfer_psbt(&result.psbt, &result.intent, None)
+                .unwrap_err(),
+            ZincError::CapabilityMissing.to_string()
+        );
+
+        let (mut address_only, _) = rune_wallet(coins);
+        address_only
+            .signer
+            .set_kind_for_test(WalletKind::WatchAddress(recipient()));
+        for refused in [
+            address_only.create_rune_batch_transfer(&request),
+            address_only.create_external_rune_batch_transfer(&request),
+        ] {
+            assert!(matches!(refused, Err(ZincError::CapabilityMissing)));
+        }
+    }
+
+    #[test]
+    fn a_batch_is_checked_before_the_device_and_its_signatures_verify() {
+        let (mut wallet, _) = rune_wallet(&[
+            (10_000, &[(DOG, 100), (PUPS, 9)]),
+            (10_000, &[(CAT, 50)]),
+            (50_000, &[]),
+        ]);
+        let result = wallet
+            .create_external_rune_batch_transfer(&batch(&[(DOG, "60"), (CAT, "50")]))
+            .unwrap();
+        let unsigned = decode_psbt(&result.psbt);
+        let enriched = wallet.enrich_psbt_key_origins(&result.psbt).unwrap();
+
+        let request = wallet
+            .prepare_external_rune_batch_transfer_signing_request(
+                &enriched,
+                &result.intent,
+                None,
+                &device_capabilities(true),
+            )
+            .unwrap();
+        let prepared = decode_psbt(&request.prepared_psbt_base64);
+        assert_eq!(prepared.unsigned_tx, unsigned.unsigned_tx);
+        let mut device_inputs: Vec<usize> = request
+            .device_signing_passes
+            .iter()
+            .flat_map(|pass| pass.input_indices.clone())
+            .collect();
+        device_inputs.sort_unstable();
+        assert_eq!(
+            device_inputs,
+            (0..unsigned.unsigned_tx.input.len()).collect::<Vec<_>>()
+        );
+
+        // Play the device: sign each pass and hand back only its signatures.
+        let returned: Vec<String> = request
+            .device_signing_passes
+            .iter()
+            .map(|pass| {
+                let signed = decode_psbt(
+                    &wallet
+                        .sign_psbt(
+                            &request.prepared_psbt_base64,
+                            Some(SignOptions {
+                                sign_inputs: Some(pass.input_indices.clone()),
+                                ..Default::default()
+                            }),
+                        )
+                        .unwrap(),
+                );
+                let mut device = decode_psbt(&pass.psbt_base64);
+                for &index in &pass.input_indices {
+                    device.inputs[index].tap_key_sig = signed.inputs[index].tap_key_sig;
+                }
+                encode_psbt(&device)
+            })
+            .collect();
+        let verified = decode_psbt(
+            &wallet
+                .verify_external_signing_passes(
+                    &request.prepared_psbt_base64,
+                    &returned,
+                    None,
+                    true,
+                )
+                .unwrap(),
+        );
+        assert_eq!(verified.unsigned_tx, unsigned.unsigned_tx);
+        assert!(verified
+            .inputs
+            .iter()
+            .all(|input| input.final_script_witness.is_some()));
+        // The finished transaction still delivers exactly what was approved.
+        wallet
+            .validate_rune_batch_transfer_psbt(&verified, &result.intent)
+            .unwrap();
+
+        // A changed transaction or approval never reaches the device.
+        let mut redirected = unsigned.clone();
+        redirected.unsigned_tx.output[2].script_pubkey = attacker().script_pubkey();
+        let more = with_edicts(&unsigned, vec![edict(DOG, 61, 2), edict(CAT, 50, 3)]);
+        for altered in [redirected, more] {
+            let error = wallet
+                .prepare_external_rune_batch_transfer_signing_request(
+                    &encode_psbt(&altered),
+                    &result.intent,
+                    None,
+                    &device_capabilities(true),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&error, PrepareExternalSigningErrorV2::PreparationFailed { message }
+                    if message.contains("Security Violation")),
+                "{error}"
+            );
+        }
+        let mut larger = result.intent.clone();
+        larger.transfers[0].amount = "61".to_string();
+        assert!(wallet
+            .prepare_external_rune_batch_transfer_signing_request(
+                &enriched,
+                &larger,
+                None,
+                &device_capabilities(true),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("amount mismatch"));
+
+        // A signer that has not declared runestone support is not sent one.
+        assert!(matches!(
+            wallet.prepare_external_rune_batch_transfer_signing_request(
+                &enriched,
+                &result.intent,
+                None,
+                &device_capabilities(false),
+            ),
+            Err(PrepareExternalSigningErrorV2::CapabilityRejected { .. })
+        ));
+    }
+
+    /// The layout of a hardware account: Runes on the Taproot side, the fee
+    /// coin and the BTC change on the native-segwit payment side.
+    #[test]
+    fn a_two_sided_hardware_account_signs_a_batch_in_one_pass_per_side() {
+        let mut wallet = WalletBuilder::from_seed(Network::Bitcoin, Seed64::from_array([0; 64]))
+            .with_scheme(AddressScheme::Dual)
+            .build()
+            .unwrap();
+        let vault_script = wallet
+            .vault_wallet
+            .reveal_next_address(KeychainKind::External)
+            .address
+            .script_pubkey();
+        let payment_script = wallet
+            .payment_wallet
+            .as_mut()
+            .unwrap()
+            .reveal_next_address(KeychainKind::External)
+            .address
+            .script_pubkey();
+        let coins = [
+            dummy_tx(10_000, vault_script.clone(), 1),
+            dummy_tx(10_000, vault_script, 2),
+            dummy_tx(50_000, payment_script, 3),
+        ];
+        for (index, tx) in coins.iter().enumerate() {
+            let mut graph = TxGraph::<ConfirmationBlockTime>::default();
+            let _ = graph.insert_tx(tx.clone());
+            let _ = graph.insert_anchor(
+                tx.compute_txid(),
+                ConfirmationBlockTime {
+                    block_id: BlockId {
+                        height: 100,
+                        hash: BlockHash::all_zeros(),
+                    },
+                    confirmation_time: 1_000,
+                },
+            );
+            let side = if index == 2 {
+                wallet.payment_wallet.as_mut().unwrap()
+            } else {
+                &mut wallet.vault_wallet
+            };
+            side.apply_update(bdk_wallet::Update {
+                tx_update: graph.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        wallet.mark_current_wallet_outpoints_classified_for_test();
+        let outpoints: Vec<OutPoint> = coins
+            .iter()
+            .map(|tx| OutPoint::new(tx.compute_txid(), 0))
+            .collect();
+        for (outpoint, rune) in [(outpoints[0], (DOG, 100)), (outpoints[1], (CAT, 50))] {
+            wallet
+                .outpoint_runes
+                .insert(outpoint, vec![(rune.0.to_string(), rune.1)]);
+            wallet.inscribed_utxos.insert(outpoint);
+        }
+        let mainnet_recipient =
+            WalletBuilder::from_seed(Network::Bitcoin, Seed64::from_array([1; 64]))
+                .with_scheme(AddressScheme::Unified)
+                .build()
+                .unwrap()
+                .peek_taproot_address(0);
+
+        let result = wallet
+            .create_external_rune_batch_transfer(&CreateRuneBatchTransferRequest {
+                transfers: items(&[(DOG, "60"), (CAT, "50")]),
+                recipient: mainnet_recipient.to_string(),
+                fee_rate_sat_vb: 2.0,
+                postage_sats: None,
+            })
+            .unwrap();
+        let unsigned = decode_psbt(&result.psbt);
+        assert_eq!(
+            result.cardinal_input_outpoints,
+            vec![outpoints[2].to_string()]
+        );
+        // Outputs: 0 runestone, 1 Rune change, 2 DOG, 3 CAT, 4 BTC change.
+        assert_eq!(unsigned.unsigned_tx.output.len(), 5);
+        let btc_change = &unsigned.unsigned_tx.output[4].script_pubkey;
+        assert!(btc_change.is_p2wpkh());
+        assert!(wallet
+            .payment_wallet
+            .as_ref()
+            .unwrap()
+            .is_mine(btc_change.clone()));
+
+        // What the Ledger adapter declares for these input and output kinds.
+        let mut ledger = device_capabilities(true);
+        ledger
+            .input_signing_policies
+            .push(ExternalSignerInputPolicyV2 {
+                input_type: ExternalSigningInputTypeV1::P2wpkh,
+                supported_sighash_types: [1].into_iter().collect(),
+                default_sighash_type: 1,
+            });
+        ledger
+            .supported_output_types
+            .insert(ExternalSigningOutputTypeV1::P2wpkh);
+
+        let enriched = wallet.enrich_psbt_key_origins(&result.psbt).unwrap();
+        let request = wallet
+            .prepare_external_rune_batch_transfer_signing_request(
+                &enriched,
+                &result.intent,
+                None,
+                &ledger,
+            )
+            .unwrap();
+        let mut passes: Vec<(&str, Vec<usize>)> = request
+            .device_signing_passes
+            .iter()
+            .map(|pass| (pass.account_path.as_str(), pass.input_indices.clone()))
+            .collect();
+        passes.sort();
+        assert_eq!(
+            passes,
+            vec![("m/84'/0'/0'", vec![2]), ("m/86'/0'/0'", vec![0, 1])]
+        );
+
+        let returned: Vec<String> = request
+            .device_signing_passes
+            .iter()
+            .map(|pass| {
+                let signed = decode_psbt(
+                    &wallet
+                        .sign_psbt(
+                            &request.prepared_psbt_base64,
+                            Some(SignOptions {
+                                sign_inputs: Some(pass.input_indices.clone()),
+                                ..Default::default()
+                            }),
+                        )
+                        .unwrap(),
+                );
+                let mut device = decode_psbt(&pass.psbt_base64);
+                for &index in &pass.input_indices {
+                    device.inputs[index].tap_key_sig = signed.inputs[index].tap_key_sig;
+                    device.inputs[index]
+                        .partial_sigs
+                        .clone_from(&signed.inputs[index].partial_sigs);
+                }
+                encode_psbt(&device)
+            })
+            .collect();
+        let verified = decode_psbt(
+            &wallet
+                .verify_external_signing_passes(
+                    &request.prepared_psbt_base64,
+                    &returned,
+                    None,
+                    true,
+                )
+                .unwrap(),
+        );
+        assert_eq!(verified.unsigned_tx, unsigned.unsigned_tx);
+        wallet
+            .validate_rune_batch_transfer_psbt(&verified, &result.intent)
+            .unwrap();
+        // One side's signatures alone are not accepted.
+        assert!(wallet
+            .verify_external_signing_passes(
+                &request.prepared_psbt_base64,
+                &returned[..1],
+                None,
+                true
+            )
+            .is_err());
     }
 }

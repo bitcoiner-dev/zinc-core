@@ -172,6 +172,30 @@ impl ZincWallet {
         &self,
         request: &CreateRuneBatchTransferRequest,
     ) -> Result<RuneBatchTransferResult, ZincError> {
+        self.create_rune_batch_transfer_with_signer_policy(request, false)
+    }
+
+    /// Construct a batch Rune transfer for a wallet whose keys live on an
+    /// external signer, such as a hardware device.
+    ///
+    /// Such a wallet holds the complete public descriptors and verified
+    /// Ordinals state, so the transaction is built and validated exactly as
+    /// [`Self::create_rune_batch_transfer`] does. The result must go through
+    /// [`Self::prepare_external_rune_batch_transfer_signing_request`] before
+    /// it reaches the device. A wallet that only watches a single address is
+    /// refused.
+    pub fn create_external_rune_batch_transfer(
+        &self,
+        request: &CreateRuneBatchTransferRequest,
+    ) -> Result<RuneBatchTransferResult, ZincError> {
+        self.create_rune_batch_transfer_with_signer_policy(request, true)
+    }
+
+    fn create_rune_batch_transfer_with_signer_policy(
+        &self,
+        request: &CreateRuneBatchTransferRequest,
+        allow_external_signer: bool,
+    ) -> Result<RuneBatchTransferResult, ZincError> {
         use bitcoin::{ScriptBuf, Sequence, TxIn, TxOut, Witness};
         use ordinals::Artifact;
 
@@ -181,7 +205,7 @@ impl ZincWallet {
                     .to_string(),
             ));
         }
-        if self.signer.is_watch() {
+        if self.signer.is_watch() && !(allow_external_signer && self.signer.is_hardware()) {
             return Err(ZincError::CapabilityMissing);
         }
 
