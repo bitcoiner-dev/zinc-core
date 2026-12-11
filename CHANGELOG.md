@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-11
+
 ### Restore evidence
 - `ZincWallet::peek_change_addresses` peeks the change (internal-keychain)
   addresses at an index for every owned branch.
