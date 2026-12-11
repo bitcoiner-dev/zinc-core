@@ -3050,6 +3050,90 @@ impl ZincWasmWallet {
         }))
     }
 
+    /// Restore evidence: whether hardened account 0 of this wallet's purpose
+    /// has ever used its change chain (`/1/*`). Wallets that give each account
+    /// one fixed address (indexed layouts) send change back to that address,
+    /// so change history marks a wallet that rotated addresses within one
+    /// account. Probes change indices `0..address_scan_depth` for every owned
+    /// role and stops at the first address with history.
+    ///
+    /// Response: `{ version: 1, complete: true, firstActiveChangeIndex }`, with
+    /// `firstActiveChangeIndex` null when no change address had history. A
+    /// deadline or backend failure rejects; it never reports "no change".
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = probeChangeActivity)]
+    pub fn probe_change_activity(
+        &self,
+        esplora_url: String,
+        address_scan_depth: u32,
+        timeout_ms: u32,
+    ) -> Result<js_sys::Promise, JsValue> {
+        self.check_vitality()?;
+        // The wallet's own seed, with its BIP-39 passphrase.
+        let seed = self.seed()?;
+        let state = self.state_snapshot();
+        const MAX_CHANGE_SCAN_DEPTH: u32 = 200;
+        const MAX_TIMEOUT_MS: u32 = 300_000;
+        let scan_depth = address_scan_depth.clamp(1, MAX_CHANGE_SCAN_DEPTH);
+        let deadline_ms = js_sys::Date::now() + f64::from(timeout_ms.clamp(1, MAX_TIMEOUT_MS));
+        let zwallet = WalletBuilder::from_seed(state.network, seed)
+            .with_scheme(state.scheme)
+            .with_derivation_mode(DerivationMode::Account)
+            .with_payment_address_type(state.payment_address_type)
+            .with_account_index(0)
+            .build()
+            .map_err(|e| JsValue::from_str(&e))?;
+        let batches: Vec<Vec<String>> = (0..scan_depth)
+            .map(|index| {
+                zwallet
+                    .peek_change_addresses(index)
+                    .into_iter()
+                    .map(|address| address.to_string())
+                    .collect()
+            })
+            .collect();
+
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let client = reqwest::Client::new();
+            let found = first_active_receive_index_from_scan_strict(scan_depth, |index| {
+                let addresses = batches[index as usize].clone();
+                let client = client.clone();
+                let esplora_url = esplora_url.clone();
+                async move {
+                    for address in addresses {
+                        let url = format!("{}/address/{}", esplora_url, address);
+                        if probe_esplora_address_activity(&client, url, deadline_ms).await? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+            })
+            .await;
+            let first_active_change_index = match found {
+                Ok(index) => index,
+                Err(AccountDiscoveryProbeError::Deadline) => {
+                    return Err(JsValue::from_str("Change probe reached its deadline"));
+                }
+                Err(AccountDiscoveryProbeError::RetiredScope) => {
+                    return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                }
+                Err(AccountDiscoveryProbeError::BackendFailure(failure)) => {
+                    return Err(backend_failure_to_js(&failure));
+                }
+                #[cfg(all(test, not(target_arch = "wasm32")))]
+                Err(AccountDiscoveryProbeError::Backend) => {
+                    return Err(JsValue::from_str("Change probe backend request failed"));
+                }
+            };
+            Ok(serde_wasm_bindgen::to_value(&serde_json::json!({
+                "version": ACCOUNT_DISCOVERY_SCHEMA_V1,
+                "complete": true,
+                "firstActiveChangeIndex": first_active_change_index,
+            }))?)
+        }))
+    }
+
     /// Restore-only batched scan for the wallet search. It shares no state with
     /// `discoverImportPath`, keeps that method's response and progress contract,
     /// and answers each account with one group lookup instead of per-address

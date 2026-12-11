@@ -136,3 +136,52 @@ fn account_preview_pages_preserve_identity_and_do_not_reveal_addresses() {
         );
     }
 }
+
+/// Restore evidence peeks hardened account 0's change chain (chain 1); it must
+/// match Core's layout derivation for each owned branch and never fall back to
+/// the receive chain.
+#[test]
+fn change_address_peeks_match_layout_derivation() {
+    use zinc_core::{derive_layout_addresses, BranchSpec, DerivationMode, LayoutSpec, ScriptKind};
+    let seed = Seed64::from_array([7u8; 64]);
+    let taproot = BranchSpec {
+        purpose: 86,
+        script: ScriptKind::Tr,
+    };
+    let native = BranchSpec {
+        purpose: 84,
+        script: ScriptKind::Wpkh,
+    };
+    for (scheme, payment) in [
+        (AddressScheme::Dual, Some(native)),
+        (AddressScheme::Unified, None),
+    ] {
+        let wallet = WalletBuilder::from_seed(Network::Regtest, seed.clone())
+            .with_scheme(scheme)
+            .with_derivation_mode(DerivationMode::Account)
+            .build()
+            .expect("wallet");
+        let layout = LayoutSpec {
+            vault: taproot,
+            payment,
+            derivation_mode: DerivationMode::Account,
+        };
+        let change =
+            derive_layout_addresses(Network::Regtest, &seed, &layout, 0, 1, 0, 3).expect("change");
+        let receive =
+            derive_layout_addresses(Network::Regtest, &seed, &layout, 0, 0, 0, 3).expect("receive");
+        for index in 0..3u32 {
+            let peeked: Vec<String> = wallet
+                .peek_change_addresses(index)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let mut expected = vec![change.vault[index as usize].clone()];
+            if let Some(payment) = &change.payment {
+                expected.push(payment[index as usize].clone());
+            }
+            assert_eq!(peeked, expected);
+            assert!(!peeked.contains(&receive.vault[index as usize]));
+        }
+    }
+}

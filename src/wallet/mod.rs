@@ -1007,6 +1007,26 @@ impl ZincWallet {
         }
     }
 
+    /// Peek the change (internal-keychain) addresses at `index`: taproot, then
+    /// payment in dual mode. Empty for fixed-index and watched wallets, which
+    /// have no change chain of their own.
+    pub fn peek_change_addresses(&self, index: u32) -> Vec<Address> {
+        if self.watched_address().is_some() || self.fixed_index().is_some() {
+            return Vec::new();
+        }
+        let mut addresses = vec![
+            self.vault_wallet
+                .peek_address(KeychainKind::Internal, index)
+                .address,
+        ];
+        if self.scheme == AddressScheme::Dual {
+            if let Some(wallet) = &self.payment_wallet {
+                addresses.push(wallet.peek_address(KeychainKind::Internal, index).address);
+            }
+        }
+        addresses
+    }
+
     /// Export a persistence snapshot containing merged loaded+staged changesets.
     pub fn export_changeset(&self) -> Result<ZincPersistence, String> {
         // 1. Vault: Start with loaded changeset, merge staged changes

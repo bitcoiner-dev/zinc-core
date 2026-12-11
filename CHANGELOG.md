@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Restore evidence
+- `ZincWallet::peek_change_addresses` peeks the change (internal-keychain)
+  addresses at an index for every owned branch.
+- WASM: opt-in `probeChangeActivity(esploraUrl, depth, timeoutMs)` reports the
+  first change index of hardened account 0 with history, or null. It uses the
+  wallet's seed with its passphrase. A deadline or backend failure rejects; it
+  is never reported as an empty change chain. Restore uses it to tell wallets
+  that send change back to the paying address from ones that rotate addresses.
+
 ### BIP-39 passphrase
 - `ZincMnemonic::to_seed_with_passphrase` derives the seed for an optional
   BIP-39 passphrase. The passphrase is used exactly as given (never trimmed),
