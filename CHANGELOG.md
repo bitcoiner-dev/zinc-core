@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Runes
+- **Batch Rune transfer.** `create_rune_batch_transfer` builds one transaction
+  that sends two or more Runes to one recipient. Each Rune goes to its own
+  recipient output, named by its own edict. Amounts not sent, and any other Rune
+  on the spent coins, return to a wallet-owned output. Coins that also hold an
+  inscription or a protected rare sat are never spent, and Rune postage never
+  funds the fee, as in the single-Rune transfer.
+- `validate_rune_batch_transfer_psbt` and `sign_rune_batch_transfer_psbt` check
+  the transaction against the returned `RuneBatchTransferIntent` before signing:
+  every approved Rune must arrive alone and in the approved amount on its
+  approved output, every other output must be the runestone or belong to the
+  wallet, and nothing may be burned. Software signers only in this release.
+- A batch must fit a runestone script of at most
+  `MAX_STANDARD_RUNESTONE_SCRIPT_BYTES` (83). A larger request is refused with
+  the number that fits; `rune_batch_transfer_capacity` returns that number so a
+  caller can split a selection.
+- `rune_sendable_balances` reports, per Rune, the total, the amount a transfer
+  can move now, and the amounts held with inscriptions or with rare sats.
+- WASM: `createRuneBatchTransfer`, `signRuneBatchTransferPsbt`,
+  `runeBatchTransferCapacity` and `runeSendableBalances`.
+- The single-Rune transfer and its validator are unchanged.
+
 ## [0.15.2] - 2026-12-10
 
 ### Ordinal Shield

@@ -4,8 +4,9 @@ use super::external_ops::verify_external_input_signatures;
 use crate::error::ZincError;
 use crate::wallet::{
     wasm_now_secs, ApprovedRevealLeaf, BatchRevealInput, BitcoinTransferIntent,
-    ConstructedTransactionIntent, RuneTransferIntent, SignOptions, ZincWallet,
-    ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS, ABSURD_UNESTIMATED_FEE_SATS, LOG_TARGET_BUILDER,
+    ConstructedTransactionIntent, RuneBatchTransferIntent, RuneTransferIntent, SignOptions,
+    ZincWallet, ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS, ABSURD_UNESTIMATED_FEE_SATS,
+    LOG_TARGET_BUILDER,
 };
 use bdk_wallet::signer::SignersContainer;
 use bdk_wallet::{KeychainKind, Wallet};
@@ -1799,6 +1800,27 @@ impl ZincWallet {
         self.validate_rune_transfer_psbt(&psbt, intent)
             .map_err(|e| format!("Security Violation: {e}"))?;
         self.sign_psbt_with_policy(psbt_base64, options, true)
+    }
+
+    /// Sign an internally constructed batch Rune transfer after revalidating
+    /// every approved delivery, wallet ownership of all other outputs, and the
+    /// zero-burn contract. A batch always carries a runestone, so the Rune
+    /// default-transfer allowance is not granted.
+    pub fn sign_rune_batch_transfer_psbt(
+        &mut self,
+        psbt_base64: &str,
+        intent: &RuneBatchTransferIntent,
+        options: Option<SignOptions>,
+    ) -> Result<String, String> {
+        use base64::Engine;
+
+        let psbt_bytes = base64::engine::general_purpose::STANDARD
+            .decode(psbt_base64)
+            .map_err(|e| format!("Invalid base64: {e}"))?;
+        let psbt = Psbt::deserialize(&psbt_bytes).map_err(|e| format!("Invalid PSBT: {e}"))?;
+        self.validate_rune_batch_transfer_psbt(&psbt, intent)
+            .map_err(|e| format!("Security Violation: {e}"))?;
+        self.sign_psbt_with_policy(psbt_base64, options, false)
     }
 
     /// Sign an internally constructed Bitcoin transfer only after revalidating

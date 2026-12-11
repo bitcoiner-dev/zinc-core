@@ -214,16 +214,18 @@ pub use wallet::{
     CoinControlIntentRequest, CompanionPublicAccountExport, CompanionRoutineChangeFact,
     CompanionRoutineDescriptorSlot, CompanionRoutineInputFact, CompanionRoutineWalletSnapshot,
     ConstructedTransactionIntent, ConstructedTransactionIntentRequest, CpfpIntentDetails,
-    CpfpIntentRequest, CreatePsbtRequest, CreatePsbtTransportRequest, CreateRuneTransferRequest,
-    DerivationMode, DiscoveryAccountPlan, DiscoveryContext, ExactTransactionOutput,
-    ExactTransactionTemplate, InscriptionTransferConstructionSnapshot,
-    InscriptionTransferFeeInputFact, InscriptionTransferInputFact,
-    InscriptionTransferIntentDetails, InscriptionTransferIntentRequest, OfferBuildResultV1,
-    PaymentAddressType, ProfileMode, RuneTransferIntent, RuneTransferResult, ScanPolicy,
-    SignOptions, SigningAddressConstraintV1, SmartSendWithSalvageIntentDetails,
+    CpfpIntentRequest, CreatePsbtRequest, CreatePsbtTransportRequest,
+    CreateRuneBatchTransferRequest, CreateRuneTransferRequest, DerivationMode,
+    DiscoveryAccountPlan, DiscoveryContext, ExactTransactionOutput, ExactTransactionTemplate,
+    InscriptionTransferConstructionSnapshot, InscriptionTransferFeeInputFact,
+    InscriptionTransferInputFact, InscriptionTransferIntentDetails,
+    InscriptionTransferIntentRequest, OfferBuildResultV1, PaymentAddressType, ProfileMode,
+    RuneBatchTransferIntent, RuneBatchTransferItem, RuneBatchTransferOutput,
+    RuneBatchTransferResult, RuneSendableBalance, RuneTransferIntent, RuneTransferResult,
+    ScanPolicy, SignOptions, SigningAddressConstraintV1, SmartSendWithSalvageIntentDetails,
     SmartSendWithSalvageIntentRequest, SyncRequestType, WalletBuilder, ZincBalance,
     ZincPersistence, ZincSyncRequest, ZincWallet, ABSURD_FEE_RATE_SAT_VB, ABSURD_FEE_SATS,
-    MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS,
+    MAX_COMPANION_ROUTINE_FACT_AGE_SECONDS, MAX_STANDARD_RUNESTONE_SCRIPT_BYTES,
 };
 
 // Re-export bitcoin types we use
@@ -237,6 +239,7 @@ pub mod tests {
     pub mod external_operation_tests;
     pub mod external_return_tests;
     pub mod policy_refusals;
+    pub mod rune_batch_transfer;
     pub mod rune_transfer;
     pub mod scoped_signing;
     pub mod v3_funding;

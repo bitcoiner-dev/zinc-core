@@ -275,6 +275,96 @@ pub struct RuneTransferResult {
     pub analysis: crate::ordinals::shield::AnalysisResult,
 }
 
+/// One Rune and amount in a batch transfer request.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuneBatchTransferItem {
+    /// Canonical Rune ID in `block:tx` form.
+    pub rune_id: String,
+    /// Raw base-unit amount as a decimal string.
+    pub amount: String,
+}
+
+/// Transport-safe request for sending several Runes to one recipient in one
+/// transaction.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateRuneBatchTransferRequest {
+    /// The Runes to send, at least two, each at most once.
+    pub transfers: Vec<RuneBatchTransferItem>,
+    /// Recipient address. Every Rune goes to this address.
+    pub recipient: String,
+    /// Fee rate in sat/vB. Fractional (sub-sat) rates are supported.
+    pub fee_rate_sat_vb: f64,
+    /// Optional postage override. Defaults to 546 sats and is raised to the
+    /// scripts' minimum non-dust value when necessary.
+    #[serde(default)]
+    pub postage_sats: Option<u64>,
+}
+
+/// One approved delivery in a batch transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuneBatchTransferOutput {
+    /// Canonical Rune ID in `block:tx` form.
+    pub rune_id: String,
+    /// Raw base-unit amount as a decimal string.
+    pub amount: String,
+    /// Output which must receive exactly `amount` of `rune_id` and no other Rune.
+    pub recipient_vout: u32,
+}
+
+/// Exact batch Rune transfer contract carried across UI/WASM/signing boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuneBatchTransferIntent {
+    /// Network-checked recipient address of every approved output.
+    pub recipient: String,
+    /// One approved delivery per Rune.
+    pub transfers: Vec<RuneBatchTransferOutput>,
+}
+
+/// Audited batch Rune transfer construction result.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuneBatchTransferResult {
+    /// Unsigned PSBT encoded as base64.
+    pub psbt: String,
+    /// Exact fee in satoshis.
+    pub fee_sats: u64,
+    /// Estimated signed virtual size.
+    pub vsize: u64,
+    /// Postage attached to each recipient output and to Rune change.
+    pub postage_sats: u64,
+    /// Deterministically selected Rune-bearing inputs.
+    pub rune_input_outpoints: Vec<String>,
+    /// Additional cardinal-only inputs selected to pay postage/fees.
+    pub cardinal_input_outpoints: Vec<String>,
+    /// Intent callers must pass back when signing.
+    pub intent: RuneBatchTransferIntent,
+    /// Wallet-owned Rune change output, when needed.
+    pub rune_change_vout: Option<u32>,
+    /// Shield analysis of the validated transaction.
+    pub analysis: crate::ordinals::shield::AnalysisResult,
+}
+
+/// A Rune balance split by whether a transfer can move it now. Amounts are raw
+/// base units as decimal strings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuneSendableBalance {
+    /// Canonical Rune ID in `block:tx` form.
+    pub rune_id: String,
+    /// Everything the wallet's verified state holds.
+    pub total: String,
+    /// What a transfer can spend now.
+    pub sendable: String,
+    /// Held on outputs that also carry an inscription; never spent by a Rune transfer.
+    pub held_with_inscriptions: String,
+    /// Held on outputs that carry a protected rare sat; never spent by a Rune transfer.
+    pub held_with_rare_sats: String,
+}
+
 impl ZincWallet {
     /// Revalidate an engine-issued ordinary transfer intent against exact PSBT bytes.
     pub fn validate_bitcoin_transfer_psbt(

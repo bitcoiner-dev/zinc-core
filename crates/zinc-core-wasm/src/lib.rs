@@ -3416,6 +3416,73 @@ impl ZincWasmWallet {
         }
     }
 
+    /// Build and fully audit one unsigned transaction sending several Runes
+    /// to one recipient, each Rune on its own recipient output.
+    ///
+    /// Fails when the Runes do not fit one transaction; use
+    /// `runeBatchTransferCapacity` to split a larger selection first.
+    #[wasm_bindgen(js_name = createRuneBatchTransfer)]
+    pub fn create_rune_batch_transfer_request(&self, request: JsValue) -> Result<JsValue, JsValue> {
+        self.check_vitality()?;
+
+        let request: zinc_core::builder::CreateRuneBatchTransferRequest =
+            serde_wasm_bindgen::from_value(request).map_err(|e| {
+                JsValue::from_str(&format!("Invalid Rune batch transfer request: {e}"))
+            })?;
+        match self.inner.try_borrow() {
+            Ok(inner) => {
+                let result = inner
+                    .create_rune_batch_transfer(&request)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                serde_wasm_bindgen::to_value(&result).map_err(|e| {
+                    JsValue::from_str(&format!(
+                        "Failed to serialize Rune batch transfer result: {e}"
+                    ))
+                })
+            }
+            Err(e) => Err(JsValue::from_str(&format!(
+                "Wallet busy (createRuneBatchTransfer): {e}"
+            ))),
+        }
+    }
+
+    /// How many of the given `{ runeId, amount }` transfers, taken in
+    /// canonical Rune ID order, fit in one batch transfer.
+    #[wasm_bindgen(js_name = runeBatchTransferCapacity)]
+    pub fn rune_batch_transfer_capacity(&self, transfers: JsValue) -> Result<u32, JsValue> {
+        self.check_vitality()?;
+
+        let transfers: Vec<zinc_core::builder::RuneBatchTransferItem> =
+            serde_wasm_bindgen::from_value(transfers).map_err(|e| {
+                JsValue::from_str(&format!("Invalid Rune batch transfer list: {e}"))
+            })?;
+        let capacity = zinc_core::builder::ZincWallet::rune_batch_transfer_capacity(&transfers)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        u32::try_from(capacity).map_err(|_| JsValue::from_str("Rune batch capacity overflow"))
+    }
+
+    /// Per-Rune balances split into what a transfer can move now and what is
+    /// held on outputs that also carry an inscription or a protected rare sat.
+    /// Amounts are decimal strings.
+    #[wasm_bindgen(js_name = runeSendableBalances)]
+    pub fn rune_sendable_balances(&self) -> Result<JsValue, JsValue> {
+        self.check_vitality()?;
+
+        match self.inner.try_borrow() {
+            Ok(inner) => {
+                let balances = inner
+                    .rune_sendable_balances()
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                serde_wasm_bindgen::to_value(&balances).map_err(|e| {
+                    JsValue::from_str(&format!("Failed to serialize Rune balances: {e}"))
+                })
+            }
+            Err(e) => Err(JsValue::from_str(&format!(
+                "Wallet busy (runeSendableBalances): {e}"
+            ))),
+        }
+    }
+
     /// Build an unsigned "sat surgery" / salvage PSBT (base64): recover cardinal sats from the given
     /// inscription UTXOs, keeping each inscription padded. The caller MUST verify the result with
     /// `analyzePsbt` (Ordinal Shield) before signing.
@@ -4269,6 +4336,41 @@ impl ZincWasmWallet {
                 .map_err(JsValue::from),
             Err(e) => Err(JsValue::from_str(&format!(
                 "Wallet busy (signRuneTransferPsbt): {e}"
+            ))),
+        }
+    }
+
+    /// Sign a batch Rune transfer only after revalidating its exact
+    /// engine-issued intent against the current PSBT bytes.
+    #[wasm_bindgen(js_name = signRuneBatchTransferPsbt)]
+    pub fn sign_rune_batch_transfer_psbt(
+        &self,
+        psbt_base64: &str,
+        intent: JsValue,
+        options: JsValue,
+    ) -> Result<String, JsValue> {
+        self.check_vitality()?;
+
+        let intent: zinc_core::builder::RuneBatchTransferIntent =
+            serde_wasm_bindgen::from_value(intent).map_err(|e| {
+                JsValue::from_str(&format!("Invalid Rune batch transfer intent: {e}"))
+            })?;
+        let sign_options: Option<zinc_core::builder::SignOptions> =
+            if options.is_null() || options.is_undefined() {
+                None
+            } else {
+                Some(
+                    serde_wasm_bindgen::from_value(options)
+                        .map_err(|e| JsValue::from_str(&format!("Invalid options: {e}")))?,
+                )
+            };
+
+        match self.inner.try_borrow_mut() {
+            Ok(mut inner) => inner
+                .sign_rune_batch_transfer_psbt(psbt_base64, &intent, sign_options)
+                .map_err(JsValue::from),
+            Err(e) => Err(JsValue::from_str(&format!(
+                "Wallet busy (signRuneBatchTransferPsbt): {e}"
             ))),
         }
     }
