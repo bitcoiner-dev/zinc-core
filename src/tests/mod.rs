@@ -23,6 +23,7 @@ pub mod policy_refusals;
 pub mod prevout_authentication;
 pub mod profiles;
 pub mod purchase_review_path;
+pub mod rune_batch_transfer;
 pub mod rune_transfer;
 pub mod secret_lifetimes;
 #[cfg(feature = "sign-intent")]

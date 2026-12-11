@@ -1,8 +1,8 @@
 //! External/hardware PSBT preparation, key-origin enrichment, and signature verification.
 
 use crate::wallet::{
-    BitcoinTransferIntent, ConstructedTransactionIntent, RuneTransferIntent, SignOptions,
-    ZincWallet,
+    BitcoinTransferIntent, ConstructedTransactionIntent, RuneBatchTransferIntent,
+    RuneTransferIntent, SignOptions, ZincWallet,
 };
 use bdk_wallet::Wallet;
 use bitcoin::hashes::Hash;
@@ -324,6 +324,40 @@ impl ZincWallet {
             })?;
 
         self.prepare_external_signing_request_with_policy(psbt_base64, options, capabilities, true)
+    }
+
+    /// Validate an exact batch Rune transfer intent before its PSBT may cross
+    /// an external signer boundary. A batch always carries a runestone, so the
+    /// Rune default-transfer allowance is not granted.
+    pub fn prepare_external_rune_batch_transfer_signing_request(
+        &self,
+        psbt_base64: &str,
+        intent: &RuneBatchTransferIntent,
+        options: Option<SignOptions>,
+        capabilities: &crate::external_signing::ExternalSignerCapabilitiesV2,
+    ) -> Result<
+        crate::external_signing::PreparedExternalSigningRequestV2,
+        crate::external_signing::PrepareExternalSigningErrorV2,
+    > {
+        use crate::external_signing::PrepareExternalSigningErrorV2;
+        use base64::Engine;
+
+        let psbt_bytes = base64::engine::general_purpose::STANDARD
+            .decode(psbt_base64)
+            .map_err(|error| PrepareExternalSigningErrorV2::PreparationFailed {
+                message: format!("Invalid base64: {error}"),
+            })?;
+        let psbt = Psbt::deserialize(&psbt_bytes).map_err(|error| {
+            PrepareExternalSigningErrorV2::PreparationFailed {
+                message: format!("Invalid PSBT: {error}"),
+            }
+        })?;
+        self.validate_rune_batch_transfer_psbt(&psbt, intent)
+            .map_err(|error| PrepareExternalSigningErrorV2::PreparationFailed {
+                message: format!("Security Violation: {error}"),
+            })?;
+
+        self.prepare_external_signing_request_with_policy(psbt_base64, options, capabilities, false)
     }
 
     /// Validate an exact ordinary Bitcoin transfer before allowing it to cross
