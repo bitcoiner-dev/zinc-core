@@ -25,6 +25,7 @@ All notable changes to this project will be documented in this file.
   `MAX_STANDARD_RUNESTONE_SCRIPT_BYTES` (83). A larger request is refused with
   the number that fits; `rune_batch_transfer_capacity` returns that number so a
   caller can split a selection.
+- A batch larger than 100,000 vB, the default relay limit, is refused.
 - `rune_sendable_balances` reports, per Rune, the total, the amount a transfer
   can move now, and the amounts held with inscriptions or with rare sats.
 - WASM: `createRuneBatchTransfer`, `signRuneBatchTransferPsbt`,

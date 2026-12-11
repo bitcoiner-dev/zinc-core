@@ -26,6 +26,20 @@ pub const MAX_STANDARD_RUNESTONE_SCRIPT_BYTES: usize = 83;
 /// Work bound on a request. The script limit above is reached well before it.
 const MAX_RUNE_BATCH_TRANSFERS: usize = 32;
 
+/// Largest transaction nodes relay by default: 400,000 weight units.
+const MAX_STANDARD_TX_VSIZE: u64 = 100_000;
+
+/// Refuse a transaction too large to relay. A Rune spread over very many
+/// coins is the only way a batch gets there.
+fn ensure_standard_size(vsize: u64) -> Result<(), ZincError> {
+    if vsize > MAX_STANDARD_TX_VSIZE {
+        return Err(ZincError::WalletError(format!(
+            "Rune batch transfer is too large for one transaction: {vsize} vB, limit {MAX_STANDARD_TX_VSIZE} vB. Send fewer Runes at a time."
+        )));
+    }
+    Ok(())
+}
+
 /// Parse request items into canonical `RuneId` order, refusing zero amounts
 /// and repeated Runes.
 fn parse_batch_items(items: &[RuneBatchTransferItem]) -> Result<Vec<(RuneId, u128)>, ZincError> {
@@ -460,6 +474,7 @@ impl ZincWallet {
             cardinal_inputs.push(next.clone());
             selected_inputs.push(next);
         };
+        ensure_standard_size(vsize)?;
         base_outputs = outputs;
 
         let tx_inputs = selected_inputs
@@ -740,5 +755,19 @@ impl ZincWallet {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_standard_size, MAX_STANDARD_TX_VSIZE};
+
+    #[test]
+    fn a_transaction_over_the_standard_size_is_refused() {
+        assert!(ensure_standard_size(MAX_STANDARD_TX_VSIZE).is_ok());
+        let error = ensure_standard_size(MAX_STANDARD_TX_VSIZE + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too large for one transaction"), "{error}");
     }
 }
