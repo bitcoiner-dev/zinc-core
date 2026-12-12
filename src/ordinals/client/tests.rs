@@ -908,3 +908,119 @@ async fn get_inscription_content_fetches_body_and_content_type() {
     assert_eq!(content.content_type.as_deref(), Some("image/png"));
     assert_eq!(content.bytes, vec![0u8, 1, 2, 3]);
 }
+
+// Ord serializes u128 rune quantities as bare JSON numbers. A mainnet rune
+// such as BESADA (divisibility 16, premine 2.1e23) exceeds u64; without exact
+// handling the amount became `2.1e23`, was dropped, and failed wallet sync.
+const WIDE_AMOUNT: &str = "210000000000000000000000";
+
+#[test]
+fn wide_json_integers_are_quoted_exactly_and_nothing_else_changes() {
+    use super::quote_wide_json_integers;
+    use std::borrow::Cow;
+    let unchanged = br#"{"value":18446744073709551615,"n":-9223372036854775808,"f":1.5e300,"s":"210000000000000000000000","e":"\"99999999999999999999"}"#;
+    assert!(matches!(
+        quote_wide_json_integers(unchanged),
+        Cow::Borrowed(_)
+    ));
+
+    let wide = format!(
+        r#"{{"a":{WIDE_AMOUNT},"b":[18446744073709551616, -9223372036854775809],"c":"x\"{WIDE_AMOUNT}","d":1}}"#
+    );
+    let quoted = quote_wide_json_integers(wide.as_bytes());
+    let value: serde_json::Value = serde_json::from_slice(&quoted).unwrap();
+    assert_eq!(value["a"], WIDE_AMOUNT);
+    assert_eq!(value["b"][0], "18446744073709551616");
+    assert_eq!(value["b"][1], "-9223372036854775809");
+    assert_eq!(value["c"], format!("x\"{WIDE_AMOUNT}"));
+    assert_eq!(value["d"], 1);
+
+    // Typed in-range integers still deserialize as numbers.
+    let output: OutputResponse = super::from_ord_json_slice(
+        format!(r#"{{"value":330,"inscriptions":[],"runes":{{"BESADA":{{"amount":{WIDE_AMOUNT},"divisibility":16}}}}}}"#).as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(output.value, Some(330));
+    assert_eq!(
+        parse_runes_balances_value(&output.runes)[0].amount,
+        WIDE_AMOUNT
+    );
+}
+
+#[tokio::test]
+async fn owned_outputs_keep_rune_amounts_wider_than_u64() {
+    use crate::{WalletBuilder, ZincMnemonic};
+    use bitcoin::Network;
+    let mnemonic = ZincMnemonic::parse("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
+    let wallet = WalletBuilder::from_mnemonic(Network::Regtest, &mnemonic)
+        .build()
+        .unwrap();
+    let address = wallet.peek_taproot_address(0);
+    let op = format!("{}:0", "22".repeat(32));
+    let scripts = [(op.clone(), address.script_pubkey())].into();
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    // Raw bodies: serde_json::json! cannot express the wide literal.
+    server
+        .mock("POST", "/outputs")
+        .with_body(format!(
+            r#"[{{"indexed":true,"outpoint":"{op}","transaction":"{tx}","value":330,"sat_ranges":[[10,340]],"inscriptions":[],"runes":{{"BESADA":{{"amount":{WIDE_AMOUNT},"divisibility":16,"symbol":"$"}}}},"address":"{address}"}}]"#,
+            tx = "22".repeat(32),
+        ))
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/rune/BESADA")
+        .with_body(format!(
+            r#"{{"entry":{{"divisibility":16,"premine":{WIDE_AMOUNT},"spaced_rune":"BESADA","symbol":"$","terms":{{"amount":{WIDE_AMOUNT},"cap":340282366920938463463374607431768211455}}}},"id":"979739:1133","mintable":true}}"#
+        ))
+        .create_async()
+        .await;
+
+    let assets = OrdClient::new(server.url())
+        .resolve_assets_for_owned_utxos(&[(op.clone(), 330)], &scripts, Network::Regtest)
+        .await
+        .expect("wide rune amounts must not fail ord sync");
+
+    let wide: u128 = WIDE_AMOUNT.parse().unwrap();
+    assert_eq!(
+        assets.outpoint_runes[&op.parse().unwrap()],
+        vec![("979739:1133".to_string(), wide)]
+    );
+    assert_eq!(assets.rune_balances.len(), 1);
+    assert_eq!(assets.rune_balances[0].amount, WIDE_AMOUNT);
+    let info = &assets.rune_infos["979739:1133"];
+    assert_eq!(info.terms_amount.as_deref(), Some(WIDE_AMOUNT));
+    assert_eq!(
+        info.terms_cap.as_deref(),
+        Some("340282366920938463463374607431768211455")
+    );
+}
+
+#[tokio::test]
+async fn address_snapshot_keeps_rune_amounts_wider_than_u64() {
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    server
+        .mock("GET", "/address/bc1qtest")
+        .with_body(format!(
+            r#"{{"inscriptions":[],"outputs":[],"runes_balances":[["BESADA",{WIDE_AMOUNT},"$"]]}}"#
+        ))
+        .create_async()
+        .await;
+    let snapshot = OrdClient::new(server.url())
+        .get_address_asset_snapshot("bc1qtest")
+        .await
+        .unwrap();
+    assert_eq!(snapshot.rune_balances[0].amount, WIDE_AMOUNT);
+}
+
+#[test]
+fn rune_terms_never_expose_a_rounded_float() {
+    assert_eq!(
+        super::json_amount_to_decimal_string(&serde_json::json!(2.1e23)),
+        None
+    );
+    assert_eq!(
+        super::json_amount_to_decimal_string(&serde_json::json!("0042")).as_deref(),
+        Some("42")
+    );
+}

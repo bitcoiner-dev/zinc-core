@@ -46,10 +46,97 @@ async fn parse_ord_json<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
     operation: BackendOperationV1,
 ) -> Result<T, OrdError> {
-    response
-        .json::<T>()
+    let bytes = response
+        .bytes()
         .await
-        .map_err(|_| OrdError::invalid_response(operation))
+        .map_err(|_| OrdError::invalid_response(operation))?;
+    from_ord_json_slice(&bytes).map_err(|_| OrdError::invalid_response(operation))
+}
+
+/// Deserialize an Ord JSON body without losing integer precision.
+///
+/// Ord serializes `u128` rune quantities (balances, premine, terms) as bare JSON
+/// numbers. Without `arbitrary_precision`, `serde_json` turns any integer beyond
+/// the `u64`/`i64` range into an `f64`, so `serde_json::Value` would hold a
+/// rounded `1e+23` instead of the exact amount. Every Ord body goes through
+/// [`quote_wide_json_integers`] first; amount parsers already accept decimal strings.
+fn from_ord_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(&quote_wide_json_integers(bytes))
+}
+
+/// Rewrite every integer literal outside strings that does not fit `u64`
+/// (or `i64` when negative) as a JSON string holding the same digits.
+/// Literals with a fraction or exponent and in-range integers are unchanged,
+/// so typed `u64`/`u32` fields deserialize exactly as before. Malformed input
+/// is passed through for `serde_json` to reject.
+fn quote_wide_json_integers(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut output: Option<Vec<u8>> = None;
+    let mut copied = 0;
+    let mut index = 0;
+    let mut in_string = false;
+    while index < input.len() {
+        let byte = input[index];
+        if in_string {
+            match byte {
+                b'\\' => index += 2,
+                b'"' => {
+                    in_string = false;
+                    index += 1;
+                }
+                _ => index += 1,
+            }
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte != b'-' && !byte.is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        index += 1;
+        while index < input.len()
+            && matches!(input[index], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+        {
+            index += 1;
+        }
+        let literal = &input[start..index];
+        let digits = if literal[0] == b'-' {
+            &literal[1..]
+        } else {
+            literal
+        };
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(literal) else {
+            continue;
+        };
+        let fits = if literal[0] == b'-' {
+            text.parse::<i64>().is_ok()
+        } else {
+            text.parse::<u64>().is_ok()
+        };
+        if fits {
+            continue;
+        }
+        let out = output.get_or_insert_with(|| Vec::with_capacity(input.len() + 16));
+        out.extend_from_slice(&input[copied..start]);
+        out.push(b'"');
+        out.extend_from_slice(literal);
+        out.push(b'"');
+        copied = index;
+    }
+    match output {
+        None => std::borrow::Cow::Borrowed(input),
+        Some(mut out) => {
+            out.extend_from_slice(&input[copied..]);
+            std::borrow::Cow::Owned(out)
+        }
+    }
 }
 
 async fn parse_ord_text(
@@ -149,13 +236,10 @@ struct RuneInfoResponse {
 }
 
 /// Renders a JSON number-or-string amount as a decimal string, tolerating both
-/// shapes ord has used across versions. Returns `None` for anything else.
+/// shapes ord has used across versions. Returns `None` for anything that is
+/// not a non-negative integer, so a rounded float never reaches callers.
 fn json_amount_to_decimal_string(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        serde_json::Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
-        _ => None,
-    }
+    amount_value_to_string(value)
 }
 
 fn json_parent_to_inscription_id(value: &serde_json::Value) -> Option<String> {
@@ -651,7 +735,7 @@ impl OrdClient {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let replies: Vec<Root> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let replies: Vec<Root> = from_ord_json_slice(&bytes).map_err(|_| invalid())?;
         if replies.len() != roots.len() {
             return Err(invalid());
         }
@@ -787,7 +871,7 @@ impl OrdClient {
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| invalid())
+        from_ord_json_slice(&bytes).map_err(|_| invalid())
     }
 
     /// Opt in only after the caller has established this provider supports
