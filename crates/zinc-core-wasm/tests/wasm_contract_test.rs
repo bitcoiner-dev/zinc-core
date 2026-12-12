@@ -475,3 +475,86 @@ fn passphrase_changes_the_wallet_built_at_the_js_boundary() {
     assert_eq!(build(None), build(Some(String::new())));
     assert_ne!(build(None), build(Some("TREZOR".to_string())));
 }
+
+fn ledger_like_capabilities() -> JsValue {
+    serde_wasm_bindgen::to_value(
+        &zinc_core::external_signing::ExternalSignerCapabilitiesV2::deny_all("ledger"),
+    )
+    .expect("capabilities")
+}
+
+/// A plain JS object, as the extension passes intents (not a JS `Map`).
+fn js(value: serde_json::Value) -> JsValue {
+    js_sys::JSON::parse(&value.to_string()).expect("json value")
+}
+
+/// A hardware Rune transfer is prepared only after Core checks its intent, so a
+/// malformed intent is refused at the JS boundary before any PSBT work.
+#[wasm_bindgen_test]
+fn external_rune_signing_preparation_refuses_a_malformed_intent() {
+    let w = wallet();
+    let single = w
+        .prepare_external_rune_transfer_signing_request(
+            "cHNidP8BAA==",
+            js(serde_json::json!({ "runeId": "840000:1" })),
+            JsValue::NULL,
+            ledger_like_capabilities(),
+        )
+        .expect_err("malformed single intent");
+    assert!(single
+        .as_string()
+        .expect("message")
+        .starts_with("Invalid Rune transfer intent"));
+
+    let batch = w
+        .prepare_external_rune_batch_transfer_signing_request(
+            "cHNidP8BAA==",
+            js(serde_json::json!({ "recipient": "bcrt1q" })),
+            JsValue::NULL,
+            ledger_like_capabilities(),
+        )
+        .expect_err("malformed batch intent");
+    assert!(batch
+        .as_string()
+        .expect("message")
+        .starts_with("Invalid Rune batch transfer intent"));
+}
+
+/// With a well-formed intent, a PSBT that cannot be read comes back as the
+/// typed preparation error that `prepareExternalSigningRequest` also returns.
+#[wasm_bindgen_test]
+fn external_rune_signing_preparation_returns_typed_errors() {
+    let w = wallet();
+    let recipient = to_json(w.get_addresses().expect("addresses"))["taproot"]
+        .as_str()
+        .expect("taproot")
+        .to_string();
+    let single = w
+        .prepare_external_rune_transfer_signing_request(
+            "not a psbt",
+            js(serde_json::json!({
+                "runeId": "840000:1", "amount": "100",
+                "recipient": recipient, "recipientVout": 1,
+            })),
+            JsValue::NULL,
+            ledger_like_capabilities(),
+        )
+        .expect_err("unreadable PSBT");
+    assert_eq!(to_json(single)["kind"], "preparation_failed");
+
+    let batch = w
+        .prepare_external_rune_batch_transfer_signing_request(
+            "not a psbt",
+            js(serde_json::json!({
+                "recipient": recipient,
+                "transfers": [
+                    { "runeId": "840000:1", "amount": "100", "recipientVout": 1 },
+                    { "runeId": "840000:2", "amount": "5", "recipientVout": 2 },
+                ],
+            })),
+            JsValue::NULL,
+            ledger_like_capabilities(),
+        )
+        .expect_err("unreadable PSBT");
+    assert_eq!(to_json(batch)["kind"], "preparation_failed");
+}
