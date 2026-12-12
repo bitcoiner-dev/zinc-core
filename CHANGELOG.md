@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Rune amounts wider than `u64` from an Ord server are now kept exactly. Ord
+  sends `u128` rune quantities as bare JSON numbers, which `serde_json` rounded
+  to floats (`2.1e+23`). The rune was then dropped, so Ord sync failed with
+  `invalid_response` for any wallet holding such a balance (for example a
+  divisibility-16 rune), the unchecked output paths lost it from balances and
+  `outpoint_runes`, and `RuneInfo::terms_amount`/`terms_cap` held a float
+  string. Every Ord JSON body now carries such integers as decimal strings,
+  and `terms_amount`/`terms_cap` are always plain decimal digits or `None`.
+
 ## [0.16.0] - 2026-12-11
 
 ### Restore evidence
