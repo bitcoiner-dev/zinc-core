@@ -36,9 +36,11 @@ cargo +1.88.0 check -p zinc-core --locked --lib --all-features
 cargo package --workspace --locked
 ```
 
-The resulting three archives are under `target/package/`. Do not bypass package
-verification. Inspect their manifests and file lists for unwanted paths,
-identities and secrets. Also run the WASM tests and production export audit in
+Inspect the archives under `target/package/`. Workspace packaging verifies
+the two helpers, `zinc-core`, and the internal `zinc-core-wasm` adapter.
+Keep the adapter private (`publish = false`). Do not bypass verification.
+Inspect the manifests and file lists for unwanted paths, identities and
+secrets. Also run the WASM tests and production export audit in
 `CONTRIBUTING.md`; native packaging alone does not qualify WASM or mobile builds.
 
 Core's deterministic unit and mock-server tests remain public-source candidates.
