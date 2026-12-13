@@ -1697,6 +1697,14 @@ impl ZincWasmWallet {
             return Ok(());
         }
 
+        // A single watched address cannot derive another account. Allow
+        // existing profiles with a legacy index to reopen and return to zero.
+        if account_index != 0 && matches!(self.material, WalletMaterial::WatchAddress(_)) {
+            return Err(JsValue::from_str(
+                "Address watch profiles support account index 0 only",
+            ));
+        }
+
         let next_state = WalletState {
             account_index,
             ..state
@@ -3596,6 +3604,8 @@ impl ZincWasmWallet {
     ///
     /// Raw Rune quantities are decimal strings and never cross the WASM
     /// boundary as JavaScript numbers.
+    /// For hardware profiles, pass the returned PSBT and intent to
+    /// `prepareExternalRuneTransferSigningRequest` before device signing.
     #[wasm_bindgen(js_name = createRuneTransfer)]
     pub fn create_rune_transfer_request(&self, request: JsValue) -> Result<JsValue, JsValue> {
         self.check_vitality()?;
@@ -3605,9 +3615,12 @@ impl ZincWasmWallet {
                 .map_err(|e| JsValue::from_str(&format!("Invalid Rune transfer request: {e}")))?;
         match self.inner.try_borrow() {
             Ok(inner) => {
-                let result = inner
-                    .create_rune_transfer(&request)
-                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                let result = if matches!(self.material, WalletMaterial::Hardware { .. }) {
+                    inner.create_external_rune_transfer(&request)
+                } else {
+                    inner.create_rune_transfer(&request)
+                }
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
                 serde_wasm_bindgen::to_value(&result).map_err(|e| {
                     JsValue::from_str(&format!("Failed to serialize Rune transfer result: {e}"))
                 })
@@ -3623,6 +3636,8 @@ impl ZincWasmWallet {
     ///
     /// Fails when the Runes do not fit one transaction; use
     /// `runeBatchTransferCapacity` to split a larger selection first.
+    /// For hardware profiles, pass the returned PSBT and intent to
+    /// `prepareExternalRuneBatchTransferSigningRequest` before device signing.
     #[wasm_bindgen(js_name = createRuneBatchTransfer)]
     pub fn create_rune_batch_transfer_request(&self, request: JsValue) -> Result<JsValue, JsValue> {
         self.check_vitality()?;
@@ -3633,9 +3648,12 @@ impl ZincWasmWallet {
             })?;
         match self.inner.try_borrow() {
             Ok(inner) => {
-                let result = inner
-                    .create_rune_batch_transfer(&request)
-                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                let result = if matches!(self.material, WalletMaterial::Hardware { .. }) {
+                    inner.create_external_rune_batch_transfer(&request)
+                } else {
+                    inner.create_rune_batch_transfer(&request)
+                }
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
                 serde_wasm_bindgen::to_value(&result).map_err(|e| {
                     JsValue::from_str(&format!(
                         "Failed to serialize Rune batch transfer result: {e}"

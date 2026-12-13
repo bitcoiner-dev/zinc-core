@@ -20,7 +20,7 @@ to Core must use the matching Zinc helper instead of the upstream client type.
 ## Local checks
 
 Rust 1.88 is the library MSRV. Use Cargo 1.92 or newer for workspace packaging:
-it stages the unpublished helper packages in a temporary local registry during
+it stages the local workspace packages in a temporary local registry during
 verification. Run from a clean checkout:
 
 ```sh
@@ -50,8 +50,9 @@ no daemon tests; no daemon binaries are bundled or downloaded by these packages.
 ## Eventual publication
 
 Publishing requires a separate explicit decision. The dependency order is
-`zinc-esplora-client`, `zinc-bdk-esplora`, then `zinc-core`. After each helper is
-available from the registry, verify the next package against that registry.
+`zinc-esplora-client`, `zinc-bdk-esplora`, then `zinc-core`. Check each helper version in the registry
+first. Reuse existing versions when unchanged. For a new helper version,
+publish it first and verify its dependent package against the registry.
 Verify a new native and WASM consumer with no local paths or patch overrides.
 Publish matching source and checksum artifacts to GitHub only after those checks.
 

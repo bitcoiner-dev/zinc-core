@@ -12,18 +12,26 @@ All notable changes to this project will be documented in this file.
   intent-checked hardware preparation to browser hosts. Core checks the PSBT
   against the exact one-Rune or batch intent before it derives device
   requirements, as the native `prepare_external_rune_*_signing_request`
-  methods already do. Before this, a browser host had only the generic
-  `prepareExternalSigningRequest`, which refuses Rune transfers.
+  methods already do.
+- Rust: `create_external_rune_transfer` builds an unsigned single-Rune
+  transaction and its intent for external signing, alongside the existing
+  `create_external_rune_batch_transfer`.
 
 ### Fixed
+- WASM: `createRuneTransfer` and `createRuneBatchTransfer` now use the
+  external builders for hardware profiles. Hardware signing still requires
+  device preparation and verification. Address-only profiles remain excluded.
+- WASM: a single watched address can no longer switch to a different nonzero
+  account. Existing profiles can reopen at their saved index and return to zero.
 - Rune amounts wider than `u64` from an Ord server are now kept exactly. Ord
   sends `u128` rune quantities as bare JSON numbers, which `serde_json` rounded
   to floats (`2.1e+23`). The rune was then dropped, so Ord sync failed with
   `invalid_response` for any wallet holding such a balance (for example a
   divisibility-16 rune), the unchecked output paths lost it from balances and
   `outpoint_runes`, and `RuneInfo::terms_amount`/`terms_cap` held a float
-  string. Every Ord JSON body now carries such integers as decimal strings,
-  and `terms_amount`/`terms_cap` are always plain decimal digits or `None`.
+  string. Core now preserves wide integers as decimal strings and rejects
+  malformed numbers and unquoted numeric keys. `terms_amount` and `terms_cap`
+  contain decimal digits or `None`.
 
 ## [0.16.0] - 2026-12-11
 

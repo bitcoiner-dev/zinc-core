@@ -611,3 +611,104 @@ fn wasm_external_batch_actual_js_boundary_bounds_returns_and_rejects_stale_revie
     )
     .is_err());
 }
+
+/// Exercise the extension's actual JS build and preparation methods with
+/// descriptor-only wallets. The batch spends two Runes on one coin with a separate fee input.
+#[wasm_bindgen_test]
+fn hardware_rune_builders_preserve_intent_and_require_device_signing() {
+    let cases = vectors();
+    let recipient_tx = tx(cases[1]["ownedFunding"][0].as_str().unwrap());
+    let recipient =
+        bitcoin::Address::from_script(&recipient_tx.output[0].script_pubkey, Network::Bitcoin)
+            .unwrap()
+            .to_string();
+    let plain = |value: &Value| js_sys::JSON::parse(&value.to_string()).unwrap();
+    let mut capabilities: Value = serde_json::from_str(&caps()).unwrap();
+    let unsupported = plain(&capabilities);
+    capabilities["supportedOutputTypes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("runestone"));
+    let supported = plain(&capabilities);
+
+    for (case, batch) in [(&cases[0], false), (&cases[2], true)] {
+        let wallet = handle(case);
+        let funding = tx(case["ownedFunding"][0].as_str().unwrap());
+        let point = OutPoint::new(funding.compute_txid(), 0);
+        let mut inner = wallet.inner.borrow_mut();
+        let generation = inner.chain_state_generation();
+        let classified = inner
+            .collect_utxo_outpoints()
+            .iter()
+            .map(|(p, _)| OutPoint::from_str(p).unwrap())
+            .collect();
+        let mut holdings = vec![("840000:3".to_owned(), 100)];
+        if batch {
+            holdings.push(("840001:1".to_owned(), 50));
+        }
+        inner
+            .apply_complete_verified_ordinals_update_with_rare_sats(
+                vec![],
+                [point].into(),
+                vec![],
+                Default::default(),
+                [(point, holdings)].into(),
+                Default::default(),
+                classified,
+                generation,
+            )
+            .unwrap();
+        drop(inner);
+        let state = wallet.inner.clone();
+        let js: JsValue = wallet.into();
+        let (build, prepare, sign, request) = if batch {
+            (
+                "createRuneBatchTransfer",
+                "prepareExternalRuneBatchTransferSigningRequest",
+                "signRuneBatchTransferPsbt",
+                json!({"recipient":recipient,"feeRateSatVb":1.0,
+                "transfers":[{"runeId":"840000:3","amount":"60"},{"runeId":"840001:1","amount":"50"}]}),
+            )
+        } else {
+            (
+                "createRuneTransfer",
+                "prepareExternalRuneTransferSigningRequest",
+                "signRuneTransferPsbt",
+                json!({"recipient":recipient,"feeRateSatVb":1.0,
+                "runeId":"840000:3","amount":"100"}),
+            )
+        };
+        let unsigned = call(&js, build, &[plain(&request)]).unwrap();
+        let psbt = Reflect::get(&unsigned, &string("psbt")).unwrap();
+        let intent = Reflect::get(&unsigned, &string("intent")).unwrap();
+        let args = |cap: &JsValue| [psbt.clone(), intent.clone(), plain(&json!({})), cap.clone()];
+        let prepared = call(&js, prepare, &args(&supported)).unwrap();
+        let plan = Reflect::get(&prepared, &string("operationPlan")).unwrap();
+        let ops = Reflect::get(&plan, &string("operations")).unwrap();
+        assert_eq!(Array::from(&ops).length(), 2);
+        if batch {
+            assert!(call(&js, prepare, &args(&unsupported)).is_err());
+        }
+        assert_eq!(
+            call(&js, sign, &args(&supported)[..3])
+                .unwrap_err()
+                .as_string()
+                .unwrap(),
+            zinc_core::ZincError::CapabilityMissing.to_string()
+        );
+        let first = if batch {
+            Array::from(&Reflect::get(&intent, &string("transfers")).unwrap()).get(0)
+        } else {
+            intent.clone()
+        };
+        assert!(Reflect::set(&first, &string("amount"), &string("1")).unwrap());
+        assert!(call(&js, prepare, &args(&supported)).is_err());
+
+        state.borrow_mut().mark_ordinals_unverified();
+        assert!(call(&js, build, &[plain(&request)])
+            .unwrap_err()
+            .as_string()
+            .unwrap()
+            .contains("safety lock"));
+    }
+}

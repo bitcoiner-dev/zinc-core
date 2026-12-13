@@ -51,6 +51,9 @@ flowchart LR
 - **Sync**: native sync with Esplora, with Ordinals analysis of wallet outputs.
 - **Ordinal Shield**: PSBT analysis that refuses the inscription and Rune burns it
   recognises and reports asset movements before signing.
+- **Rune transfers**: Send one or several Runes to one recipient. Each Rune in
+  a batch gets its own output. Use decimal strings for raw quantities so large
+  balances retain their precision across the JavaScript boundary.
 - **External signers**: vendor-neutral capability negotiation, plus preparation and
   verification of hardware signing requests.
 - **WASM**: stateless helpers and a stateful wallet handle for browser and
@@ -84,7 +87,7 @@ zinc-core = { version = "0.16.1", default-features = false }
 
 Core uses published BDK crates plus the explicitly named `zinc-esplora-client`
 and `zinc-bdk-esplora` helpers. Consumers do not need a `[patch.crates-io]` table.
-See [release preparation](RELEASING.md) for offline package validation.
+See [release preparation](RELEASING.md) for package verification.
 
 ## Quick Start (Native Rust)
 
@@ -112,35 +115,24 @@ fn main() -> Result<(), String> {
 
 ### Ordinal Shield (PSBT Safety Analysis)
 
-Inspect any untrusted PSBT before signing to detect inscription burns, rare-sat
-losses, Runestone cenotaphs, dust outputs, and absurd fees:
+Use the wallet's current asset information when reviewing a base64 PSBT.
+The wallet checks supplied previous outputs and reports the analysis as JSON.
 
 ```rust
-use std::collections::HashMap;
-use bitcoin::Psbt;
-use zinc_core::ordinals::shield::{analyze_psbt_with_context, ShieldContext};
-use zinc_core::Network;
+use zinc_core::ZincWallet;
 
-fn inspect_psbt(psbt: &Psbt, known_inscriptions: &HashMap<(bitcoin::Txid, u32), Vec<(String, u64)>>) {
-    let known_runes = HashMap::new();
-    let known_rare_sats = HashMap::new();
-    let mint_terms = HashMap::new();
-
-    let ctx = ShieldContext {
-        known_inscriptions,
-        known_runes: &known_runes,
-        known_rare_sats: &known_rare_sats,
-        input_scope: None,
-        network: Network::Bitcoin,
-        mint_terms: &mint_terms,
-        assets_verified: true,
-    };
-
-    if let Ok(analysis) = analyze_psbt_with_context(psbt, &ctx) {
-        println!("warning_level={:?}, warnings={:?}", analysis.warning_level, analysis.warnings);
-    }
+pub fn inspect_psbt(wallet: &ZincWallet, psbt_base64: &str) -> Result<String, String> {
+    wallet.analyze_psbt(psbt_base64)
 }
 ```
+
+Surface analysis errors and warnings to the user. If `assets_verified` is
+false, an empty list of detected movements cannot establish that the inputs
+are free of assets. Analysis alone does not authorize signing.
+
+If you build a lower-level `ShieldContext` yourself, keep `assets_verified`
+false for empty, stale, or unconfirmed caches. Only a completed, current
+asset resolution can support a verified result.
 
 ## Address Model
 
@@ -151,7 +143,13 @@ fn inspect_psbt(psbt: &Psbt, known_inscriptions: &HashMap<(bitcoin::Txid, u32), 
 ## Constructor Model
 
 - `WalletBuilder::from_mnemonic(network, &mnemonic)`
+- `WalletBuilder::from_mnemonic_with_passphrase(network, &mnemonic, passphrase)`
 - `WalletBuilder::from_seed(network, seed64)`
+
+Preserve the passphrase exactly, including whitespace. For passphrase wallets
+use `encrypt_wallet_secret_with_key` and `decrypt_wallet_secret_with_key`
+to store and recover both parts of the wallet secret. The phrase-only
+decryptor rejects passphrase vaults.
 
 ## Example Programs
 
@@ -181,9 +179,9 @@ cargo run -p zinc-core --features electrum-notifications --example notification_
 | [LISTING_AUTHORIZATION.md](./LISTING_AUTHORIZATION.md) | Exact-consideration sale and listing authorization contract |
 | [MESSAGE_PROOFS.md](./MESSAGE_PROOFS.md) | BIP-322 simple, full, and offline Proof-of-Funds protocol specification |
 | [CPFP.md](./CPFP.md) | Authenticated provenance and fee-bump contract for pending CPFP outputs |
-| [`crates/zinc-core-wasm`](./crates/zinc-core-wasm/README.md) | Workspace-internal `wasm-bindgen` adapter and production export audit |
+| [`crates/zinc-core-wasm`](https://github.com/bitcoiner-dev/zinc-core/blob/main/crates/zinc-core-wasm/README.md) | Workspace-internal `wasm-bindgen` adapter and production export audit |
 | [`test-vectors/`](./test-vectors) | Cross-shell device, review, and witness-invariant unconfirmed-ancestry test vectors |
-| [`fuzz/`](./fuzz/README.md) | Standalone `cargo-fuzz` harnesses for PSBTs, BIP-322 proofs, vault decryption, and sign-intent envelopes |
+| [`fuzz/`](https://github.com/bitcoiner-dev/zinc-core/blob/main/fuzz/README.md) | Standalone `cargo-fuzz` harnesses for PSBTs, BIP-322 proofs, vault decryption, and sign-intent envelopes |
 | [CHANGELOG.md](./CHANGELOG.md) | Release history and breaking-change notes |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Local verification commands, security review expectations, and PR guidelines |
 | [SECURITY.md](./SECURITY.md) | Supported release lines and private vulnerability reporting |
@@ -192,7 +190,7 @@ cargo run -p zinc-core --features electrum-notifications --example notification_
 ## WASM Integration Notes
 
 WebAssembly bindings live in the separate workspace crate
-[`crates/zinc-core-wasm`](./crates/zinc-core-wasm/README.md) (`publish = false`),
+[`crates/zinc-core-wasm`](https://github.com/bitcoiner-dev/zinc-core/blob/main/crates/zinc-core-wasm/README.md) (`publish = false`),
 keeping `zinc-core` itself free of `wasm-bindgen`, `js-sys`, and `web-sys`.
 Build the canonical JS/WASM bundle with:
 
@@ -209,10 +207,14 @@ WASM exports include:
 - **Discovery**: `probeHardwareAccounts` for parallel account scanning
 - **Hardware Signing**: `prepareExternalSignPsbt` and `verifyExternalSignedPsbt`
 - **Capability-Enforced Hardware Signing**: `prepareExternalSigningRequest`
+- **Rune signing preparation**: `prepareExternalRuneTransferSigningRequest`
+  and `prepareExternalRuneBatchTransferSigningRequest` check the PSBT against
+  its single or batch transfer intent before deriving device requirements.
 - **Analytics**: `analyzePsbt` for Ordinal Shield analysis
 - **Logging**: `set_log_level`, `set_logging_enabled`, `get_log_level`
 
-`init()` installs panic hooks only. Host applications should configure their own log subscriber/sink.
+Initialization installs a panic hook and a startup diagnostics bridge. The
+bridge emits only when the host supplies a `__zincStartupDiagnostic` callback.
 
 ## External Signer Capabilities
 
@@ -225,21 +227,39 @@ match before returning a dispatchable request.
 Capability sets start deny-all. Adapters add only features proven for the active
 device. For example, a stock-firmware Trezor adapter can advertise Taproot
 key-path inputs and standard address outputs while omitting
-`ExternalSigningOutputTypeV1::Runestone`. An attempted Rune transfer then returns
-a typed `output.runestone` rejection before USB/WebUSB device I/O; ordinary BTC
+`ExternalSigningOutputTypeV1::Runestone`. A transaction containing a runestone then returns
+a typed `output.runestone` rejection before USB/WebUSB device I/O. Ordinary BTC
 and inscription UTXO transfers remain eligible when their exact PSBT requirements
 are supported.
 
-Hosts should use the compatibility report for UI preflight and call
-`prepare_external_signing_request` (or `prepareExternalSigningRequest` in WASM)
-again at the trusted sign boundary. The existing `verify_external_signed_psbt`
-check remains the post-device trust gate.
+Use the compatibility report for UI preflight. At the signing boundary,
+repeat preparation for the exact PSBT and the active device. For generic
+requests use `prepare_external_signing_request` (`prepareExternalSigningRequest`
+in WASM). For Rune transfers use the matching Rune preparation method and
+the original engine-issued intent. Verify the device response with
+`verify_external_signed_psbt` (`verifyExternalSignedPsbt` in WASM).
+
+### Building Rune transfers with hardware profiles
+
+Pass raw Rune quantities as decimal strings. In WASM, use the same builders
+for software and hardware profiles. The hardware path uses these Rust methods.
+
+| WASM builder | Native external builder | WASM preparation |
+| --- | --- | --- |
+| `createRuneTransfer` | `create_external_rune_transfer` | `prepareExternalRuneTransferSigningRequest` |
+| `createRuneBatchTransfer` | `create_external_rune_batch_transfer` | `prepareExternalRuneBatchTransferSigningRequest` |
+
+Both builders require current, verified asset data. Keep the returned PSBT
+and intent together. Hardware profiles cannot sign locally, and single-address
+watch profiles cannot use these builders. A batch always needs runestone
+support. A single transfer can omit the runestone when no Rune change is due.
 
 ## Transaction Authorization
 
 Signing and external-signer preparation share one fail-closed authorization
 path. Any wallet input must have a complete classification from the current
-chain-state generation; a later chain sync invalidates that classification.
+chain-state generation; a change to the spend state invalidates
+that classification.
 The path rejects known inscription burns, Rune burns/cenotaphs, incomplete fee
 or sat-flow data for wallet spends, and fees that cross the integer-only absurd
 fee ceiling.

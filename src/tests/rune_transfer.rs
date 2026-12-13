@@ -294,6 +294,47 @@ mod tests {
     }
 
     #[test]
+    fn external_rune_builder_preserves_the_transaction_and_signer_boundaries() {
+        let (mut wallet, _, outpoints) = funded_wallet(&[10_000, 20_000]);
+        wallet
+            .outpoint_runes
+            .insert(outpoints[0], vec![(DOG.to_string(), 100)]);
+        wallet.inscribed_utxos.insert(outpoints[0]);
+        let recipient = foreign_address();
+        let request = request("60", &recipient);
+        let software = wallet.create_rune_transfer(&request).unwrap();
+
+        wallet.signer.set_kind_for_test(WalletKind::Hardware {
+            fingerprint: [0; 4],
+            taproot_external: "test-descriptor".to_string(),
+            payment_external: None,
+        });
+        assert!(matches!(
+            wallet.create_rune_transfer(&request),
+            Err(ZincError::CapabilityMissing)
+        ));
+        let hardware = wallet.create_external_rune_transfer(&request).unwrap();
+        assert_eq!(hardware.psbt, software.psbt);
+        assert_eq!(hardware.intent, software.intent);
+        assert_eq!(
+            wallet
+                .sign_rune_transfer_psbt(&hardware.psbt, &hardware.intent, None)
+                .unwrap_err(),
+            ZincError::CapabilityMissing.to_string()
+        );
+
+        wallet
+            .signer
+            .set_kind_for_test(WalletKind::WatchAddress(recipient));
+        for refused in [
+            wallet.create_rune_transfer(&request),
+            wallet.create_external_rune_transfer(&request),
+        ] {
+            assert!(matches!(refused, Err(ZincError::CapabilityMissing)));
+        }
+    }
+
+    #[test]
     fn companion_watch_wallet_can_construct_but_not_sign_a_rune_transfer() {
         let (mut wallet, _, outpoints) = funded_wallet(&[10_000, 20_000]);
         wallet

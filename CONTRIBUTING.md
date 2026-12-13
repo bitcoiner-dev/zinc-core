@@ -19,14 +19,14 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p zinc-core --locked --no-deps --all-featu
 cargo package --workspace --locked
 ```
 
-For parser, review, vault, or verification changes, see [`fuzz/README.md`](./fuzz/README.md)
+For parser, review, vault, or verification changes, see [`fuzz/README.md`](https://github.com/bitcoiner-dev/zinc-core/blob/main/fuzz/README.md)
 for the standalone `cargo-fuzz` harnesses.
 
 WASM changes also require a wasm-capable clang and:
 
 ```bash
-wasm-pack test --node crates/zinc-core-wasm --test wasm_test --test wasm_account_test --test wasm_contract_test
-wasm-pack test --node crates/zinc-core-wasm --features sign-intent --test wasm_test --test wasm_account_test --test wasm_contract_test
+wasm-pack test --node crates/zinc-core-wasm --lib --test wasm_test --test wasm_account_test --test wasm_contract_test
+wasm-pack test --node crates/zinc-core-wasm --features sign-intent --lib --test wasm_test --test wasm_account_test --test wasm_contract_test
 wasm-pack build crates/zinc-core-wasm --target web --release --out-dir ../../target/wasm-audit --out-name zinc_core
 node scripts/audit-wasm-exports.mjs target/wasm-audit/zinc_core_bg.wasm
 node scripts/test-activity-mempool-wasm.mjs target/wasm-audit

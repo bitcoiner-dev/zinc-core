@@ -317,7 +317,7 @@ mod tests {
         let text = err
             .as_string()
             .unwrap_or_else(|| format!("non-string error: {err:?}"));
-        assert!(text.contains("Address does not belong to network"));
+        assert!(text.starts_with("Network mismatch:"));
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -364,6 +364,21 @@ mod tests {
             .as_string()
             .unwrap_or_else(|| format!("non-string error: {err:?}"));
         assert!(text.contains("account index 0 only"));
+        assert_eq!(wallet.state_snapshot().account_index, 0);
+        assert_eq!(
+            wallet.inner.borrow().peek_taproot_address(0).to_string(),
+            watch_address
+        );
+
+        let legacy = ZincWasmWallet::new_watch_address("regtest", &watch_address, None, Some(1))
+            .expect("existing watch profile should reopen");
+        assert!(legacy.set_active_account(2).is_err());
+        legacy.set_active_account(0).unwrap();
+        assert_eq!(legacy.state_snapshot().account_index, 0);
+        assert_eq!(
+            legacy.inner.borrow().peek_taproot_address(0).to_string(),
+            watch_address
+        );
     }
 
     mod passphrase {

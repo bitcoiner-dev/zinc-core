@@ -180,10 +180,10 @@ jobs:
           tool: wasm-pack
 
       - name: Run wasm-bindgen tests in Node (default features)
-        run: wasm-pack test --node crates/zinc-core-wasm --test wasm_test --test wasm_account_test --test wasm_contract_test
+        run: wasm-pack test --node crates/zinc-core-wasm --lib --test wasm_test --test wasm_account_test --test wasm_contract_test
 
       - name: Run wasm-bindgen tests in Node (sign-intent feature)
-        run: wasm-pack test --node crates/zinc-core-wasm --features sign-intent --test wasm_test --test wasm_account_test --test wasm_contract_test
+        run: wasm-pack test --node crates/zinc-core-wasm --features sign-intent --lib --test wasm_test --test wasm_account_test --test wasm_contract_test
 
       # A removed or opt-in export can survive in a stale generated artifact even
       # when the source tests pass. Inspect the release-shaped module itself so

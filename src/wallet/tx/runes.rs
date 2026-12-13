@@ -21,6 +21,17 @@ impl ZincWallet {
         self.create_rune_transfer_with_watch_policy(request, false)
     }
 
+    /// Build an unsigned Rune transfer for external signing. Hardware
+    /// descriptors can build without private keys. Address-only profiles
+    /// cannot build. Pass the PSBT and intent to
+    /// [`Self::prepare_external_rune_transfer_signing_request`] before signing.
+    pub fn create_external_rune_transfer(
+        &self,
+        request: &CreateRuneTransferRequest,
+    ) -> Result<RuneTransferResult, ZincError> {
+        self.create_rune_transfer_with_watch_policy(request, self.signer.is_hardware())
+    }
+
     /// Construct a Rune transfer from an authenticated Companion descriptor.
     ///
     /// Companion wallets are watch-only on desktop, but unlike legacy watch

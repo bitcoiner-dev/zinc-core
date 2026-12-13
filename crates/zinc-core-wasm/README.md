@@ -27,3 +27,24 @@ Passing `--out-name zinc_core` preserves the canonical `zinc_core.js`,
 - `sign-intent`: opt-in Linked-Agents pairing and sign-intent bindings
   (tested in CI via `--features sign-intent`).
 - `debug`: enables verbose `zinc-core/debug` diagnostics.
+
+## Rune transfers in 0.16.1
+
+Pass raw Rune amounts as decimal strings. For software and hardware profiles,
+`createRuneTransfer` and `createRuneBatchTransfer` build an unsigned PSBT
+and return the matching intent. Use `runeBatchTransferCapacity` to check
+how many transfers fit before building a batch.
+
+The hardware preparation methods accept the original PSBT, its intent,
+signing options, and the active device's capabilities, in that order.
+
+| Intent | Preparation method |
+| --- | --- |
+| Single Rune | `prepareExternalRuneTransferSigningRequest` |
+| Batch | `prepareExternalRuneBatchTransferSigningRequest` |
+
+Send only a successfully prepared request to the device, then verify
+its response with `verifyExternalSignedPsbt`. Hardware profiles cannot
+sign locally. Address-only profiles cannot use either builder. If a device
+lacks runestone support, preparation rejects every batch and any single
+transfer requiring Rune change.
