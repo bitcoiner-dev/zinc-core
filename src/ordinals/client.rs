@@ -123,6 +123,16 @@ fn quote_wide_json_integers(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         if fits {
             continue;
         }
+        // Quoting must not turn malformed JSON into a valid string value
+        // or object key. Leave invalid tokens for serde_json to reject.
+        if digits.starts_with(b"0")
+            || input[index..]
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+                .is_some_and(|byte| *byte == b':')
+        {
+            continue;
+        }
         let out = output.get_or_insert_with(|| Vec::with_capacity(input.len() + 16));
         out.extend_from_slice(&input[copied..start]);
         out.push(b'"');

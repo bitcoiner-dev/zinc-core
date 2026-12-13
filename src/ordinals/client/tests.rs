@@ -947,6 +947,18 @@ fn wide_json_integers_are_quoted_exactly_and_nothing_else_changes() {
     );
 }
 
+#[test]
+fn wide_integer_conversion_preserves_invalid_json_errors() {
+    for body in [
+        format!(r#"{{"amount":0{WIDE_AMOUNT}}}"#),
+        format!("[-0{WIDE_AMOUNT}]"),
+        format!("{{{WIDE_AMOUNT} : null}}"),
+        format!(r#"{{"ok":1,-{WIDE_AMOUNT}:2}}"#),
+    ] {
+        assert!(super::from_ord_json_slice::<serde_json::Value>(body.as_bytes()).is_err());
+    }
+}
+
 #[tokio::test]
 async fn owned_outputs_keep_rune_amounts_wider_than_u64() {
     use crate::{WalletBuilder, ZincMnemonic};
