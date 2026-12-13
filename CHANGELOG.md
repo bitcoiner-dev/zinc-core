@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-13
+
 ### Added
 - WASM: `prepareExternalRuneTransferSigningRequest` and
   `prepareExternalRuneBatchTransferSigningRequest` expose the existing
