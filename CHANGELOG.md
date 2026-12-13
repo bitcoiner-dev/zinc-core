@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- WASM: `prepareExternalRuneTransferSigningRequest` and
+  `prepareExternalRuneBatchTransferSigningRequest` expose the existing
+  intent-checked hardware preparation to browser hosts. Core checks the PSBT
+  against the exact one-Rune or batch intent before it derives device
+  requirements, as the native `prepare_external_rune_*_signing_request`
+  methods already do. Before this, a browser host had only the generic
+  `prepareExternalSigningRequest`, which refuses Rune transfers.
+
 ### Fixed
 - Rune amounts wider than `u64` from an Ord server are now kept exactly. Ord
   sends `u128` rune quantities as bare JSON numbers, which `serde_json` rounded

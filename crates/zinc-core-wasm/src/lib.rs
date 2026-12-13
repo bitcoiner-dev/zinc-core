@@ -965,6 +965,49 @@ impl ZincWasmImportProbeScope {
     }
 }
 
+/// Parse the sign options and signer capabilities that every external
+/// signing preparation takes.
+fn external_signing_inputs(
+    options: JsValue,
+    capabilities: JsValue,
+) -> Result<
+    (
+        Option<zinc_core::builder::SignOptions>,
+        zinc_core::external_signing::ExternalSignerCapabilitiesV2,
+    ),
+    JsValue,
+> {
+    let sign_opts = if options.is_null() || options.is_undefined() {
+        None
+    } else {
+        Some(
+            serde_wasm_bindgen::from_value(options)
+                .map_err(|error| JsValue::from_str(&format!("Invalid options: {error}")))?,
+        )
+    };
+    let capabilities = serde_wasm_bindgen::from_value(capabilities)
+        .map_err(|error| JsValue::from_str(&format!("Invalid signer capabilities: {error}")))?;
+    Ok((sign_opts, capabilities))
+}
+
+/// Serialize a prepared external signing request, or its typed error.
+fn external_signing_result(
+    result: Result<
+        zinc_core::external_signing::PreparedExternalSigningRequestV2,
+        zinc_core::external_signing::PrepareExternalSigningErrorV2,
+    >,
+) -> Result<JsValue, JsValue> {
+    match result {
+        Ok(request) => serde_wasm_bindgen::to_value(&request).map_err(|error| {
+            JsValue::from_str(&format!(
+                "Failed to serialize external signing request: {error}"
+            ))
+        }),
+        Err(error) => Err(serde_wasm_bindgen::to_value(&error)
+            .unwrap_or_else(|_| JsValue::from_str(&error.to_string()))),
+    }
+}
+
 #[wasm_bindgen]
 /// WASM-safe stateful wallet handle wrapping the core `ZincWallet`.
 pub struct ZincWasmWallet {
@@ -4603,6 +4646,71 @@ impl ZincWasmWallet {
             }
             Err(error) => Err(JsValue::from_str(&format!(
                 "Wallet busy (prepareExternalSigningRequest): {error}"
+            ))),
+        }
+    }
+
+    /// Prepare a Rune transfer for a hardware signer. Core checks the PSBT
+    /// against its exact engine-issued intent first, then derives the device
+    /// requirements as `prepareExternalSigningRequest` does.
+    #[wasm_bindgen(js_name = prepareExternalRuneTransferSigningRequest)]
+    pub fn prepare_external_rune_transfer_signing_request(
+        &self,
+        psbt_base64: &str,
+        intent: JsValue,
+        options: JsValue,
+        capabilities: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        self.check_vitality()?;
+
+        let intent: zinc_core::builder::RuneTransferIntent = serde_wasm_bindgen::from_value(intent)
+            .map_err(|e| JsValue::from_str(&format!("Invalid Rune transfer intent: {e}")))?;
+        let (sign_opts, capabilities) = external_signing_inputs(options, capabilities)?;
+
+        match self.inner.try_borrow() {
+            Ok(inner) => {
+                external_signing_result(inner.prepare_external_rune_transfer_signing_request(
+                    psbt_base64,
+                    &intent,
+                    sign_opts,
+                    &capabilities,
+                ))
+            }
+            Err(error) => Err(JsValue::from_str(&format!(
+                "Wallet busy (prepareExternalRuneTransferSigningRequest): {error}"
+            ))),
+        }
+    }
+
+    /// Prepare a batch Rune transfer for a hardware signer. Core checks the
+    /// PSBT against its exact engine-issued batch intent first.
+    #[wasm_bindgen(js_name = prepareExternalRuneBatchTransferSigningRequest)]
+    pub fn prepare_external_rune_batch_transfer_signing_request(
+        &self,
+        psbt_base64: &str,
+        intent: JsValue,
+        options: JsValue,
+        capabilities: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        self.check_vitality()?;
+
+        let intent: zinc_core::builder::RuneBatchTransferIntent =
+            serde_wasm_bindgen::from_value(intent).map_err(|e| {
+                JsValue::from_str(&format!("Invalid Rune batch transfer intent: {e}"))
+            })?;
+        let (sign_opts, capabilities) = external_signing_inputs(options, capabilities)?;
+
+        match self.inner.try_borrow() {
+            Ok(inner) => {
+                external_signing_result(inner.prepare_external_rune_batch_transfer_signing_request(
+                    psbt_base64,
+                    &intent,
+                    sign_opts,
+                    &capabilities,
+                ))
+            }
+            Err(error) => Err(JsValue::from_str(&format!(
+                "Wallet busy (prepareExternalRuneBatchTransferSigningRequest): {error}"
             ))),
         }
     }
