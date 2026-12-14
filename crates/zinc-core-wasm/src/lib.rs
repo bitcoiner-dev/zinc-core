@@ -1146,7 +1146,8 @@ impl ZincWasmWallet {
         expected_chain_generation: String,
         ord_url: String,
         esplora_url: String,
-        rune_child: Option<String>,
+        transfer_child: Option<String>,
+        inscription_change: Option<bool>,
     ) -> Result<(), JsValue> {
         self.check_vitality()?;
         let outpoint = outpoint
@@ -1160,9 +1161,16 @@ impl ZincWasmWallet {
                 .inner
                 .try_borrow()
                 .map_err(|_| JsValue::from_str("Wallet busy (CPFP capture)"))?;
-            if let Some(encoded) = rune_child {
+            let inscription = inscription_change.unwrap_or(false);
+            if let Some(encoded) = transfer_child {
                 use base64::Engine;
-                let invalid = || JsValue::from_str("cpfp.anchor_rune_route");
+                let invalid = || {
+                    JsValue::from_str(if inscription {
+                        "cpfp.anchor_protected"
+                    } else {
+                        "cpfp.anchor_rune_route"
+                    })
+                };
                 if encoded.len() > 16384 {
                     return Err(invalid());
                 }
@@ -1170,7 +1178,13 @@ impl ZincWasmWallet {
                     .decode(encoded)
                     .map_err(|_| invalid())?;
                 let child = bitcoin::Psbt::deserialize(&bytes).map_err(|_| invalid())?;
-                wallet.capture_rune_cpfp_anchor(outpoint, generation, &child)
+                if inscription {
+                    wallet.capture_inscription_cpfp_anchor(outpoint, generation, &child)
+                } else {
+                    wallet.capture_rune_cpfp_anchor(outpoint, generation, &child)
+                }
+            } else if inscription {
+                return Err(JsValue::from_str("cpfp.anchor_provenance_unavailable"));
             } else {
                 wallet.capture_cpfp_anchor(outpoint, generation)
             }

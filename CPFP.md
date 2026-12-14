@@ -25,6 +25,15 @@ for every contributing input. Even a Rune-free output overlapping protected
 postage is refused. The child spends only this unspent change and returns a
 non-dust amount to the wallet. Refresh the proof before signing.
 
+For direct inscription transfers, use `capture_inscription_cpfp_anchor`
+(the fifth argument is the exact child PSBT and the sixth is true in WASM).
+Core verifies all confirmed wallet inputs and indexed inscription locations.
+Every inscription carrier must precede all funding inputs and have an
+equal-value Taproot delivery at the same index, preserving every offset.
+Only the last, independently clean BTC return may pay the child. Mixed Rune
+and inscription transfers, rare sats, Runestones, missing change and postage
+overlap are refused. The same child and unspent checks apply at signing.
+
 Own inputs admit installed key-only Taproot, native/nested SegWit and legacy
 P2PKH descriptors. Legacy spends require an empty witness and a verified ALL
 signature; their scriptSig is txid-bound.

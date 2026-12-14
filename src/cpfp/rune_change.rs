@@ -7,45 +7,13 @@ fn route() -> String {
     "cpfp.anchor_rune_route".into()
 }
 
-impl ZincWallet {
-    /// Capture a proposed one-input child. Neither the caller nor the child
-    /// supplies the parent body, ownership, allocation or clean classification.
-    pub fn capture_rune_cpfp_anchor(
-        &self,
-        anchor: OutPoint,
-        generation: u64,
-        child: &bitcoin::Psbt,
-    ) -> Result<CpfpAnchorCapture, String> {
-        let mut capture = self.capture_cpfp_anchor(anchor, generation)?;
-        let tx = &capture.graph.get(&anchor.txid).ok_or_else(unavailable)?.tx;
-        let output = tx
-            .output
-            .get(anchor.vout as usize)
-            .ok_or_else(unavailable)?;
-        let [input] = child.unsigned_tx.input.as_slice() else {
-            return Err(route());
-        };
-        let [payment] = child.unsigned_tx.output.as_slice() else {
-            return Err(route());
-        };
-        if capture.preserve_classified
-            || input.previous_output != anchor
-            || child.inputs.first().and_then(|i| i.witness_utxo.as_ref()) != Some(output)
-            || !self.owns_output_script(&payment.script_pubkey)
-            || payment.value < payment.script_pubkey.minimal_non_dust()
-            || payment.value >= output.value
-        {
-            return Err(route());
-        }
-        validate_layout(tx, anchor.vout, &capture.owned)?;
-        capture.rune_change = true;
-        Ok(capture)
-    }
-}
-
 // Match Zinc's single-transfer grammar independently of the actual balances.
 // Even an inconsistent index cannot make the anchor an edict or default target.
-fn validate_layout(tx: &Transaction, vout: u32, owned: &HashSet<ScriptBuf>) -> Result<(), String> {
+pub(super) fn validate_layout(
+    tx: &Transaction,
+    vout: u32,
+    owned: &HashSet<ScriptBuf>,
+) -> Result<(), String> {
     if tx.input.len() < 2 || tx.input.len() > MAX_ROOTS {
         return Err(route());
     }
@@ -74,39 +42,13 @@ fn validate_layout(tx: &Transaction, vout: u32, owned: &HashSet<ScriptBuf>) -> R
 }
 
 #[cfg(feature = "network")]
-pub(super) async fn verify(
+pub(super) fn verify(
     capture: &CpfpAnchorCapture,
+    tx: &Transaction,
     roots: &BTreeMap<OutPoint, TxOut>,
-    clean: &BTreeMap<OutPoint, TxOut>,
-    chain: &esplora_client::AsyncClient<SyncSleeper>,
-    ord_url: &str,
+    assets: &crate::ordinals::ResolvedAssets,
 ) -> Result<(), String> {
-    let tx = &capture
-        .graph
-        .get(&capture.anchor.txid)
-        .ok_or_else(unavailable)?
-        .tx;
-    if roots.len() != tx.input.len() || clean.is_empty() {
-        return Err(route());
-    }
-    let utxos = roots
-        .iter()
-        .map(|(op, out)| (op.to_string(), out.value.to_sat()))
-        .collect::<Vec<_>>();
-    let scripts = roots
-        .iter()
-        .map(|(op, out)| (op.to_string(), out.script_pubkey.clone()))
-        .collect();
-    let assets = crate::ordinals::OrdClient::new(ord_url.to_owned())
-        .with_bounded_ancestry_assets()
-        .resolve_assets_for_owned_utxos(&utxos, &scripts, capture.network)
-        .await
-        .map_err(|_| unavailable())?;
     if !assets.inscriptions.is_empty()
-        || !assets.rare_sat_outpoints.is_empty()
-        || clean
-            .keys()
-            .any(|op| assets.protected_outpoints.contains(op))
         || assets.outpoint_runes.is_empty()
         || assets.rune_infos.len() != 1
         || assets
@@ -131,17 +73,6 @@ pub(super) async fn verify(
                     held.as_slice() == [(rs.edicts[0].id.to_string(), rs.edicts[0].amount)]
                 }) => {}
         _ => return Err(route()),
-    }
-    let status: esplora_client::OutputStatus = json_read(
-        chain,
-        &format!(
-            "/tx/{}/outspend/{}",
-            capture.anchor.txid, capture.anchor.vout
-        ),
-    )
-    .await?;
-    if status.spent || status.txid.is_some() || status.vin.is_some() {
-        return Err("cpfp.anchor_no_longer_pending".into());
     }
     Ok(())
 }

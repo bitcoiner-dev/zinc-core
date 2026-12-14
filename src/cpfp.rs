@@ -10,6 +10,13 @@ use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 mod rune_change;
+mod transfer_change;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferChange {
+    Rune,
+    Inscription,
+}
 
 const MAX_TRANSACTIONS: usize = 89;
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
@@ -110,7 +117,7 @@ pub struct CpfpAnchorCapture {
     owned: HashSet<ScriptBuf>,
     captured_at: u64,
     preserve_classified: bool,
-    rune_change: bool,
+    transfer_change: Option<TransferChange>,
 }
 /// A consumed observation, bound to one unchanged context and exact output.
 /// Classified protected anchors carry no clean classification authority.
@@ -228,7 +235,7 @@ impl ZincWallet {
             owned,
             captured_at: wasm_now_secs(),
             preserve_classified,
-            rune_change: false,
+            transfer_change: None,
         })
     }
     /// Only a Core-resolved clean proof can lift the unknown placeholder.
@@ -390,7 +397,7 @@ impl CpfpAnchorCapture {
         let mut queue = vec![(self.anchor, Vec::<Txid>::new())];
         let mut seen = HashSet::new();
         let mut roots = BTreeMap::new();
-        let mut rune_roots = BTreeMap::new();
+        let mut transfer_roots = BTreeMap::new();
         let mut spends = BTreeMap::new();
         let mut ancestors = HashSet::new();
         let mut vbytes = 0usize;
@@ -434,7 +441,7 @@ impl CpfpAnchorCapture {
             if !self.owned.contains(&output.script_pubkey) {
                 return Err("cpfp.anchor_foreign_sats".into());
             }
-            if !self.rune_change
+            if self.transfer_change != Some(TransferChange::Rune)
                 && tx
                     .output
                     .iter()
@@ -507,7 +514,7 @@ impl CpfpAnchorCapture {
                 } else {
                     foreign_witness(input, prevout)?;
                 }
-                if !self.rune_change && !intervals.contains(&index) {
+                if self.transfer_change.is_none() && !intervals.contains(&index) {
                     continue;
                 }
                 if !self.owned.contains(&prevout.script_pubkey) {
@@ -528,11 +535,11 @@ impl CpfpAnchorCapture {
                     {
                         return Err(unavailable());
                     }
-                    if self.rune_change {
+                    if self.transfer_change.is_some() {
                         if !self.graph.get(&op.txid).is_some_and(|node| node.confirmed) {
                             return Err(unavailable());
                         }
-                        rune_roots.insert(op, prevout.clone());
+                        transfer_roots.insert(op, prevout.clone());
                     }
                     if intervals.contains(&index) {
                         roots.insert(op, prevout.clone());
@@ -541,8 +548,10 @@ impl CpfpAnchorCapture {
                         return Err(limit());
                     }
                 } else {
-                    if self.rune_change {
-                        return Err("cpfp.anchor_rune_route".into());
+                    match self.transfer_change {
+                        Some(TransferChange::Rune) => return Err("cpfp.anchor_rune_route".into()),
+                        Some(TransferChange::Inscription) => return Err(unavailable()),
+                        None => {}
                     }
                     let mut next = path.clone();
                     next.push(outpoint.txid);
@@ -557,8 +566,8 @@ impl CpfpAnchorCapture {
         {
             return Err("cpfp.anchor_protected".into());
         }
-        if self.rune_change {
-            rune_change::verify(&self, &rune_roots, &roots, &chain, ord_url).await?;
+        if self.transfer_change.is_some() {
+            transfer_change::verify(&self, &transfer_roots, &roots, &chain, ord_url).await?;
         }
         if !self.is_fresh()
             || text_read(&chain, "/blocks/tip/height").await?.trim() != height.to_string()
