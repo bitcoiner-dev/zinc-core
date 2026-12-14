@@ -7,11 +7,23 @@ backends outside the wallet lock, then consume the opaque result with
 
 Unknown anchors require Core to trace their whole sat interval to confirmed,
 indexed, clean descriptor-owned roots. Core authenticates parent transaction bytes,
-prevouts, exact spend relationships and current chain/indexer observations. No
-runestone is admitted. The default rune destination additionally requires every
+prevouts, exact spend relationships and current chain/indexer observations. The ordinary path
+rejects every Runestone. The default rune destination additionally requires every
 input clean, including inputs outside its FIFO interval. Backend observations
 retain the existing backend trust boundary; this is not independent consensus
 validation or a guarantee of relay, confirmation or availability.
+
+The separate `capture_rune_cpfp_anchor` path takes the proposed child PSBT
+(the optional fifth argument of `refreshCpfpAnchor`). It admits a direct,
+single-Rune transfer funded by confirmed wallet inputs only. Core checks the
+actual parent layout, input signatures, exact spends, indexed holdings and
+sat intervals. A full send defaults to output 0. A partial send must have a
+canonical single edict to output 2 with the remainder at output 1. Only the
+last, separate BTC change output can fund the child. Core independently traces
+the balances and requires zero Runes there, plus the ordinary clean-root proof
+for every contributing input. Even a Rune-free output overlapping protected
+postage is refused. The child spends only this unspent change and returns a
+non-dust amount to the wallet. Refresh the proof before signing.
 
 Own inputs admit installed key-only Taproot, native/nested SegWit and legacy
 P2PKH descriptors. Legacy spends require an empty witness and a verified ALL

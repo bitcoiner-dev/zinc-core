@@ -1146,6 +1146,7 @@ impl ZincWasmWallet {
         expected_chain_generation: String,
         ord_url: String,
         esplora_url: String,
+        rune_child: Option<String>,
     ) -> Result<(), JsValue> {
         self.check_vitality()?;
         let outpoint = outpoint
@@ -1154,12 +1155,27 @@ impl ZincWasmWallet {
         let generation = expected_chain_generation
             .parse::<u64>()
             .map_err(|_| JsValue::from_str("cpfp.anchor_stale"))?;
-        let capture = self
-            .inner
-            .try_borrow()
-            .map_err(|_| JsValue::from_str("Wallet busy (CPFP capture)"))?
-            .capture_cpfp_anchor(outpoint, generation)
-            .map_err(|error| JsValue::from_str(&error))?;
+        let capture = {
+            let wallet = self
+                .inner
+                .try_borrow()
+                .map_err(|_| JsValue::from_str("Wallet busy (CPFP capture)"))?;
+            if let Some(encoded) = rune_child {
+                use base64::Engine;
+                let invalid = || JsValue::from_str("cpfp.anchor_rune_route");
+                if encoded.len() > 16384 {
+                    return Err(invalid());
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|_| invalid())?;
+                let child = bitcoin::Psbt::deserialize(&bytes).map_err(|_| invalid())?;
+                wallet.capture_rune_cpfp_anchor(outpoint, generation, &child)
+            } else {
+                wallet.capture_cpfp_anchor(outpoint, generation)
+            }
+        }
+        .map_err(|error| JsValue::from_str(&error))?;
         let proof = capture
             .resolve(&ord_url, &esplora_url)
             .await

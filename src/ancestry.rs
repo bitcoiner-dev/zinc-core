@@ -801,6 +801,36 @@ impl AncestryEvidence {
         Err(limit())
     }
 
+    /// One wallet-authenticated parent with only confirmed roots. Keep the
+    /// trace internal so a host cannot submit its own ancestry or balances.
+    pub(crate) fn trace_direct_transfer(
+        tx: &Transaction,
+        roots: &BTreeMap<OutPoint, TxOut>,
+        holdings: &std::collections::HashMap<OutPoint, Vec<(String, u128)>>,
+    ) -> Result<std::collections::HashMap<OutPoint, Vec<(String, u128)>>> {
+        let id = tx.compute_txid();
+        let evidence = Self {
+            transactions: [(id, tx.clone())].into(),
+            roots: roots.clone(),
+            unconfirmed: [id].into(),
+            confirmed: roots.keys().map(|op| op.txid).collect(),
+            unpublished: BTreeSet::new(),
+            spends: tx
+                .input
+                .iter()
+                .enumerate()
+                .map(|(i, input)| (input.previous_output, (id, i)))
+                .collect(),
+        };
+        let targets = tx
+            .output
+            .iter()
+            .enumerate()
+            .map(|(i, out)| (OutPoint::new(id, i as u32), out.clone()))
+            .collect();
+        evidence.trace_runes(holdings, &targets)
+    }
+
     /// Trace confirmed rune holdings across every unconfirmed ancestor in
     /// topological order, returning only the exact balances that reach `targets`.
     ///
