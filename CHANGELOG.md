@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-16
+
+### Fixed
+- Speed Up can now use separate BTC change from eligible unconfirmed
+  single-Rune transfers and full-postage inscription transfers. Core verifies
+  the parent, the asset destinations and the proposed child transaction.
+  It refuses change that overlaps protected postage or lacks sufficient
+  evidence. Transfers without eligible BTC change remain unavailable.
+- Rust callers can use `capture_rune_cpfp_anchor` and
+  `capture_inscription_cpfp_anchor`. The internal WASM adapter accepts
+  optional child PSBT and inscription arguments on `refreshCpfpAnchor`.
+  See [CPFP.md](CPFP.md) for the supported layouts and proof requirements.
+
 ## [0.16.1] - 2026-12-13
 
 ### Added
