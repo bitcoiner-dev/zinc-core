@@ -1,6 +1,10 @@
 //! Strictly separate the Rune transfer from the sats used to pay the child.
 //! Only the last BTC output of a direct single-Rune send is eligible.
-use super::*;
+#[cfg(any(feature = "network", test))]
+use super::TxOut;
+#[cfg(feature = "network")]
+use super::{BTreeMap, CpfpAnchorCapture, OutPoint};
+use super::{HashSet, ScriptBuf, Transaction, MAX_ROOTS};
 use ordinals::{Artifact, Runestone};
 
 fn route() -> String {
@@ -91,7 +95,7 @@ mod tests {
             script_pubkey: wallet,
         };
         let id = RuneId {
-            block: 840000,
+            block: 840_000,
             tx: 1,
         };
         let stone = || Runestone {

@@ -1,5 +1,11 @@
 //! Direct transfers may use only a separate, independently proven BTC return.
-use super::*;
+#[cfg(feature = "network")]
+use super::{json_read, SyncSleeper};
+use super::{
+    rune_change, unavailable, CpfpAnchorCapture, OutPoint, TransferChange, ZincWallet, MAX_ROOTS,
+};
+#[cfg(any(feature = "network", test))]
+use super::{BTreeMap, HashSet, Transaction, TxOut};
 
 impl ZincWallet {
     /// Capture a proposed one-input child. Neither the caller nor the child
@@ -176,7 +182,7 @@ fn verify_postage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitcoin::{Amount, TxIn};
+    use bitcoin::{hashes::Hash, Amount, ScriptBuf, TxIn, Txid};
 
     #[test]
     fn inscription_cpfp_requires_exact_carriers_before_clean_change() {
