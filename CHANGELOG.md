@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-17
+
+### Fixed
+- Speed Up now verifies separate BTC change for eligible direct Rune
+  batches. Core traces every input balance, checks the exact amount and
+  destination of each delivery, and requires any remainder to return to the
+  wallet. The child cannot spend Rune change or protected postage.
+
 ## [0.16.2] - 2026-12-16
 
 ### Fixed

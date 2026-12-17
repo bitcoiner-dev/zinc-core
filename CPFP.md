@@ -14,11 +14,16 @@ retain the existing backend trust boundary; this is not independent consensus
 validation or a guarantee of relay, confirmation or availability.
 
 The separate `capture_rune_cpfp_anchor` path takes the proposed child PSBT
-(the optional fifth argument of `refreshCpfpAnchor`). It admits a direct,
-single-Rune transfer funded by confirmed wallet inputs only. Core checks the
-actual parent layout, input signatures, exact spends, indexed holdings and
-sat intervals. A full send defaults to output 0. A partial send must have a
-canonical single edict to output 2 with the remainder at output 1. Only the
+(the optional fifth argument of `refreshCpfpAnchor`). It admits direct Rune
+transfers funded by confirmed wallet inputs only. Core checks the actual
+parent layout, input signatures, exact spends, indexed holdings and sat
+intervals. A send without a Runestone sends all balances to output 0.
+An explicit transfer has a canonical Runestone at output 0 with one positive
+edict per distinct Rune ID, in increasing ID order. Consecutive equal-postage
+deliveries start at output 1 for a full send, or output 2 when output 1
+returns a nonempty remainder to the wallet. Each delivery must receive exactly
+the declared amount of its Rune and nothing else. Mints, etchings, pointers,
+broadcast edicts and ambiguous or noncanonical layouts are refused. Only the
 last, separate BTC change output can fund the child. Core independently traces
 the balances and requires zero Runes there, plus the ordinary clean-root proof
 for every contributing input. Even a Rune-free output overlapping protected
