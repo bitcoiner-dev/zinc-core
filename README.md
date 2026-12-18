@@ -9,8 +9,7 @@
 <h1 align="center">zinc-core</h1>
 
 <p align="center">
-  Bitcoin, Ordinals and Runes wallet engine, powering
-  <a href="https://zincwallet.app">Zinc</a>.
+  An open-source Rust wallet engine for Bitcoin, Ordinals and Runes.
 </p>
 
 <p align="center">
@@ -22,6 +21,48 @@
   <img alt="MSRV 1.88" src="https://img.shields.io/badge/MSRV-1.88-blue.svg">
   <a href="./LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>
+
+Zinc Core powers [Zinc Wallet](https://zincwallet.app/download/) on **iOS** (iPhone
+and iPad), **Android**, **macOS**, **Windows**, **Linux** and **Chrome**.
+Features and hardware support vary by platform.
+
+The engine is [MIT-licensed](./LICENSE). Developers can use it from Rust or
+build the [WebAssembly bindings](#wasm-integration-notes) for a browser wallet.
+The [Zinc Wallet](https://zincwallet.app/) apps are currently closed source.
+We plan to open the app code after further security testing, including checks
+that the transaction a user reviews matches the one sent to Core for signing.
+
+## Building for Ordinals and Runes
+
+A Bitcoin transaction can pay the right amount of BTC and still send an
+inscription to the wrong output or burn Runes. Zinc Core helps wallet
+developers show users where their assets will go before they sign.
+
+- **Ordinals.** [Ordinal Shield](#ordinal-shield-psbt-safety-analysis) traces
+  inscribed sats through a partially signed Bitcoin transaction (PSBT). It
+  identifies the destination output and flags detected losses to mining fees.
+- **Runes.** Core simulates how a runestone distributes balances across
+  outputs. It shows how many units each output would receive and flags
+  potential burns, including those caused by malformed runestones (cenotaphs).
+- **Fee bumps.** For [supported inscription and Rune transfers](./CPFP.md),
+  Core checks whether a wallet can spend separate BTC change to raise the fee
+  without spending the inscription's postage or Rune change.
+
+The [Ordinals tests](./tests/ordinals_shield.rs) and
+[Rune tests](./tests/ordinals_runes.rs) include examples you can reuse,
+from placing a new inscription to reviewing an input that carries both an
+inscription and Runes. When asset data is incomplete, an empty list of
+movements does not mean an input is safe to spend.
+
+## Community
+
+Join the [Zinc Discord](https://discord.gg/eQTz7fbHt2) to discuss wallet
+integrations and share feedback. Follow
+[@ZincWalletApp on X](https://x.com/ZincWalletApp) for releases and demos.
+
+For unexpected behaviour, [contribute a synthetic test case](./CONTRIBUTING.md)
+that other developers can run. [Report security issues privately](./SECURITY.md).
+Keep recovery phrases, private keys and real wallet data out of reports.
 
 ## Architecture
 
