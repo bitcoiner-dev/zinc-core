@@ -226,3 +226,102 @@ try {
   wallet.free();
 }
 console.log('PASS bulk Ord rejects incomplete reads and recovers all inscription offsets');
+
+// A single fan-out payment exceeds the old wallet-wide 16,384-output cap.
+// Two wallet outputs are far apart. A second ordinary payment must still
+// receive the requested provider policy. No network access is used here.
+function wideFunding() {
+  const input = '06'.repeat(32);
+  const owned = '50c300000000000022' + scriptpubkey;
+  const other = '00000000000000000151';
+  const raw = Buffer.from(
+    '0200000001' + input + '0000000000fffffffffd0140' +
+      owned + other.repeat(16383) + owned + '00000000',
+    'hex',
+  );
+  const digest = (b) => createHash('sha256').update(b).digest();
+  return {
+    ...tx,
+    txid: digest(digest(raw)).reverse().toString('hex'),
+    vin: [{ ...tx.vin[0], txid: input, prevout: { value: 101000, scriptpubkey: '51' } }],
+    vout: [tx.vout[0], ...Array(16383).fill({ value: 0, scriptpubkey: '51' }), tx.vout[0]],
+    size: raw.length,
+    weight: raw.length * 4,
+    // The body may be cached. The fresh UTXO list supplies confirmation.
+    status: { confirmed: false },
+  };
+}
+const wide = wideFunding();
+for (const batch of [true, false]) {
+  let w = open();
+  try {
+    for (const mode of ['cold', 'warm', 'reopen', 'spent', 'incomplete', 'missing', 'recover']) {
+      if (mode === 'reopen') {
+        const saved = w.export_changeset();
+        w.free();
+        w = open(saved);
+      }
+      const reads = [];
+      counts = { tips: 0, tx: 0, utxo: 0, spend: 0 };
+      const reject = ['spent', 'incomplete', 'missing'].includes(mode);
+      globalThis.fetch = async (req) => {
+        const url = new URL(req.url);
+        assert.equal(url.origin, endpoint);
+        const path = url.pathname;
+        let body;
+        let code = 200;
+        if (path === scriptPath + '/utxo') {
+          body = [tx, wide, wide].map((t, i) => ({
+            txid: t.txid, vout: i === 2 ? 16384 : 0, value: 50000, status,
+          }));
+        } else if (path === '/tx/' + wide.txid) {
+          reads.push('wide body');
+          body = wide;
+        } else if (path === '/tx/' + txid) {
+          reads.push('normal body');
+          body = tx;
+        } else if (path.startsWith('/tx/' + wide.txid + '/outspend/')) {
+          assert.equal(req.cache, 'no-store');
+          const index = Number(path.split('/').at(-1));
+          reads.push('wide ' + index);
+          body = { spent: false };
+          if (index === 16384 && reject) {
+            if (mode === 'spent') body = { spent: true, vin: 0, txid, status: { confirmed: false } };
+            if (mode === 'incomplete') body = { spent: false, vin: 1 };
+            if (mode === 'missing') code = 404;
+          }
+        } else if (path === '/txs/outspends') {
+          assert.equal(req.cache, 'no-store');
+          assert.equal(url.searchParams.get('txids'), txid);
+          reads.push('batch');
+          body = [[{ spent: false }]];
+        } else if (path === '/tx/' + txid + '/outspend/0') {
+          assert.equal(req.cache, 'no-store');
+          reads.push('single');
+          body = { spent: false };
+        } else {
+          body = reply(path);
+        }
+        const res = new Response(typeof body === 'string' ? body : JSON.stringify(body), { status: code });
+        Object.defineProperty(res, 'url', { value: req.url });
+        return res;
+      };
+      const pending = w.sync(endpoint, batch);
+      if (reject) {
+        await assert.rejects(pending);
+        assert.ok(reads.includes('wide 16384'));
+        assert.equal(reads.filter((r) => r.endsWith('body')).length, 0);
+      } else {
+        await pending;
+        const expected = ['wide 0', 'wide 16384', batch ? 'batch' : 'single'];
+        if (mode === 'cold') expected.push('wide body', 'normal body');
+        assert.deepEqual(reads.sort(), expected.sort());
+      }
+      assert.equal(Number(w.get_balance().total.confirmed), 150000);
+      assert.equal(w.getUtxos().length, 3);
+    }
+  } finally {
+    w.free();
+  }
+}
+console.log('PASS large funding bodies are reused with fresh, complete mixed spend checks');

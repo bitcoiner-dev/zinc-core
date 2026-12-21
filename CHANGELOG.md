@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Native and WASM Esplora sync now stage funding transactions directly in
+  the BDK update. Large fan-out transactions no longer force the whole
+  wallet to repeat funding reads and switch to individual spend checks.
+  Every current output still requires fresh unspent evidence.
 - Single-address Taproot watches now sync the imported output script on
   native and WASM. Older watch snapshots are discarded on open so the next
   sync can rebuild balances, transaction history and Ord ownership.

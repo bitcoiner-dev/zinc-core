@@ -8,6 +8,11 @@ After finding chain agreement sequentially, the adapter reads missing historical
 anchor hashes in height order with up to four concurrent requests, respecting a
 smaller caller limit. Duplicate heights share one lookup within that update.
 
+`sync_with_funding` starts from an operation-local BDK update. Core validates
+the current outputs and spend status before passing it in. Already supplied
+transactions are deduplicated against monitored txids. The adapter reconciles
+all anchors together before returning. Standard sync starts with an empty update.
+
 One `map_or(true, ...)` expression uses
 the equivalent `is_none_or(...)` spelling for the workspace's lint checks. The package is named
 `zinc-bdk-esplora`; its `esplora-client` dependency is explicitly aliased to

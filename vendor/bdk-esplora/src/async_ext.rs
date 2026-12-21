@@ -128,68 +128,86 @@ where
         request: R,
         parallel_requests: usize,
     ) -> Result<SyncResponse, Error> {
-        let mut request: SyncRequest<I> = request.into();
-        let start_time = request.start_time();
-
-        let chain_tip = request.chain_tip();
-        let latest_blocks = if chain_tip.is_some() {
-            Some(fetch_latest_blocks(self).await?)
-        } else {
-            None
-        };
-
-        let mut tx_update = TxUpdate::<ConfirmationBlockTime>::default();
-        let mut inserted_txs = HashSet::<Txid>::new();
-        tx_update.extend(
-            fetch_txs_with_spks(
-                self,
-                start_time,
-                &mut inserted_txs,
-                request.iter_spks_with_expected_txids(),
-                parallel_requests,
-            )
-            .await?,
-        );
-        tx_update.extend(
-            fetch_txs_with_txids(
-                self,
-                start_time,
-                &mut inserted_txs,
-                request.iter_txids(),
-                parallel_requests,
-            )
-            .await?,
-        );
-        tx_update.extend(
-            fetch_txs_with_outpoints(
-                self,
-                start_time,
-                &mut inserted_txs,
-                request.iter_outpoints(),
-                parallel_requests,
-            )
-            .await?,
-        );
-
-        let chain_update = match (chain_tip, latest_blocks) {
-            (Some(chain_tip), Some(latest_blocks)) => Some(
-                chain_update(
-                    self,
-                    &latest_blocks,
-                    &chain_tip,
-                    &tx_update.anchors,
-                    parallel_requests,
-                )
-                .await?,
-            ),
-            _ => None,
-        };
-
-        Ok(SyncResponse {
-            chain_update,
-            tx_update,
-        })
+        sync_with_funding(self, request.into(), parallel_requests, TxUpdate::default()).await
     }
+}
+
+/// Finish a sync with a caller-validated, operation-local funding update.
+/// The caller must check spends for current outputs omitted from the request.
+/// Still refresh any other monitored transactions and reconcile the combined
+/// anchors against one chain tip, exactly as for an ordinary sync.
+pub async fn sync_with_funding<I: Send, S: Sleeper + Clone + Send + Sync>(
+    client: &esplora_client::AsyncClient<S>,
+    mut request: SyncRequest<I>,
+    parallel_requests: usize,
+    mut tx_update: TxUpdate<ConfirmationBlockTime>,
+) -> Result<SyncResponse, Error>
+where
+    S::Sleep: Send,
+{
+    let start_time = request.start_time();
+
+    let chain_tip = request.chain_tip();
+    let latest_blocks = if chain_tip.is_some() {
+        Some(fetch_latest_blocks(client).await?)
+    } else {
+        None
+    };
+
+    let mut inserted_txs = tx_update
+        .txs
+        .iter()
+        .map(|tx| tx.compute_txid())
+        .collect::<HashSet<_>>();
+    tx_update.extend(
+        fetch_txs_with_spks(
+            client,
+            start_time,
+            &mut inserted_txs,
+            request.iter_spks_with_expected_txids(),
+            parallel_requests,
+        )
+        .await?,
+    );
+    tx_update.extend(
+        fetch_txs_with_txids(
+            client,
+            start_time,
+            &mut inserted_txs,
+            request.iter_txids(),
+            parallel_requests,
+        )
+        .await?,
+    );
+    tx_update.extend(
+        fetch_txs_with_outpoints(
+            client,
+            start_time,
+            &mut inserted_txs,
+            request.iter_outpoints(),
+            parallel_requests,
+        )
+        .await?,
+    );
+
+    let chain_update = match (chain_tip, latest_blocks) {
+        (Some(chain_tip), Some(latest_blocks)) => Some(
+            chain_update(
+                client,
+                &latest_blocks,
+                &chain_tip,
+                &tx_update.anchors,
+                parallel_requests,
+            )
+            .await?,
+        ),
+        _ => None,
+    };
+
+    Ok(SyncResponse {
+        chain_update,
+        tx_update,
+    })
 }
 
 /// Fetch latest blocks from Esplora in an atomic call.

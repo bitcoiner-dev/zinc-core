@@ -8,8 +8,19 @@ use bitcoin::{
 use serde_json::json;
 
 fn funded() -> (ZincWallet, Transaction) {
+    funded_with_width(2)
+}
+
+fn funded_with_width(width: usize) -> (ZincWallet, Transaction) {
     let mut w = wallet();
     let mut tx = funding(&w);
+    tx.output.resize(
+        width,
+        TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::new(),
+        },
+    );
     tx.input[0].witness.push([3; 64]);
     let mut u = update(&w, &tx, &[0]);
     u.update.tx_update.txouts.insert(
@@ -48,10 +59,14 @@ fn confirmed_body_roundtrips_witness_and_prevouts_but_never_status() {
     for wallet in [&w, &restored] {
         let mut requests = wallet.prepare_esplora_requests(false);
         let known = requests.taproot.bodies.remove(&id).unwrap();
-        let body = known.for_status(id, &fresh()).unwrap();
-        assert_eq!(body.to_tx(), tx);
-        assert_eq!(body.fee, 1000);
-        assert_eq!(body.vin[0].prevout.as_ref().unwrap().value, 951_000);
+        let body = known.for_status(&fresh()).unwrap();
+        assert_eq!(body.tx.as_ref(), &tx);
+        assert_eq!(
+            body.prevouts[0].1.value.to_sat()
+                - body.tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>(),
+            1000
+        );
+        assert_eq!(body.prevouts[0].0, tx.input[0].previous_output);
         assert!(wallet
             .prepare_esplora_requests(true)
             .taproot
@@ -84,7 +99,7 @@ fn confirmed_body_roundtrips_witness_and_prevouts_but_never_status() {
                 .bodies
                 .remove(&id)
                 .unwrap()
-                .for_status(id, &changed)
+                .for_status(&changed)
                 .is_none());
         }
     }
@@ -108,8 +123,8 @@ fn no_reuse_after_reset_output_removal_or_missing_prevouts() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     Hit,
-    Capacity,
-    CapacityStale,
+    WideHit,
+    WideMalformedSpend,
     NoBody,
     NoSpend,
     BadCoverage,
@@ -124,7 +139,8 @@ enum Case {
 }
 
 async fn check_read(case: Case, batch: bool) {
-    let (w, tx) = funded();
+    let wide = matches!(case, Case::WideHit | Case::WideMalformedSpend);
+    let (w, tx) = funded_with_width(if wide { 16_385 } else { 2 });
     let script = tx.output[0].script_pubkey.clone();
     let id = tx.compute_txid();
     let original_generation = w.chain_state_generation();
@@ -148,8 +164,7 @@ async fn check_read(case: Case, batch: bool) {
     } else {
         json!([{"txid":id,"vout":0,"value":if case==Case::ChangedValue {50_001}else{50_000},"status":status}])
     };
-    let fallback = matches!(case, Case::Capacity | Case::CapacityStale);
-    let network = matches!(case, Case::Pending | Case::Reorg | Case::NoBody) || fallback;
+    let network = matches!(case, Case::Pending | Case::Reorg | Case::NoBody);
     // The body deliberately advertises the OLD block for Pending and Reorg.
     let body = json!({
         "txid":id,"version":2,"locktime":0,
@@ -158,8 +173,7 @@ async fn check_read(case: Case, batch: bool) {
             "witness":["03".repeat(64)],"sequence":u32::MAX,"is_coinbase":false}],
         "vout":tx.output.iter().map(|o|json!({"scriptpubkey":o.script_pubkey.to_hex_string(),"value":o.value.to_sat()})).collect::<Vec<_>>(),
         "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,
-        "status":if case == Case::CapacityStale {json!({"confirmed":false})} else {
-            json!({"confirmed":true,"block_height":200,"block_time":1000,"block_hash":"07".repeat(32)})}
+        "status":{"confirmed":true,"block_height":200,"block_time":1000,"block_hash":"07".repeat(32)}
     });
     let mut mocks = vec![
         server
@@ -168,7 +182,7 @@ async fn check_read(case: Case, batch: bool) {
             .expect(
                 if matches!(
                     case,
-                    Case::Hit | Case::Gone | Case::Capacity | Case::Pending | Case::Reorg
+                    Case::Hit | Case::Gone | Case::WideHit | Case::Pending | Case::Reorg
                 ) {
                     2
                 } else {
@@ -207,17 +221,17 @@ async fn check_read(case: Case, batch: bool) {
         Case::Spent => {
             json!({"spent":true,"txid":"04".repeat(32),"vin":0,"status":{"confirmed":false}})
         }
-        Case::Incomplete => json!({"spent":false,"vin":0}),
+        Case::Incomplete | Case::WideMalformedSpend => json!({"spent":false,"vin":0}),
         _ => json!({"spent":false}),
     };
     let body = if case == Case::BadCoverage {
         json!([[status]])
-    } else if batch && !fallback {
+    } else if batch && !wide {
         json!([[status,{"spent":false}]])
     } else {
         status
     };
-    let mut spend = if batch && !fallback {
+    let mut spend = if batch && !wide {
         server
             .mock("GET", "/txs/outspends")
             .match_query(mockito::Matcher::UrlEncoded("txids".into(), id.to_string()))
@@ -237,33 +251,15 @@ async fn check_read(case: Case, batch: bool) {
                 | Case::BadCoverage
                 | Case::Pending
                 | Case::Reorg
-                | Case::Capacity
-                | Case::CapacityStale
+                | Case::WideHit
+                | Case::WideMalformedSpend
         )));
     mocks.push(spend.create_async().await);
     let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
-    let result = if fallback {
-        // A local hit still consumes capacity. Use a tiny ceiling to force
-        // BDK's normal single-outspend path without a 513-transaction fixture.
-        use crate::current_state::{fetch_esplora_with_snapshot_limits, FundingSnapshotLimits};
-        fetch_esplora_with_snapshot_limits(
-            &client,
-            sync.taproot,
-            &sync.active_scripts,
-            20,
-            5,
-            batch,
-            FundingSnapshotLimits {
-                retained_bytes: 1,
-                ..FundingSnapshotLimits::DEFAULT
-            },
-        )
-        .await
-    } else {
-        fetch_esplora_with_policy(&client, sync.taproot, &sync.active_scripts, 20, 5, batch).await
-    };
+    let result =
+        fetch_esplora_with_policy(&client, sync.taproot, &sync.active_scripts, 20, 5, batch).await;
     match case {
-        Case::Hit | Case::Pending | Case::Reorg | Case::Capacity => {
+        Case::Hit | Case::Pending | Case::Reorg | Case::WideHit => {
             let read = result.unwrap();
             assert_eq!(read.outputs.len(), 1);
             assert_eq!(read.outputs[&OutPoint::new(id, 0)], tx.output[0]);
@@ -306,8 +302,8 @@ async fn fresh_evidence_is_required_with_and_without_outspend_batching() {
             Case::Hit,
             Case::NoBody,
             Case::NoSpend,
-            Case::Capacity,
-            Case::CapacityStale,
+            Case::WideHit,
+            Case::WideMalformedSpend,
             Case::Missing,
             Case::ChangedValue,
             Case::Spent,
@@ -418,7 +414,7 @@ fn orphaned_anchor_is_ignored_but_conflicting_canonical_times_are_not() {
         .bodies
         .remove(&id)
         .unwrap()
-        .for_status(id, &fresh())
+        .for_status(&fresh())
         .is_some());
     let mut ambiguous = update(&w, &tx, &[0]);
     let mut anchor = *ambiguous.update.tx_update.anchors.first().unwrap();
@@ -460,9 +456,27 @@ fn every_prevout_is_required_and_sibling_outputs_share_one_body() {
         .bodies
         .remove(&id)
         .unwrap()
-        .for_status(id, &fresh())
+        .for_status(&fresh())
         .unwrap();
-    assert_eq!(local.fee, 50_000);
-    assert_eq!(local.to_tx(), tx);
-    assert!(local.vin.iter().all(|input| input.prevout.is_some()));
+    assert_eq!(local.tx.as_ref(), &tx);
+    assert_eq!(local.prevouts.len(), tx.input.len());
+    assert!(local
+        .prevouts
+        .iter()
+        .zip(&tx.input)
+        .all(|((op, _), i)| *op == i.previous_output));
+    assert_eq!(
+        local
+            .prevouts
+            .iter()
+            .map(|(_, p)| p.value.to_sat())
+            .sum::<u64>()
+            - local
+                .tx
+                .output
+                .iter()
+                .map(|o| o.value.to_sat())
+                .sum::<u64>(),
+        50_000
+    );
 }

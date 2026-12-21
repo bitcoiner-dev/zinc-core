@@ -2,9 +2,8 @@
 //! The timeout is a deadlock guard, never a performance threshold.
 use super::{funding, update, wallet};
 use crate::{
-    builder::configured_esplora_client,
-    current_state::{funding_snapshot, FundingSnapshotLimits},
-    OrdClient, SyncSleeper,
+    builder::configured_esplora_client, current_state::funding::read as read_funding, OrdClient,
+    SyncSleeper,
 };
 use bdk_chain::{spk_client::SyncRequest, BlockId, CheckPoint};
 use bdk_esplora::EsploraAsyncExt;
@@ -150,22 +149,14 @@ async fn parallel_outspends_bind_each_reply_to_its_own_ids() {
                 reply(&mut stream, &body, false).await;
             }
         };
-        let fetch = funding_snapshot(
-            bodies,
-            true,
-            &client,
-            &outputs,
-            &statuses,
-            2,
-            FundingSnapshotLimits::DEFAULT,
-        );
+        let fetch = read_funding(bodies, true, &client, &outputs, &statuses, 2, 1000);
         let ((), result) = timeout(LIMIT, async { tokio::join!(server, fetch) })
             .await
             .unwrap();
         if broken {
             assert!(result.is_err());
         } else {
-            assert!(result.unwrap().is_some());
+            assert_eq!(result.unwrap().txs.len(), 9);
         }
     }
 }
@@ -510,5 +501,313 @@ fn native_split_phase_reads_remain_send() {
         20,
         5,
         true,
+    ));
+}
+
+// Exercise the old aggregate capacity cliff, a single giant payment, and
+// the exact 2,048-output boundary in one operation. A transaction with
+// multiple wallet outputs must have one body and evidence for both outputs.
+#[tokio::test]
+async fn mixed_fanout_preserves_all_wallet_outputs_and_rejects_partial_evidence() {
+    use crate::current_state::funding::BATCH_OUTPUTS;
+    use std::collections::BTreeMap;
+    let w = wallet();
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+    let client = configured_esplora_client(&server.url()).unwrap();
+    let mut widths = BTreeMap::new();
+    let mut outputs = BTreeMap::new();
+    let mut statuses = HashMap::new();
+    let mut mocks = vec![];
+    let mut big = None;
+    for i in 0..10 {
+        let mut tx = funding(&w);
+        tx.input[0].previous_output.vout = i;
+        let last = tx.output.pop().unwrap();
+        let width = if i == 0 { 16_385 } else { BATCH_OUTPUTS / 2 };
+        tx.output.resize(
+            width - 1,
+            TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::new(),
+            },
+        );
+        tx.output.push(last);
+        let id = tx.compute_txid();
+        widths.insert(id, width);
+        for j in [0, width - 1] {
+            outputs.insert(OutPoint::new(id, j as u32), tx.output[j].clone());
+        }
+        if i == 0 {
+            big = Some(id);
+        }
+        statuses.insert(
+            id,
+            esplora_client::TxStatus {
+                confirmed: false,
+                block_height: None,
+                block_time: None,
+                block_hash: None,
+            },
+        );
+        let body = json!({
+            "txid":id,"version":2,"locktime":0,
+            "vin":[{"txid":tx.input[0].previous_output.txid,"vout":i,
+                "prevout":{"scriptpubkey":"","value":951_000},"scriptsig":"",
+                "sequence":u32::MAX,"is_coinbase":false}],
+            "vout":tx.output.iter().map(|o|json!({
+                "value":o.value.to_sat(),"scriptpubkey":o.script_pubkey.to_hex_string()
+            })).collect::<Vec<_>>(),
+            "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,
+            "status":{"confirmed":true,"block_height":3,"block_time":50,"block_hash":"08".repeat(32)}
+        });
+        mocks.push(
+            server
+                .mock("GET", format!("/tx/{id}").as_str())
+                .with_body(body.to_string())
+                .expect(2)
+                .create_async()
+                .await,
+        );
+    }
+    let big = big.unwrap();
+    for j in [0, 16_384] {
+        mocks.push(
+            server
+                .mock("GET", format!("/tx/{big}/outspend/{j}").as_str())
+                .match_header("cache-control", "no-cache, no-store")
+                .with_body(r#"{"spent":false}"#)
+                .expect(2)
+                .create_async()
+                .await,
+        );
+    }
+    let smaller: Vec<_> = widths.keys().filter(|id| **id != big).collect();
+    for group in smaller.chunks(2) {
+        let query = group
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows: Vec<_> = group
+            .iter()
+            .map(|id| vec![json!({"spent":false}); widths[*id]])
+            .collect();
+        let last = group.len() == 1;
+        mocks.push(
+            server
+                .mock("GET", "/txs/outspends")
+                .match_query(mockito::Matcher::UrlEncoded("txids".into(), query.clone()))
+                .with_body(json!(rows).to_string())
+                .expect(if last { 1 } else { 2 })
+                .create_async()
+                .await,
+        );
+        if last {
+            let mut bad = rows;
+            bad[0].pop();
+            mocks.push(
+                server
+                    .mock("GET", "/txs/outspends")
+                    .match_query(mockito::Matcher::UrlEncoded("txids".into(), query))
+                    .with_body(json!(bad).to_string())
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+        }
+    }
+    // A single in-flight job makes the final batch fail after every other
+    // spend read has succeeded, rather than relying on network timing.
+    let run = || {
+        read_funding(
+            Default::default(),
+            true,
+            &client,
+            &outputs,
+            &statuses,
+            1,
+            1234,
+        )
+    };
+    let ok = run().await.unwrap();
+    assert_eq!(ok.txs.len(), 10);
+    assert_eq!(ok.txouts.len(), 10);
+    assert!(ok.anchors.is_empty());
+    for tx in ok.txs {
+        let id = tx.compute_txid();
+        assert_eq!(tx.output.len(), widths[&id]);
+        assert!(ok.seen_ats.contains(&(id, 1234)));
+    }
+    let err = run().await.unwrap_err();
+    assert!(
+        err.to_string().contains("incomplete outspend coverage"),
+        "{err}"
+    );
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+}
+
+// Funding txids often appear in the confirmation monitor too. Seeded
+// transactions should be read only once and must not hide a separate
+// monitored transaction that contradicts the unspent observation.
+#[tokio::test]
+async fn monitored_spend_overrides_a_positive_funding_check() {
+    use crate::current_state::fetch_esplora_with_policy;
+    use bitcoin::hashes::sha256;
+    let w = wallet();
+    let tx = funding(&w);
+    let id = tx.compute_txid();
+    let script = tx.output[0].script_pubkey.clone();
+    let path = format!("/scripthash/{}/utxo", sha256::Hash::hash(script.as_bytes()));
+    let mut spend = tx.clone();
+    spend.input[0].previous_output = OutPoint::new(id, 0);
+    spend.output.truncate(1);
+    spend.output[0].value = Amount::from_sat(49_000);
+    let spend_id = spend.compute_txid();
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    let client = configured_esplora_client(&server.url()).unwrap();
+    let mut mocks = vec![
+        server
+            .mock("GET", "/blocks/tip/hash")
+            .with_body("07".repeat(32))
+            .expect(1)
+            .create_async()
+            .await,
+        server
+            .mock("GET", path.as_str())
+            .with_body(
+                json!([{
+                    "txid":id,"vout":0,"value":50000,"status":{"confirmed":false}
+                }])
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await,
+        server
+            .mock("GET", "/txs/outspends")
+            .match_query(mockito::Matcher::UrlEncoded("txids".into(), id.to_string()))
+            .with_body(r#"[[{"spent":false},{"spent":false}]]"#)
+            .expect(1)
+            .create_async()
+            .await,
+    ];
+    for (t, prev) in [(&tx, 951_000), (&spend, 50_000)] {
+        let txid = t.compute_txid();
+        let data = json!({
+            "txid":txid,"version":2,"locktime":0,"size":t.total_size(),"weight":t.weight().to_wu(),
+            "fee":1000,"status":{"confirmed":false},
+            "vin":[{"txid":t.input[0].previous_output.txid,"vout":0,
+                "prevout":{"scriptpubkey":script.to_hex_string(),"value":prev},
+                "scriptsig":"","sequence":u32::MAX,"is_coinbase":false}],
+            "vout":t.output.iter().map(|o|json!({
+                "value":o.value.to_sat(),"scriptpubkey":o.script_pubkey.to_hex_string()
+            })).collect::<Vec<_>>()
+        });
+        mocks.push(
+            server
+                .mock("GET", format!("/tx/{txid}").as_str())
+                .with_body(data.to_string())
+                .expect(1)
+                .create_async()
+                .await,
+        );
+    }
+    let req = SyncRequest::builder_at(1000)
+        .spks_with_indexes([((bdk_wallet::KeychainKind::External, 0), script.clone())])
+        .txids([id, spend_id])
+        .build();
+    let err = fetch_esplora_with_policy(
+        &client,
+        crate::SyncRequestType::Incremental(req),
+        &[script].into(),
+        5,
+        5,
+        true,
+    )
+    .await
+    .err()
+    .expect("monitored spend must fail the entire read");
+    assert!(
+        err.to_string().contains("output spent during read"),
+        "{err}"
+    );
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn fresh_single_checks_ignore_injected_snapshot_and_enforce_size_bounds() {
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    let id = Txid::from_byte_array([42; 32]);
+    let client = configured_esplora_client(&server.url())
+        .unwrap()
+        .with_read_snapshot(
+            HashMap::new(),
+            [(
+                (id, 0),
+                esplora_client::OutputStatus {
+                    spent: false,
+                    vin: None,
+                    txid: None,
+                    status: None,
+                },
+            )]
+            .into(),
+        );
+    let actual = server
+        .mock("GET", format!("/tx/{id}/outspend/0").as_str())
+        .match_header("cache-control", "no-cache, no-store")
+        .with_body(
+            json!({"spent":true,"txid":"11".repeat(32),"vin":0,
+            "status":{"confirmed":false}})
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    assert!(client.fresh_output_status(&id, 0).await.unwrap().spent);
+    actual.assert_async().await;
+
+    // Even syntactically valid JSON without a Content-Length is too large.
+    let oversized = server
+        .mock("GET", format!("/tx/{id}/outspend/1").as_str())
+        .with_chunked_body(|w| {
+            w.write_all(br#"{"spent":false}"#)?;
+            w.write_all(&vec![b' '; 16 * 1024])
+        })
+        .expect(1)
+        .create_async()
+        .await;
+    assert!(matches!(
+        client.fresh_output_status(&id, 1).await,
+        Err(esplora_client::Error::InvalidResponse)
+    ));
+    oversized.assert_async().await;
+
+    // Stop on an oversized advertised body before waiting for its payload.
+    let (tcp, url, _guard) = listener().await;
+    let body_client = configured_esplora_client(&url).unwrap();
+    let server = async {
+        let (mut socket, header, _) = accept(&tcp).await;
+        assert!(header.starts_with(&format!("GET /tx/{id} ")));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n")
+            .await
+            .unwrap();
+        let mut scratch = [0];
+        let _ = socket.read(&mut scratch).await;
+    };
+    let ((), result) = timeout(LIMIT, async {
+        tokio::join!(server, body_client.funding_body(&id))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(esplora_client::Error::InvalidResponse)
     ));
 }

@@ -483,7 +483,17 @@ impl<S: Sleeper> AsyncClient<S> {
                 message: "outspend batch failed".into(),
             });
         }
-        if response.content_length().is_some_and(|n| n > LIMIT as u64) {
+        let bytes = Self::bounded_bytes(response, LIMIT).await?;
+        let result: Vec<Vec<OutputStatus>> =
+            serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
+        if result.len() != txids.len() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(result)
+    }
+
+    async fn bounded_bytes(response: Response, limit: usize) -> Result<Vec<u8>, Error> {
+        if response.content_length().is_some_and(|n| n > limit as u64) {
             return Err(Error::InvalidResponse);
         }
         // Bound decoded/chunked bodies as well as Content-Length on native/WASM.
@@ -492,17 +502,47 @@ impl<S: Sleeper> AsyncClient<S> {
         let mut bytes = Vec::new();
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk?;
-            if chunk.len() > LIMIT - bytes.len() {
+            if chunk.len() > limit - bytes.len() {
                 return Err(Error::InvalidResponse);
             }
             bytes.extend_from_slice(&chunk);
         }
-        let result: Vec<Vec<OutputStatus>> =
-            serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
-        if result.len() != txids.len() {
-            return Err(Error::InvalidResponse);
+        Ok(bytes)
+    }
+
+    /// A fresh, positive spend observation for current-output sync. Never
+    /// satisfy this read from a previously supplied snapshot or browser cache.
+    pub async fn fresh_output_status(
+        &self,
+        txid: &Txid,
+        index: u32,
+    ) -> Result<OutputStatus, Error> {
+        let url = format!("{}/tx/{txid}/outspend/{index}", self.url);
+        let response = self.get_with_retry_policy(&url, true).await?;
+        if !response.status().is_success() {
+            return Err(Error::HttpResponse {
+                status: response.status().as_u16(),
+                message: "outspend read failed".into(),
+            });
         }
-        Ok(result)
+        let bytes = Self::bounded_bytes(response, 16 * 1024).await?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
+    }
+
+    /// Decode one remote funding body with a hard wire and decoded byte
+    /// ceiling. The caller authenticates its identity and supplies live status.
+    pub async fn funding_body(&self, id: &Txid) -> Result<Tx, Error> {
+        let response = self
+            .get_with_retry(&format!("{}/tx/{id}", self.url))
+            .await?;
+        if !response.status().is_success() {
+            return Err(Error::HttpResponse {
+                status: response.status().as_u16(),
+                message: "funding body read failed".into(),
+            });
+        }
+        let bytes = Self::bounded_bytes(response, 16 * 1024 * 1024).await?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
     }
 
     /// Whether this client's builder provenance permits the optional probe to

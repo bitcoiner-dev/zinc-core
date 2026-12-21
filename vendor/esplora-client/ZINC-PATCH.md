@@ -19,6 +19,9 @@ request snapshots and wallet data remain local to each client.
 The async client also provides fresh script-hash statistics, confirmed-history
 pagination, bounded batched outspend reads, and request-scoped transaction and
 outspend snapshots. Core's current-state and Activity code calls these extensions.
+The current-output path bounds each funding body response at 16 MiB and
+individual outspend responses at 16 KiB. Individual checks use the same
+fresh-read policy as batches and ignore any preloaded snapshot.
 Removing the path patch without equivalent APIs fails package compilation.
 
 This fork is packaged as `zinc-esplora-client` 0.1.0. The Rust library name is

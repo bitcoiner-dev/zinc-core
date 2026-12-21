@@ -1741,8 +1741,8 @@ async fn primary_address_scope_scan_reads_only_child_zero_of_each_branch() {
 #[tokio::test]
 async fn large_funding_collections_batch_with_identical_legacy_state() {
     for count in [64, 65, 300] {
-        let batched = funding_collection(count, true, None).await;
-        let legacy = funding_collection(count, false, None).await;
+        let batched = funding_collection(count, true).await;
+        let legacy = funding_collection(count, false).await;
         assert_eq!(batched.outputs, legacy.outputs);
         assert_eq!(batched.active_scripts, legacy.active_scripts);
         let mut batch_wallet = wallet();
@@ -1773,11 +1773,7 @@ async fn large_funding_collections_batch_with_identical_legacy_state() {
     }
 }
 
-async fn funding_collection(
-    count: usize,
-    batch_enabled: bool,
-    limits: Option<crate::current_state::FundingSnapshotLimits>,
-) -> CurrentStateUpdate {
+async fn funding_collection(count: usize, batch_enabled: bool) -> CurrentStateUpdate {
     use crate::builder::{SyncRequestType, SyncSleeper};
     use bitcoin::hashes::sha256;
     use serde_json::json;
@@ -1792,7 +1788,7 @@ async fn funding_collection(
     transactions.sort_by_key(Transaction::compute_txid);
     let script = transactions[0].output[0].script_pubkey.clone();
     let path = format!("/scripthash/{}", sha256::Hash::hash(script.as_bytes()));
-    let use_batch = batch_enabled && limits.is_none();
+    let use_batch = batch_enabled;
     let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
     let mut mocks = vec![
         server.mock("GET", "/blocks/tip/hash").with_body("07".repeat(32)).expect(2).create_async().await,
@@ -1814,7 +1810,7 @@ async fn funding_collection(
                 "sequence":tx.input[0].sequence.to_consensus_u32(),"is_coinbase":false}],
             "vout":tx.output.iter().map(|out|json!({"scriptpubkey":out.script_pubkey.to_hex_string(),"value":out.value.to_sat()})).collect::<Vec<_>>(),
             "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,"status":{"confirmed":false}
-        }).to_string()).expect_at_least(1).expect_at_most(if limits.is_some() {2} else {1}).create_async().await);
+        }).to_string()).expect(1).create_async().await);
         mocks.push(
             server
                 .mock(
@@ -1856,28 +1852,15 @@ async fn funding_collection(
     let request = bdk_chain::spk_client::SyncRequest::builder_at(1000)
         .spks_with_indexes([((KeychainKind::External, 0), script)])
         .build();
-    let result = if let Some(limits) = limits {
-        crate::current_state::fetch_esplora_with_snapshot_limits(
-            &client,
-            SyncRequestType::Incremental(request),
-            &BTreeSet::new(),
-            5,
-            5,
-            batch_enabled,
-            limits,
-        )
-        .await
-    } else {
-        crate::current_state::fetch_esplora_with_policy(
-            &client,
-            SyncRequestType::Incremental(request),
-            &BTreeSet::new(),
-            5,
-            5,
-            batch_enabled,
-        )
-        .await
-    }
+    let result = crate::current_state::fetch_esplora_with_policy(
+        &client,
+        SyncRequestType::Incremental(request),
+        &BTreeSet::new(),
+        5,
+        5,
+        batch_enabled,
+    )
+    .await
     .unwrap();
     for mock in mocks {
         mock.assert_async().await;
@@ -1886,45 +1869,21 @@ async fn funding_collection(
 }
 
 #[tokio::test]
-async fn funding_snapshot_capacity_falls_back_without_failing_wallet_sync() {
-    use crate::current_state::FundingSnapshotLimits;
-    for limits in [
-        FundingSnapshotLimits {
-            transactions: 1,
-            ..FundingSnapshotLimits::DEFAULT
-        },
-        FundingSnapshotLimits {
-            outputs: 1,
-            ..FundingSnapshotLimits::DEFAULT
-        },
-        // Two current outputs fit, but their two funding transactions have
-        // four total outputs; include spent siblings in the retention bound.
-        FundingSnapshotLimits {
-            outputs: 3,
-            ..FundingSnapshotLimits::DEFAULT
-        },
-        FundingSnapshotLimits {
-            serialized_bytes: 1,
-            ..FundingSnapshotLimits::DEFAULT
-        },
-        FundingSnapshotLimits {
-            retained_bytes: 1,
-            ..FundingSnapshotLimits::DEFAULT
-        },
-    ] {
-        let result = funding_collection(2, true, Some(limits)).await;
-        assert_eq!(result.outputs.len(), 2);
-        let mut wallet = wallet();
-        wallet.apply_current_state(result, None).unwrap();
-        assert_eq!(wallet.get_raw_balance().total().to_sat(), 100_000);
-        assert!(!wallet.asset_state_is_current());
-    }
+async fn funding_collection_beyond_old_snapshot_limit_reads_each_transaction_once() {
+    let result = funding_collection(513, true).await;
+    assert_eq!(result.outputs.len(), 513);
+    assert_eq!(result.update.tx_update.txs.len(), 513);
+    assert_eq!(result.update.tx_update.seen_ats.len(), 513);
+    let mut wallet = wallet();
+    wallet.apply_current_state(result, None).unwrap();
+    assert_eq!(wallet.get_raw_balance().total().to_sat(), 513 * 50_000);
+    assert!(!wallet.asset_state_is_current());
 }
 
 #[tokio::test]
-async fn funding_capacity_fallback_never_hides_invalid_transaction_evidence() {
+async fn streaming_never_hides_invalid_transaction_evidence() {
     use crate::builder::SyncSleeper;
-    use crate::current_state::{funding_snapshot, FundingSnapshotLimits};
+    use crate::current_state::funding;
     use serde_json::json;
     let tx = funding(&wallet());
     let id = tx.compute_txid();
@@ -1952,17 +1911,14 @@ async fn funding_capacity_fallback_never_hides_invalid_transaction_evidence() {
             .max_retries(0)
             .build_async_with_sleeper::<SyncSleeper>()
             .unwrap();
-        let error = funding_snapshot(
+        let error = funding::read(
             Default::default(),
             true,
             &client,
             &outputs,
             &std::collections::HashMap::new(),
             1,
-            FundingSnapshotLimits {
-                serialized_bytes: 1,
-                ..FundingSnapshotLimits::DEFAULT
-            },
+            1000,
         )
         .await
         .unwrap_err();
