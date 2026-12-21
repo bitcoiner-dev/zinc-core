@@ -1982,3 +1982,6 @@ mod reuse;
 
 #[path = "taproot_watch.rs"]
 mod taproot_watch;
+
+#[path = "sync_reads.rs"]
+mod sync_reads;

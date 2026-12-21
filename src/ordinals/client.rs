@@ -794,10 +794,22 @@ impl OrdClient {
     }
 
     pub fn new(base_url: String) -> Self {
+        // Reqwest pools connections by origin. Only the default transport
+        // is shared, never an Ord capability, response or wallet observation.
+        #[cfg(not(target_arch = "wasm32"))]
+        let http_client = if reqwest::Url::parse(&base_url)
+            .is_ok_and(|url| url.username().is_empty() && url.password().is_none())
+        {
+            static HTTP: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+            HTTP.get_or_init(Client::new).clone()
+        } else {
+            Client::new()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let http_client = Client::new();
         Self {
             base_url,
-            // reqwest::Client::new() works on both native and WASM
-            http_client: Client::new(),
+            http_client,
             bulk_inscriptions: false,
             bounded_ancestry_assets: false,
         }
@@ -950,25 +962,35 @@ impl OrdClient {
             indexed.sort_by_key(|(index, _)| *index);
             return Ok(indexed.into_iter().map(|(_, detail)| detail).collect());
         }
-        let mut result = Vec::new();
-        for chunk in ids.chunks(INSCRIPTIONS_BATCH) {
-            let response = send_ord_request(
-                self.http_client
-                    .post(format!("{}/inscriptions", self.base_url))
-                    .header("Accept", "application/json")
-                    .json(chunk),
-                BackendOperationV1::InscriptionDetails,
-            )
-            .await?;
-            ensure_ord_success(&response, BackendOperationV1::InscriptionDetails)?;
-            let details: Vec<Inscription> = Self::parse_inscriptions_response(response).await?;
-            let requested: HashSet<&str> = chunk.iter().map(String::as_str).collect();
-            let returned: HashSet<&str> = details.iter().map(|i| i.id.as_str()).collect();
-            if details.len() != chunk.len() || returned != requested {
-                return Err(OrdError::invalid_response(
+        // Preserve batch order even if the replies arrive out of order.
+        // Every batch must independently cover the exact IDs it was sent.
+        // Queue offsets so the native command future stays Send without copying IDs.
+        let reads = stream::iter((0..ids.len()).step_by(INSCRIPTIONS_BATCH))
+            .map(|start| async move {
+                let chunk = &ids[start..(start + INSCRIPTIONS_BATCH).min(ids.len())];
+                let response = send_ord_request(
+                    self.http_client
+                        .post(format!("{}/inscriptions", self.base_url))
+                        .header("Accept", "application/json")
+                        .json(chunk),
                     BackendOperationV1::InscriptionDetails,
-                ));
-            }
+                )
+                .await?;
+                ensure_ord_success(&response, BackendOperationV1::InscriptionDetails)?;
+                let details: Vec<Inscription> = Self::parse_inscriptions_response(response).await?;
+                let requested: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+                let returned: HashSet<&str> = details.iter().map(|i| i.id.as_str()).collect();
+                if details.len() != chunk.len() || returned != requested {
+                    return Err(OrdError::invalid_response(
+                        BackendOperationV1::InscriptionDetails,
+                    ));
+                }
+                Ok::<_, OrdError>(details)
+            })
+            .buffered(concurrency.clamp(1, 4));
+        futures_util::pin_mut!(reads);
+        let mut result = Vec::with_capacity(ids.len());
+        while let Some(details) = reads.try_next().await? {
             result.extend(details);
         }
         Ok(result)
@@ -1257,6 +1279,7 @@ impl OrdClient {
                 return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
             }
         }
+        let mut rare_sat_outpoints = HashMap::new();
         if expected_values.is_some() {
             if entries.len() != outpoints.len() || returned.len() != outpoints.len() {
                 return Err(OrdError::RareSatProtectionUnverified {
@@ -1307,18 +1330,20 @@ impl OrdClient {
                         }
                     }
                 }
-                validate_sat_ranges(
+                let summary = validate_sat_ranges(
                     outpoint,
                     entry.sat_ranges.as_deref(),
                     entry.value,
                     expected_value,
                 )?;
+                if summary.count > 0 {
+                    rare_sat_outpoints.insert(parsed, summary);
+                }
             }
         }
 
         // 2. Derive protected set + inscription ids + rune balances from the bulk entries.
-        let mut protected_outpoints = HashSet::new();
-        let mut rare_sat_outpoints = HashMap::new();
+        let mut protected_outpoints: HashSet<_> = rare_sat_outpoints.keys().copied().collect();
         let mut inscription_ids: Vec<String> = Vec::new();
         let mut rune_balances: Vec<RuneBalance> = Vec::new();
         // Per-outpoint rune amounts, still keyed by NAME (ord's /outputs shape).
@@ -1328,28 +1353,16 @@ impl OrdClient {
                 .outpoint
                 .as_deref()
                 .and_then(|s| s.parse::<OutPoint>().ok());
-            if e.has_protected_assets() {
+            // Trusted values have already gone through full validation and
+            // classification. The outpoint-only API still classifies here.
+            let protected = if expected_values.is_some() {
+                !e.inscriptions.is_empty() || value_has_entries(&e.runes)
+            } else {
+                e.has_protected_assets()
+            };
+            if protected {
                 if let Some(op) = outpoint {
                     protected_outpoints.insert(op);
-                }
-            }
-            if let (Some(values), Some(op), Some(outpoint_str)) =
-                (expected_values, outpoint, e.outpoint.as_deref())
-            {
-                let expected_value = values.get(outpoint_str).copied().ok_or(
-                    OrdError::RareSatProtectionUnverified {
-                        reason: "trusted-wallet-value-missing",
-                    },
-                )?;
-                let summary = validate_sat_ranges(
-                    outpoint_str,
-                    e.sat_ranges.as_deref(),
-                    e.value,
-                    expected_value,
-                )?;
-                if summary.count > 0 {
-                    protected_outpoints.insert(op);
-                    rare_sat_outpoints.insert(op, summary);
                 }
             }
             if self.bounded_ancestry_assets

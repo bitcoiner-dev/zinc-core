@@ -165,3 +165,64 @@ for (const batch of [true, false]) {
   }
 }
 console.log('PASS funding reuse, fresh outspends, removal and stale cache rejection');
+
+// More batches than the concurrency limit. A malformed last response must
+// not publish the first four batches, and a subsequent read must recover.
+const wallet = open();
+try {
+  counts = { tips: 0, utxo: 0, tx: 0, spend: 0 };
+  await wallet.sync(endpoint, true);
+  const ids = Array.from({ length: 129 }, (_, i) => txid + 'i' + i);
+  for (const incomplete of [true, false]) {
+    const batches = [];
+    const unexpectedPaths = [];
+    globalThis.fetch = async (request) => {
+      const { origin, pathname } = new URL(request.url);
+      assert.equal(origin, endpoint);
+      let body;
+      if (pathname === '/blockheight') {
+        body = 1;
+      } else if (pathname === '/outputs') {
+        body = [{
+          outpoint: txid + ':0',
+          transaction: txid,
+          indexed: true,
+          value: 50000,
+          sat_ranges: [[100, 50100]],
+          inscriptions: ids,
+          runes: {},
+        }];
+      } else if (pathname === '/inscriptions') {
+        const batch = await request.json();
+        batches.push(batch);
+        body = batch.map((id) => {
+          const offset = ids.indexOf(id);
+          return { id, number: offset, satpoint: txid + ':0:' + offset, value: 50000 };
+        });
+        if (incomplete && batch.includes(ids.at(-1))) body.pop();
+      } else {
+        unexpectedPaths.push(pathname);
+        throw new Error('unexpected Ord request');
+      }
+      const response = new Response(JSON.stringify(body));
+      Object.defineProperty(response, 'url', { value: request.url });
+      return response;
+    };
+    const pending = wallet.syncOrdinals(endpoint, true);
+    if (incomplete) await assert.rejects(pending);
+    else await pending;
+    assert.deepEqual(unexpectedPaths, []);
+    batches.sort((a, b) => ids.indexOf(a[0]) - ids.indexOf(b[0]));
+    assert.deepEqual(batches.map((batch) => batch.length), [32, 32, 32, 32, 1]);
+    assert.deepEqual(batches.flat(), ids);
+    const expected = incomplete ? [] : ids;
+    assert.deepEqual(wallet.get_inscriptions().map((item) => item.id).sort(), [...expected].sort());
+    const [output] = wallet.getUtxos();
+    assert.equal(output.inscriptionIds.length, expected.length);
+    assert.equal(output.inscriptionOffsets.length, expected.length);
+    output.inscriptionIds.forEach((id, i) => assert.equal(id, ids[output.inscriptionOffsets[i]]));
+  }
+} finally {
+  wallet.free();
+}
+console.log('PASS bulk Ord rejects incomplete reads and recovers all inscription offsets');

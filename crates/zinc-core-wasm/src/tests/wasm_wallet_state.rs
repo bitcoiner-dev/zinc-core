@@ -395,9 +395,55 @@ mod tests {
             );
             assert!(wallet.sign_message(&addr.to_string(), "test").is_err());
         }
+        // Exercise the JS-facing indexes before and after a spend, including
+        // a second open without any saved Ord display data.
+        let op = OutPoint::new(tx.compute_txid(), 0);
+        let item = zinc_core::ordinals::Inscription {
+            id: format!("{}i0", op.txid),
+            number: 1,
+            satpoint: zinc_core::ordinals::Satpoint {
+                outpoint: op,
+                offset: 17,
+            },
+            content_type: None,
+            value: Some(42_000),
+            content_length: None,
+            timestamp: None,
+        };
+        let generation = reopened.inner.borrow().chain_state_generation();
+        reopened
+            .inner
+            .borrow_mut()
+            .apply_verified_ordinals_update(
+                vec![item.clone()],
+                [op].into(),
+                vec![],
+                [op].into(),
+                generation,
+            )
+            .unwrap();
+        let candidate = |wallet: &ZincWasmWallet| {
+            let rows: Vec<serde_json::Value> = serde_wasm_bindgen::from_value(
+                wallet.get_dapp_address_candidates(Some(2)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(rows.len(), 1);
+            rows.into_iter().next().unwrap()
+        };
+        let outputs: serde_json::Value =
+            serde_wasm_bindgen::from_value(reopened.get_utxos().unwrap()).unwrap();
+        assert_eq!(outputs[0]["inscriptionIds"][0], item.id);
+        assert_eq!(outputs[0]["inscriptionOffsets"][0], 17);
+        let row = candidate(&reopened);
+        assert_eq!(row["protectedAssetCount"], 1);
+        assert_eq!(row["inscriptionIds"][0], item.id);
+        assert_eq!(row["cleanBtcSats"], 0);
         apply(&reopened, false);
         let spent = open(Some(reopened.export_changeset().unwrap()));
         for wallet in [&reopened, &spent] {
+            let row = candidate(wallet);
+            assert_eq!(row["protectedAssetCount"], 0);
+            assert_eq!(row["inscriptionIds"], serde_json::json!([]));
             assert_eq!(wallet.inner.borrow().get_raw_balance().total().to_sat(), 0);
             assert!(wallet.inner.borrow().list_utxos().is_empty());
         }

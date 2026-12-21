@@ -8,7 +8,21 @@ use super::{
 use bdk_wallet::{KeychainKind, Wallet};
 use bitcoin::address::{AddressType, NetworkUnchecked};
 use bitcoin::Address;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
+
+// Borrowed for one display operation. Keep ID/offset pairs in inscription
+// order, including reinscriptions, without a second long-lived wallet cache.
+type InscriptionIndex<'a> =
+    HashMap<bitcoin::OutPoint, Vec<&'a crate::ordinals::types::Inscription>>;
+
+#[derive(Default)]
+struct AddressHoldings {
+    clean_btc_sats: u64,
+    clean_confirmed_btc_sats: u64,
+    protected_asset_count: u32,
+    inscription_ids: Vec<String>,
+}
 
 impl ZincWallet {
     /// Return account summaries for the active wallet.
@@ -192,15 +206,24 @@ impl ZincWallet {
         }
     }
 
+    fn inscriptions_by_outpoint(&self) -> InscriptionIndex<'_> {
+        let mut index = InscriptionIndex::new();
+        for item in &self.inscriptions {
+            index.entry(item.satpoint.outpoint).or_default().push(item);
+        }
+        index
+    }
+
     /// List every wallet UTXO (taproot keychain, plus payment in dual mode), annotated for
     /// coin-control UIs: address, confirmations, inscription ids/offsets, and an estimate of
     /// salvageable cardinal sats. Spans all derived addresses in each keychain.
     pub fn list_utxos(&self) -> Vec<UtxoItem> {
         let tip = self.vault_wallet.local_chain().tip().height();
         let mut out = Vec::new();
-        self.collect_utxos_from(&self.vault_wallet, "taproot", tip, &mut out);
+        let index = self.inscriptions_by_outpoint();
+        self.collect_utxos_from(&self.vault_wallet, "taproot", tip, &index, &mut out);
         if let Some(w) = &self.payment_wallet {
-            self.collect_utxos_from(w, "payment", tip, &mut out);
+            self.collect_utxos_from(w, "payment", tip, &index, &mut out);
         }
         out
     }
@@ -254,26 +277,25 @@ impl ZincWallet {
     /// so UI code does not infer safety from address strings or local UTXO summaries.
     pub fn dapp_address_candidates(&self, scan_depth: Option<u32>) -> Vec<DappAddressCandidate> {
         let scan_depth = scan_depth.unwrap_or(DEFAULT_DAPP_ADDRESS_SCAN_DEPTH).max(1);
-        let mut out = Vec::new();
-
-        self.collect_dapp_address_candidates_from(
+        let index = self.inscriptions_by_outpoint();
+        let mut out = self.collect_dapp_address_candidates_from(
             &self.vault_wallet,
             "taproot",
             "p2tr",
             86,
             scan_depth,
-            &mut out,
+            &index,
         );
 
         if let Some(payment_wallet) = &self.payment_wallet {
-            self.collect_dapp_address_candidates_from(
+            out.extend(self.collect_dapp_address_candidates_from(
                 payment_wallet,
                 "payment",
                 self.payment_provider_address_type(),
                 self.dual_payment_purpose(),
                 scan_depth,
-                &mut out,
-            );
+                &index,
+            ));
         }
 
         out
@@ -286,26 +308,47 @@ impl ZincWallet {
         address_type: &str,
         purpose: u32,
         scan_depth: u32,
-        out: &mut Vec<DappAddressCandidate>,
-    ) {
+        index: &InscriptionIndex<'_>,
+    ) -> Vec<DappAddressCandidate> {
         let scan_depth = if self.watch_index.is_some() || self.fixed_index().is_some() {
             1
         } else {
             scan_depth
         };
-        let mut indexed_keychains: std::collections::BTreeSet<(KeychainKind, u32)> = (0
-            ..scan_depth)
-            .map(|offset| (KeychainKind::External, offset))
+        // Group once per role, preserving the existing keychain/index order
+        // and unused external addresses requested by the caller.
+        let mut holdings: BTreeMap<_, _> = (0..scan_depth)
+            .map(|offset| ((KeychainKind::External, offset), AddressHoldings::default()))
             .collect();
         for utxo in self.current_unspent(wallet) {
-            indexed_keychains.insert((utxo.keychain, utxo.derivation_index));
+            let row = holdings
+                .entry((utxo.keychain, utxo.derivation_index))
+                .or_default();
+            let items = index.get(&utxo.outpoint).map_or(&[][..], Vec::as_slice);
+            if self.inscribed_utxos.contains(&utxo.outpoint) || !items.is_empty() {
+                row.protected_asset_count = row
+                    .protected_asset_count
+                    .saturating_add(items.len().max(1) as u32);
+                row.inscription_ids
+                    .extend(items.iter().map(|item| item.id.clone()));
+            } else {
+                let value = utxo.txout.value.to_sat();
+                row.clean_btc_sats = row.clean_btc_sats.saturating_add(value);
+                if matches!(
+                    utxo.chain_position,
+                    bdk_chain::ChainPosition::Confirmed { .. }
+                ) {
+                    row.clean_confirmed_btc_sats =
+                        row.clean_confirmed_btc_sats.saturating_add(value);
+                }
+            }
         }
-
+        let mut out = Vec::with_capacity(holdings.len());
         let classification_complete = self.ordinals_verified && self.ordinals_metadata_complete;
         let is_taproot = address_type == "p2tr";
         let account = self.active_derivation_account();
 
-        for (keychain, absolute_index) in indexed_keychains {
+        for ((keychain, absolute_index), row) in holdings {
             let address = if self.watch_index.is_some() {
                 self.peek_taproot_address(0).to_string()
             } else {
@@ -330,42 +373,12 @@ impl ZincWallet {
                     self.key_index(absolute_index),
                 )
                 .ok();
-            let mut clean_btc_sats = 0u64;
-            let mut clean_confirmed_btc_sats = 0u64;
-            let mut protected_asset_count = 0u32;
-            let mut inscription_ids = Vec::new();
-
-            for utxo in self.current_unspent(wallet) {
-                if utxo.keychain != keychain || utxo.derivation_index != absolute_index {
-                    continue;
-                }
-
-                let mut utxo_inscription_ids = Vec::new();
-                for inscription in &self.inscriptions {
-                    if inscription.satpoint.outpoint == utxo.outpoint {
-                        utxo_inscription_ids.push(inscription.id.clone());
-                    }
-                }
-                let is_protected = self.inscribed_utxos.contains(&utxo.outpoint)
-                    || !utxo_inscription_ids.is_empty();
-
-                if is_protected {
-                    protected_asset_count = protected_asset_count
-                        .saturating_add(utxo_inscription_ids.len().max(1) as u32);
-                    inscription_ids.extend(utxo_inscription_ids);
-                } else {
-                    let value_sats = utxo.txout.value.to_sat();
-                    clean_btc_sats = clean_btc_sats.saturating_add(value_sats);
-                    if matches!(
-                        utxo.chain_position,
-                        bdk_chain::ChainPosition::Confirmed { .. }
-                    ) {
-                        clean_confirmed_btc_sats =
-                            clean_confirmed_btc_sats.saturating_add(value_sats);
-                    }
-                }
-            }
-
+            let AddressHoldings {
+                clean_btc_sats,
+                clean_confirmed_btc_sats,
+                protected_asset_count,
+                mut inscription_ids,
+            } = row;
             inscription_ids.sort();
             inscription_ids.dedup();
 
@@ -420,6 +433,7 @@ impl ZincWallet {
                 ordinals_disabled_reason,
             });
         }
+        out
     }
 
     fn payment_provider_address_type(&self) -> &'static str {
@@ -592,7 +606,14 @@ impl ZincWallet {
         Ok(())
     }
 
-    fn collect_utxos_from(&self, wallet: &Wallet, role: &str, tip: u32, out: &mut Vec<UtxoItem>) {
+    fn collect_utxos_from(
+        &self,
+        wallet: &Wallet,
+        role: &str,
+        tip: u32,
+        index: &InscriptionIndex<'_>,
+        out: &mut Vec<UtxoItem>,
+    ) {
         for u in self.current_unspent(wallet) {
             let (confirmed, confirmations) = match &u.chain_position {
                 bdk_chain::ChainPosition::Confirmed { anchor, .. } => (
@@ -607,14 +628,12 @@ impl ZincWallet {
                 .map(|a| a.to_string());
 
             let is_inscribed = self.inscribed_utxos.contains(&u.outpoint);
-            let mut inscription_ids = Vec::new();
-            let mut inscription_offsets = Vec::new();
-            for ins in &self.inscriptions {
-                if ins.satpoint.outpoint == u.outpoint {
-                    inscription_ids.push(ins.id.clone());
-                    inscription_offsets.push(ins.satpoint.offset);
-                }
-            }
+            let (inscription_ids, inscription_offsets): (Vec<_>, Vec<_>) = index
+                .get(&u.outpoint)
+                .into_iter()
+                .flatten()
+                .map(|ins| (ins.id.clone(), ins.satpoint.offset))
+                .unzip();
             let has_inscription = !inscription_ids.is_empty();
             let rare_sat_summary = self.rare_sat_outpoints.get(&u.outpoint);
             let has_rare_sats = rare_sat_summary.is_some();

@@ -10,6 +10,11 @@ All notable changes to this project will be documented in this file.
   sync can rebuild balances, transaction history and Ord ownership.
 
 ### Changed
+- Native and WASM sync can overlap independent outspend batches, historical
+  block hash lookups and bulk inscription reads. Each group is limited to
+  four concurrent requests. Standard native clients reuse HTTP connections.
+- Ord reconciliation reuses validated rare sat summaries within a read.
+  UTXO and dApp address views group inscriptions by output on each call.
 - Native and WASM incremental Esplora syncs can reuse confirmed funding
   transactions from BDK after checking fresh confirmation and spend data.
   Split-phase hosts can opt in with `prepare_esplora_requests`.

@@ -8,7 +8,10 @@ use bdk_core::{
     BlockId, CheckPoint, ConfirmationBlockTime, Indexed, TxUpdate,
 };
 use esplora_client::Sleeper;
-use futures::{stream::FuturesOrdered, TryStreamExt};
+use futures::{
+    stream::{self, FuturesOrdered},
+    StreamExt, TryStreamExt,
+};
 
 use crate::{insert_anchor_or_seen_at_from_status, insert_prevouts};
 
@@ -100,9 +103,16 @@ where
         }
 
         let chain_update = match (chain_tip, latest_blocks) {
-            (Some(chain_tip), Some(latest_blocks)) => {
-                Some(chain_update(self, &latest_blocks, &chain_tip, &tx_update.anchors).await?)
-            }
+            (Some(chain_tip), Some(latest_blocks)) => Some(
+                chain_update(
+                    self,
+                    &latest_blocks,
+                    &chain_tip,
+                    &tx_update.anchors,
+                    parallel_requests,
+                )
+                .await?,
+            ),
             _ => None,
         };
 
@@ -162,9 +172,16 @@ where
         );
 
         let chain_update = match (chain_tip, latest_blocks) {
-            (Some(chain_tip), Some(latest_blocks)) => {
-                Some(chain_update(self, &latest_blocks, &chain_tip, &tx_update.anchors).await?)
-            }
+            (Some(chain_tip), Some(latest_blocks)) => Some(
+                chain_update(
+                    self,
+                    &latest_blocks,
+                    &chain_tip,
+                    &tx_update.anchors,
+                    parallel_requests,
+                )
+                .await?,
+            ),
             _ => None,
         };
 
@@ -231,6 +248,7 @@ async fn chain_update<S: Sleeper>(
     latest_blocks: &BTreeMap<u32, BlockHash>,
     local_tip: &CheckPoint,
     anchors: &BTreeSet<(ConfirmationBlockTime, Txid)>,
+    parallel_requests: usize,
 ) -> Result<CheckPoint, Error> {
     let mut point_of_agreement = None;
     let mut local_cp_hash = local_tip.hash();
@@ -268,13 +286,23 @@ async fn chain_update<S: Sleeper>(
         .extend(conflicts.into_iter().rev())
         .expect("evicted are in order");
 
-    for (anchor, _txid) in anchors {
-        let height = anchor.block_id.height;
-        if tip.get(height).is_none() {
-            let hash = match fetch_block(client, latest_blocks, height).await? {
-                Some(hash) => hash,
-                None => continue,
-            };
+    // Keep the agreement walk sequential. Once it is known, historical
+    // anchor heights are independent. Recent blocks are inserted below.
+    let missing: BTreeSet<_> = anchors
+        .iter()
+        .map(|(anchor, _)| anchor.block_id.height)
+        .filter(|height| !latest_blocks.contains_key(height) && tip.get(*height).is_none())
+        .collect();
+    let hashes = stream::iter(missing)
+        .map(|height| async move {
+            fetch_block(client, latest_blocks, height)
+                .await
+                .map(|hash| (height, hash))
+        })
+        .buffered(parallel_requests.clamp(1, 4));
+    futures::pin_mut!(hashes);
+    while let Some((height, hash)) = hashes.try_next().await? {
+        if let Some(hash) = hash {
             tip = tip.insert(BlockId { height, hash });
         }
     }
@@ -600,7 +628,7 @@ mod test {
         });
 
         let anchors = BTreeSet::new();
-        let res = chain_update(&client, &latest_blocks, &cp, &anchors).await;
+        let res = chain_update(&client, &latest_blocks, &cp, &anchors, 4).await;
         use esplora_client::Error;
         assert!(
             matches!(
@@ -696,6 +724,7 @@ mod test {
                     &fetch_latest_blocks(&client).await?,
                     &chain.tip(),
                     &anchors,
+                    4,
                 )
                 .await?;
                 chain.apply_update(update)?;
@@ -736,6 +765,7 @@ mod test {
                     &fetch_latest_blocks(&client).await?,
                     &local_chain.tip(),
                     &anchors,
+                    4,
                 )
                 .await?
             };

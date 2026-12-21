@@ -544,6 +544,9 @@ pub async fn fetch_esplora_with_known_activity(
     .await
 }
 
+#[cfg(feature = "network")]
+const OUTSPEND_BATCH: usize = 8;
+
 // Bound the extra snapshot retained on behalf of BDK. The raw byte budget
 // alone misses decoded input prevouts, witness allocations and outspend maps.
 // Count ceilings bound map overhead and keep large mobile wallets on a finite
@@ -701,9 +704,23 @@ async fn funding_snapshot(
     let mut statuses = HashMap::new();
     // Keep the qualified eight-ID request width and 1MiB response bound. A
     // wider public URL needs independent edge/provider qualification.
-    for ids in ids.chunks(8) {
-        let batch = client.get_outspends_batch(ids).await?;
-        for (id, statuses_for_tx) in ids.iter().zip(batch) {
+    // Start only after the snapshot fits. A capacity fallback must not
+    // duplicate spend reads. Bind each response to its own request slice.
+    // Queue offsets so the native command future stays Send without copying IDs.
+    let batches = stream::iter((0..ids.len()).step_by(OUTSPEND_BATCH))
+        .map(|start| {
+            let chunk = &ids[start..(start + OUTSPEND_BATCH).min(ids.len())];
+            async move {
+                client
+                    .get_outspends_batch(chunk)
+                    .await
+                    .map(|batch| (chunk, batch))
+            }
+        })
+        .buffer_unordered(parallel_requests.clamp(1, 4));
+    futures_util::pin_mut!(batches);
+    while let Some((chunk, batch)) = batches.try_next().await? {
+        for (id, statuses_for_tx) in chunk.iter().zip(batch) {
             let tx = txs
                 .get(id)
                 .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;

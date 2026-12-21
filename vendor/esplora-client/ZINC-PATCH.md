@@ -11,6 +11,11 @@ implements these using Core's shared origin scheduler; BDK's internal HTTP
 calls therefore participate without reimplementing BDK or Esplora parsing.
 No broadcast retries are added. Other sleepers retain upstream behavior.
 
+On native targets, ordinary and revalidating requests use separate reusable
+HTTP connection pools for standard 20-second clients. Explicit proxies, URL
+credentials, custom headers and custom timeouts stay isolated. Retry policy,
+request snapshots and wallet data remain local to each client.
+
 The async client also provides fresh script-hash statistics, confirmed-history
 pagination, bounded batched outspend reads, and request-scoped transaction and
 outspend snapshots. Core's current-state and Activity code calls these extensions.

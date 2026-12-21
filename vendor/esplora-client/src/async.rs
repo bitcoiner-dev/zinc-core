@@ -63,7 +63,9 @@ impl<S: Sleeper> AsyncClient<S> {
     /// Build an [`AsyncClient`] from a [`Builder`].
     pub fn from_builder(builder: Builder) -> Result<Self, Error> {
         let build_client = |cacheable_body: bool| -> Result<Client, Error> {
-            let mut client_builder = Client::builder();
+            let client_builder = Client::builder();
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut client_builder = client_builder;
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(proxy) = &builder.proxy {
                 client_builder = client_builder.proxy(reqwest::Proxy::all(proxy)?);
@@ -99,12 +101,44 @@ impl<S: Sleeper> AsyncClient<S> {
             })
             && reqwest::Url::parse(&builder.base_url)
                 .is_ok_and(|url| url.username().is_empty() && url.password().is_none());
-        let client = build_client(false)?;
-        let funding_body_client = Some(build_client(true)?);
+        // Only share the standard native 20s transports. Keep the exact
+        // header policy in the pool key. Opaque clients, proxies, credentials,
+        // custom headers and nonstandard timeouts stay operation-local.
+        #[cfg(not(target_arch = "wasm32"))]
+        let clients = if default_transport
+            && builder.timeout == Some(20)
+            && (builder.headers.is_empty()
+                || (builder.headers.len() == 1
+                    && builder.headers.values().all(|value| value == "no-cache")))
+        {
+            use std::sync::OnceLock;
+            static ORDINARY: OnceLock<Client> = OnceLock::new();
+            static REVALIDATE: OnceLock<Client> = OnceLock::new();
+            let pooled = |slot: &OnceLock<Client>, body| -> Result<Client, Error> {
+                if let Some(client) = slot.get() {
+                    return Ok(client.clone());
+                }
+                // Construction is fallible. Do not cache errors.
+                let client = build_client(body)?;
+                Ok(slot.get_or_init(|| client).clone())
+            };
+            let plain = pooled(&ORDINARY, true)?;
+            let fresh = if builder.headers.is_empty() {
+                plain.clone()
+            } else {
+                pooled(&REVALIDATE, false)?
+            };
+            (fresh, plain)
+        } else {
+            (build_client(false)?, build_client(true)?)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let clients = (build_client(false)?, build_client(true)?);
+        let (client, funding_body_client) = clients;
         Ok(AsyncClient {
             url: builder.base_url,
             client,
-            funding_body_client,
+            funding_body_client: Some(funding_body_client),
             default_transport,
             max_retries: builder.max_retries,
             read_snapshot: None,
