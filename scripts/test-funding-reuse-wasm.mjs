@@ -1,0 +1,167 @@
+// Run the actual web bindings with synthetic regtest data and no network.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
+
+globalThis.window = globalThis;
+globalThis.self = globalThis;
+const pkg = process.argv[2];
+assert(pkg, 'Pass the directory containing the generated web bindings.');
+const api = await import(pathToFileURL(pkg + '/zinc_core.js'));
+api.initSync({ module: readFileSync(pkg + '/zinc_core_bg.wasm') });
+const endpoint = 'https://example.invalid';
+const genesis = '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206';
+// First BIP86 regtest output of the public mnemonic below.
+const scriptpubkey = '51203b82b2b2a9185315da6f80da5f06d0440d8a5e1457fa93387c2d919c86ec8786';
+const scriptPath =
+  '/scripthash/' + createHash('sha256').update(Buffer.from(scriptpubkey, 'hex')).digest('hex');
+const txid = 'f9b91e8213deb9840e06aa7b6c3c333403d15881cb74438c526e88d81fa1b94c';
+const status = { confirmed: true, block_height: 1, block_hash: '07'.repeat(32), block_time: 1000 };
+const tx = {
+  txid,
+  version: 2,
+  locktime: 0,
+  vin: [
+    {
+      txid: '03'.repeat(32),
+      vout: 0,
+      prevout: { value: 51000, scriptpubkey: '51' },
+      scriptsig: '',
+      witness: [],
+      sequence: 4294967295,
+      is_coinbase: false,
+    },
+  ],
+  vout: [{ value: 50000, scriptpubkey }],
+  size: 94,
+  weight: 376,
+  status,
+  fee: 1000,
+};
+const empty = {
+  funded_txo_count: 0,
+  funded_txo_sum: 0,
+  spent_txo_count: 0,
+  spent_txo_sum: 0,
+  tx_count: 0,
+};
+const cached = [{ id: txid + 'i0', number: 1, satpoint: txid + ':0:0', value: 50000 }];
+let present = true,
+  spent = false,
+  amount = 50000,
+  counts;
+let unexpected = false;
+function reply(path) {
+  if (path === '/blocks/tip/hash') {
+    counts.tips++;
+    return status.block_hash;
+  }
+  if (path === '/blocks')
+    return [
+      {
+        id: status.block_hash,
+        height: 1,
+        version: 1,
+        timestamp: 1000,
+        tx_count: 2,
+        size: 250,
+        weight: 1000,
+        merkle_root: txid,
+        previousblockhash: genesis,
+        mediantime: 999,
+        nonce: 0,
+        bits: 545259519,
+        difficulty: 1,
+      },
+    ];
+  if (path === '/block-height/0') return genesis;
+  if (path === scriptPath + '/utxo') {
+    counts.utxo++;
+    return present ? [{ txid, vout: 0, value: amount, status }] : [];
+  }
+  if (/^\/scripthash\/[a-f0-9]{64}$/.test(path))
+    return {
+      chain_stats:
+        path === scriptPath
+          ? { ...empty, funded_txo_count: 1, funded_txo_sum: 50000, tx_count: 1 }
+          : empty,
+      mempool_stats: empty,
+    };
+  if (path === '/tx/' + txid) {
+    counts.tx++;
+    return tx;
+  }
+  if (path === '/txs/outspends' || path === '/tx/' + txid + '/outspend/0') {
+    counts.spend++;
+    const s = spent
+      ? { spent: true, vin: 0, txid: '04'.repeat(32), status: { confirmed: false } }
+      : { spent: false };
+    return path === '/txs/outspends' ? [[s]] : s;
+  }
+  unexpected = true;
+  throw new Error('unexpected mock request ' + path);
+}
+globalThis.fetch = async (request) => {
+  const url = new URL(request.url);
+  assert.equal(url.origin, endpoint);
+  const body = reply(url.pathname);
+  const r = new Response(typeof body === 'string' ? body : JSON.stringify(body));
+  Object.defineProperty(r, 'url', { value: request.url });
+  return r;
+};
+function open(state) {
+  return new api.ZincWasmWallet(
+    'regtest',
+    'abandon '.repeat(11) + 'about',
+    'dual',
+    state,
+    0,
+    'account',
+    'native',
+  );
+}
+for (const batch of [true, false]) {
+  present = true;
+  let w = open();
+  async function read({ bodies = 0, fail = false } = {}) {
+    counts = { tips: 0, utxo: 0, tx: 0, spend: 0 };
+    const pending = w.sync(endpoint, batch);
+    if (fail) await assert.rejects(pending);
+    else await pending;
+    assert.equal(unexpected, false);
+    assert.equal(counts.tx, bodies);
+    assert.equal(counts.utxo, 1);
+    assert.equal(counts.spend, Number(present && amount === 50000));
+    if (!fail) assert.equal(counts.tips, 4);
+    assert.equal(Number(w.get_balance().total.confirmed), present ? 50000 : 0);
+  }
+  try {
+    await read({ bodies: 1 });
+    await read();
+    const saved = w.export_changeset();
+    w.free();
+    w = open(saved);
+    await read();
+    assert.equal(w.loadInscriptions(cached), 1);
+    amount = 51000;
+    await read({ fail: true });
+    amount = 50000;
+    spent = true;
+    await read({ fail: true });
+    spent = false;
+    // BDK continues to monitor the shallow transaction after its output leaves.
+    present = false;
+    await read({ bodies: 1 });
+    assert.equal(w.get_inscriptions().length, 0);
+    assert.equal(w.loadInscriptions(cached), 0);
+    assert.equal(w.get_inscriptions().length, 0);
+    // A returned output must be checked again after leaving the current set.
+    present = true;
+    await read({ bodies: 1 });
+    assert.equal(w.get_inscriptions().length, 0);
+  } finally {
+    w.free();
+  }
+}
+console.log('PASS funding reuse, fresh outspends, removal and stale cache rejection');

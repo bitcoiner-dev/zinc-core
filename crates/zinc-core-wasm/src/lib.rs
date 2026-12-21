@@ -2501,7 +2501,7 @@ impl ZincWasmWallet {
                         zinc_log_debug!(target: LOG_TARGET_WASM, "borrow successful, preparing requests");
                         // Consume any pending full-rescan request: full scan once, then incremental.
                         let force_full = inner.take_force_next_full();
-                        let request = inner.prepare_requests(force_full);
+                        let request = inner.prepare_esplora_requests(force_full);
                         let total_keychains = 1 + u8::from(request.payment.is_some());
                         (
                             request,

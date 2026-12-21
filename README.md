@@ -100,6 +100,29 @@ flowchart LR
 - **WASM**: stateless helpers and a stateful wallet handle for browser and
   extension hosts.
 
+### Incremental Esplora sync (unreleased)
+
+`ZincWallet::sync` and the WASM wallet use BDK's local transaction graph
+automatically. Native hosts that release the wallet lock during network I/O
+can call `prepare_esplora_requests(force_full)`, then pass each role and
+`&requests.active_scripts` to `current_state::fetch_esplora_with_known_activity`
+or `fetch_esplora_with_policy`. Keep the account and generation checks, apply
+both roles together with `apply_current_state`, then reconcile Ord against
+the resulting `ord_chain_context`. Electrum continues to use `prepare_requests`.
+
+Each read checks current outputs and spends. A previously current transaction
+can supply its body only if all input prevouts are available and the fresh
+confirmation height, block hash and time match a unique local chain anchor.
+Full scans, pending transactions, coinbase transactions and changed confirmations
+use network bodies. Local bodies count toward the same snapshot limits as remote
+ones. Over capacity, Core uses the ordinary BDK transport. No wallet-wide or
+cross-account cache is added.
+
+Treat failed syncs as errors. A retained balance is the last known value.
+Use the existing chain and Ord freshness checks before publishing verified
+holdings or spending. Removed inscriptions disappear on Bitcoin refresh.
+Rune totals affected by removal are withheld pending Ord reconciliation.
+
 ## Installation
 
 ```toml

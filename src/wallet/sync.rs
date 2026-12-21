@@ -440,15 +440,16 @@ impl ZincWallet {
             ))
         })?;
 
-        let requests = self.prepare_requests(self.force_next_full);
+        let requests = self.prepare_esplora_requests(self.force_next_full);
         self.force_next_full = false;
         let stop_gap = self.scan_policy.account_gap_limit as usize;
         let parallel_requests = 5;
 
         // 1. Sync Vault
-        let vault_update = crate::current_state::fetch_esplora(
+        let vault_update = crate::current_state::fetch_esplora_with_known_activity(
             &client,
             requests.taproot,
+            &requests.active_scripts,
             stop_gap,
             parallel_requests,
         )
@@ -458,9 +459,15 @@ impl ZincWallet {
         // 2. Sync Payment (if exists)
         let payment_update = if let Some(req) = requests.payment {
             Some(
-                crate::current_state::fetch_esplora(&client, req, stop_gap, parallel_requests)
-                    .await
-                    .map_err(|error| serialize_backend_failure(&error.backend_failure()))?,
+                crate::current_state::fetch_esplora_with_known_activity(
+                    &client,
+                    req,
+                    &requests.active_scripts,
+                    stop_gap,
+                    parallel_requests,
+                )
+                .await
+                .map_err(|error| serialize_backend_failure(&error.backend_failure()))?,
             )
         } else {
             None
@@ -682,6 +689,12 @@ impl ZincWallet {
                 self.chain_state_generation
             ));
         }
+        if !inscriptions
+            .iter()
+            .all(|item| self.inscription_is_current(item))
+        {
+            return Err("Inscription does not match current wallet output".into());
+        }
         zinc_log_info!(
             target: LOG_TARGET_BUILDER,
             "applying ordinals update: {} inscriptions received",
@@ -788,14 +801,34 @@ impl ZincWallet {
         self.rune_info_cache = rune_info_cache;
     }
 
+    fn inscription_is_current(&self, item: &crate::ordinals::types::Inscription) -> bool {
+        self.current_state.as_ref().is_none_or(|state| {
+            state
+                .outputs()
+                .get(&item.satpoint.outpoint)
+                .is_some_and(|output| {
+                    let value = output.value.to_sat();
+                    item.satpoint.offset < value && item.value.is_none_or(|v| v == value)
+                })
+        })
+    }
+
     /// Apply cached inscription metadata from an untrusted caller boundary.
     ///
     /// This method updates metadata for UI rendering but intentionally does not
     /// mark the wallet's ordinals protection state as verified.
     pub fn apply_unverified_inscriptions_cache(
         &mut self,
-        inscriptions: Vec<crate::ordinals::types::Inscription>,
+        mut inscriptions: Vec<crate::ordinals::types::Inscription>,
     ) -> usize {
+        // A delayed display-cache load cannot restore an already spent asset.
+        if self.ordinals_verified
+            && self.ordinals_metadata_complete
+            && self.ordinals_verified_generation == Some(self.chain_state_generation)
+        {
+            return self.inscriptions.len();
+        }
+        inscriptions.retain(|item| self.inscription_is_current(item));
         zinc_log_info!(
             target: LOG_TARGET_BUILDER,
             "applying unverified inscription cache: {} inscriptions received",
@@ -930,6 +963,12 @@ impl ZincWallet {
                         .map_err(serialize_ord_error)?;
                     all_inscriptions.push(inscription);
                 }
+            }
+            if !all_inscriptions
+                .iter()
+                .all(|item| self.inscription_is_current(item))
+            {
+                return Err("Inscription does not match current wallet output".into());
             }
             Ok::<_, String>((all_inscriptions, rune_balances))
         }

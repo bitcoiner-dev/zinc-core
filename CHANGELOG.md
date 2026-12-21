@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Native and WASM incremental Esplora syncs can reuse confirmed funding
+  transactions from BDK after checking fresh confirmation and spend data.
+  Split-phase hosts can opt in with `prepare_esplora_requests`.
+- A successful Bitcoin refresh removes inscriptions on retired outputs
+  immediately. Delayed display caches cannot replace verified holdings.
+  Affected aggregate rune balances await a new Ord reconciliation.
+
 ## [0.16.3] - 2026-12-17
 
 ### Fixed

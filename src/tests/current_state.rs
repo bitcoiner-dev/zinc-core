@@ -1953,6 +1953,8 @@ async fn funding_capacity_fallback_never_hides_invalid_transaction_evidence() {
             .build_async_with_sleeper::<SyncSleeper>()
             .unwrap();
         let error = funding_snapshot(
+            Default::default(),
+            true,
             &client,
             &outputs,
             &std::collections::HashMap::new(),
@@ -1974,3 +1976,6 @@ async fn funding_capacity_fallback_never_hides_invalid_transaction_evidence() {
         no_replay.assert_async().await;
     }
 }
+
+#[path = "reuse.rs"]
+mod reuse;

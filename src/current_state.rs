@@ -6,6 +6,11 @@
 #[path = "tests/current_state.rs"]
 mod tests;
 
+#[cfg(feature = "network")]
+mod reuse;
+#[cfg(feature = "network")]
+pub use reuse::{EsploraRequest, EsploraSyncRequest};
+
 use crate::builder::ZincWallet;
 #[cfg(feature = "network")]
 use crate::builder::{SyncRequestType, SyncSleeper};
@@ -79,6 +84,35 @@ impl ZincWallet {
                     }
                 }
             }
+        }
+    }
+
+    // Published BTC may precede Ord. Remove display records for outputs that
+    // demonstrably left the wallet even if the following Ord read fails. Do
+    // not infer anything about newly received outputs or grant spend authority.
+    fn prune_retired_assets(&mut self, previous: Option<&CurrentStateSnapshot>) {
+        let Some(state) = &self.current_state else {
+            return;
+        };
+        let count = self.inscriptions.len();
+        self.inscriptions
+            .retain(|item| state.outputs.contains_key(&item.satpoint.outpoint));
+        let before = self.outpoint_runes.len();
+        self.outpoint_runes
+            .retain(|op, _| state.outputs.contains_key(op));
+        // Older callers may provide aggregate balances without their sources.
+        let untracked = before == 0 && !self.rune_balances.is_empty();
+        let lost_runes = before != self.outpoint_runes.len()
+            || (untracked
+                && previous.is_none_or(|old| {
+                    old.outputs.keys().any(|op| !state.outputs.contains_key(op))
+                }));
+        if lost_runes {
+            // Aggregated balances may span multiple outputs. Wait for Ord.
+            self.rune_balances.clear();
+        }
+        if count != self.inscriptions.len() || lost_runes {
+            self.asset_data_generation = self.asset_data_generation.wrapping_add(1);
         }
     }
 
@@ -246,9 +280,11 @@ impl ZincWallet {
         }
         if !valid {
             self.current_state.as_mut().unwrap().outputs.clear();
+            self.prune_retired_assets(old.as_ref());
             self.chain_observed_at_unix = None;
             return Err("Current outputs disagree with canonical wallet state".into());
         }
+        self.prune_retired_assets(old.as_ref());
         self.mark_current_scripts_used();
         #[cfg(feature = "network")]
         self.idle_refresh.base_applied(provider);
@@ -457,7 +493,7 @@ impl ScanBranch {
 #[cfg(feature = "network")]
 pub async fn fetch_esplora(
     client: &esplora_client::AsyncClient<SyncSleeper>,
-    request: SyncRequestType,
+    request: impl Into<EsploraRequest>,
     stop_gap: usize,
     parallel_requests: usize,
 ) -> Result<CurrentStateUpdate, CurrentStateError> {
@@ -477,7 +513,7 @@ pub async fn fetch_esplora(
 #[cfg(feature = "network")]
 pub async fn fetch_esplora_with_known_activity(
     client: &esplora_client::AsyncClient<SyncSleeper>,
-    request: SyncRequestType,
+    request: impl Into<EsploraRequest>,
     known_active_scripts: &BTreeSet<ScriptBuf>,
     stop_gap: usize,
     parallel_requests: usize,
@@ -552,6 +588,8 @@ fn funding_tx_retained_bytes(tx: &esplora_client::Tx) -> Option<usize> {
 
 #[cfg(feature = "network")]
 async fn funding_snapshot(
+    mut bodies: reuse::Bodies,
+    batch_outspends: bool,
     client: &esplora_client::AsyncClient<SyncSleeper>,
     outputs: &BTreeMap<OutPoint, TxOut>,
     funding_statuses: &HashMap<bitcoin::Txid, esplora_client::TxStatus>,
@@ -562,7 +600,12 @@ async fn funding_snapshot(
     if txids.is_empty() || txids.len() > limits.transactions || outputs.len() > limits.outputs {
         return Ok(None);
     }
-    let body_client = client.for_funding_bodies();
+    // Preserve the custom provider's normal HTTP cache policy for misses.
+    let body_client = if batch_outspends {
+        client.for_funding_bodies()
+    } else {
+        client.clone()
+    };
     let mut txs = HashMap::new();
     let mut serialized_bytes = 0usize;
     let mut retained_bytes = 0usize;
@@ -570,11 +613,17 @@ async fn funding_snapshot(
     let results = stream::iter(txids.iter().copied())
         .map(|id| {
             let body_client = &body_client;
+            let candidate = bodies.remove(&id);
             async move {
-                let mut tx = body_client
-                    .get_tx_info(&id)
-                    .await?
-                    .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;
+                let local =
+                    candidate.and_then(|known| known.for_status(id, funding_statuses.get(&id)?));
+                let mut tx = match local {
+                    Some(tx) => tx,
+                    None => body_client
+                        .get_tx_info(&id)
+                        .await?
+                        .ok_or(CurrentStateError::Invalid("missing funding transaction"))?,
+                };
                 let transaction = tx.to_tx();
                 if tx.txid != id || transaction.compute_txid() != id {
                     return Err(CurrentStateError::Invalid(
@@ -619,6 +668,23 @@ async fn funding_snapshot(
         output_count = next_outputs;
         txs.insert(id, tx);
     }
+    if !batch_outspends {
+        // A custom provider must never receive an unsupported batch. Require
+        // positive unspent evidence for every advertised output, even on a hit.
+        let statuses = stream::iter(outputs.keys().copied())
+            .map(|op| async move {
+                let status = client
+                    .get_output_status(&op.txid, u64::from(op.vout))
+                    .await?
+                    .ok_or(CurrentStateError::Invalid("missing outspend status"))?;
+                check_status(&status, true)?;
+                Ok::<_, CurrentStateError>(((op.txid, u64::from(op.vout)), status))
+            })
+            .buffer_unordered(parallel_requests)
+            .try_collect::<HashMap<_, _>>()
+            .await?;
+        return Ok(Some(client.with_read_snapshot(txs, statuses)));
+    }
     let ids = txids.iter().copied().collect::<Vec<_>>();
     let mut statuses = HashMap::new();
     // Keep the qualified eight-ID request width and 1MiB response bound. A
@@ -633,12 +699,10 @@ async fn funding_snapshot(
                 return Err(CurrentStateError::Invalid("incomplete outspend coverage"));
             }
             for (index, status) in statuses_for_tx.into_iter().enumerate() {
-                if status.spent != status.txid.is_some()
-                    || status.spent != status.vin.is_some()
-                    || status.spent != status.status.is_some()
-                {
-                    return Err(CurrentStateError::Invalid("inconsistent outspend status"));
-                }
+                check_status(
+                    &status,
+                    outputs.contains_key(&OutPoint::new(*id, index as u32)),
+                )?;
                 statuses.insert((*id, index as u64), status);
             }
         }
@@ -646,12 +710,29 @@ async fn funding_snapshot(
     Ok(Some(client.with_read_snapshot(txs, statuses)))
 }
 
+#[cfg(feature = "network")]
+fn check_status(
+    status: &esplora_client::OutputStatus,
+    claimed_unspent: bool,
+) -> Result<(), CurrentStateError> {
+    if status.spent != status.txid.is_some()
+        || status.spent != status.vin.is_some()
+        || status.spent != status.status.is_some()
+    {
+        return Err(CurrentStateError::Invalid("inconsistent outspend status"));
+    }
+    if claimed_unspent && status.spent {
+        return Err(CurrentStateError::Invalid("output spent during read"));
+    }
+    Ok(())
+}
+
 /// Current-state read policy for an explicitly qualified batch provider.
 /// The flag changes transport only, never address coverage or signing authority.
 #[cfg(feature = "network")]
 pub async fn fetch_esplora_with_policy(
     client: &esplora_client::AsyncClient<SyncSleeper>,
-    request: SyncRequestType,
+    request: impl Into<EsploraRequest>,
     known_active_scripts: &BTreeSet<ScriptBuf>,
     stop_gap: usize,
     parallel_requests: usize,
@@ -672,7 +753,7 @@ pub async fn fetch_esplora_with_policy(
 #[cfg(feature = "network")]
 async fn fetch_esplora_with_snapshot_limits(
     client: &esplora_client::AsyncClient<SyncSleeper>,
-    request: SyncRequestType,
+    request: impl Into<EsploraRequest>,
     known_active_scripts: &BTreeSet<ScriptBuf>,
     stop_gap: usize,
     parallel_requests: usize,
@@ -682,6 +763,7 @@ async fn fetch_esplora_with_snapshot_limits(
     if stop_gap == 0 || parallel_requests == 0 {
         return Err(CurrentStateError::Invalid("zero scan bound"));
     }
+    let EsploraRequest { request, bodies } = request.into();
     let parallel_requests = parallel_requests.min(8);
     let initial_timing =
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::InitialTip);
@@ -809,18 +891,17 @@ async fn fetch_esplora_with_snapshot_limits(
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::Funding);
     // This per-operation snapshot feeds the existing BDK graph/anchor logic.
     // No mutable evidence survives the call or a capacity fallback.
-    let snapshot_client = if batch_outspends {
-        funding_snapshot(
-            client,
-            &outputs,
-            &funding_statuses,
-            parallel_requests,
-            limits,
-        )
-        .await?
-    } else {
-        None
-    };
+    // A cold read and a warm read must require the same outspend evidence.
+    let snapshot_client = funding_snapshot(
+        bodies,
+        batch_outspends,
+        client,
+        &outputs,
+        &funding_statuses,
+        parallel_requests,
+        limits,
+    )
+    .await?;
     let funding_client = snapshot_client.as_ref().unwrap_or(client);
     let response = funding_client
         .sync(funding.build(), parallel_requests)
@@ -829,22 +910,43 @@ async fn fetch_esplora_with_snapshot_limits(
     funding_timing.finish();
     let validation_timing =
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::Validation);
-    for (outpoint, expected) in &outputs {
-        let tx = response
-            .tx_update
-            .txs
+    // Even on capacity fallback, a second response must never silently
+    // override the fresh status supplied with an unspent output.
+    for (id, status) in &funding_statuses {
+        let matches = match (status.block_height, status.block_hash, status.block_time) {
+            (Some(height), Some(hash), Some(confirmation_time)) => {
+                let anchor = bdk_chain::ConfirmationBlockTime {
+                    block_id: bdk_chain::BlockId { height, hash },
+                    confirmation_time,
+                };
+                response.tx_update.anchors.contains(&(anchor, *id))
+            }
+            _ => response.tx_update.seen_ats.contains(&(*id, start_time)),
+        };
+        if !matches {
+            return Err(CurrentStateError::Invalid("funding status mismatch"));
+        }
+    }
+    // Hash each returned transaction once, even when many current outputs
+    // share a funding transaction. Check every input, including spenders BDK
+    // fetched for separately monitored transactions.
+    let mut by_id = HashMap::new();
+    for tx in &response.tx_update.txs {
+        by_id.insert(tx.compute_txid(), tx);
+        if tx
+            .input
             .iter()
-            .find(|tx| tx.compute_txid() == outpoint.txid)
+            .any(|input| outputs.contains_key(&input.previous_output))
+        {
+            return Err(CurrentStateError::Invalid("output spent during read"));
+        }
+    }
+    for (outpoint, expected) in &outputs {
+        let tx = by_id
+            .get(&outpoint.txid)
             .ok_or(CurrentStateError::Invalid("missing funding transaction"))?;
         if tx.output.get(outpoint.vout as usize) != Some(expected) {
             return Err(CurrentStateError::Invalid("funding output mismatch"));
-        }
-        if response.tx_update.txs.iter().any(|tx| {
-            tx.input
-                .iter()
-                .any(|input| input.previous_output == *outpoint)
-        }) {
-            return Err(CurrentStateError::Invalid("output spent during read"));
         }
     }
     validation_timing.finish();
