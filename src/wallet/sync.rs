@@ -396,6 +396,7 @@ impl ZincWallet {
         #[cfg(feature = "network")]
         {
             self.activity_pager = None;
+            self.verified_etchings = None;
         }
         self.activity_first_page = None;
         self.activity_pages.clear();
@@ -757,8 +758,12 @@ impl ZincWallet {
                     .map(|info| info.id.clone());
             }
         }
-        let mut rune_info_cache = self.rune_info_cache.clone();
-        rune_info_cache.extend(rune_infos);
+        // Complete publications replace prior mappings, including retired
+        // names after a reorg. Never store live mint eligibility.
+        let mut rune_info_cache = rune_infos;
+        for info in rune_info_cache.values_mut() {
+            info.mintable = false;
+        }
         let changed = self.inscribed_utxos != protected_outpoints
             || self.rare_sat_outpoints != rare_sat_outpoints
             || self.inscriptions != inscriptions
@@ -818,7 +823,10 @@ impl ZincWallet {
         // Merge rather than replace: infos for runes no longer held remain
         // useful for resolveRuneInfo lookups.
         let mut rune_info_cache = self.rune_info_cache.clone();
-        rune_info_cache.extend(rune_infos);
+        rune_info_cache.extend(rune_infos.into_iter().map(|(id, mut info)| {
+            info.mintable = false;
+            (id, info)
+        }));
         if self.rune_balances != rune_balances
             || self.outpoint_runes != outpoint_runes
             || self.rune_info_cache != rune_info_cache
@@ -909,50 +917,19 @@ impl ZincWallet {
     #[cfg(feature = "network")]
     pub async fn sync_ordinals_protection(&mut self, ord_url: &str) -> Result<usize, String> {
         self.invalidate_asset_state();
-        let chain_generation = self.chain_state_generation;
         let client = crate::ordinals::OrdClient::new(ord_url.to_string());
-
-        // 0. Fetch Ord Indexer Tip to check for lag
         let ord_height = client
             .get_indexing_height()
             .await
             .map_err(serialize_ord_error)?;
-
-        // Get Wallet Tip (from Vault, which is always present)
-        let wallet_height = self.vault_wallet.local_chain().tip().height();
-
-        self.verify_ord_indexer_is_current(ord_height, wallet_height)?;
-
-        let queryable_outpoints: Vec<String> = self
-            .collect_utxo_outpoints()
-            .into_iter()
-            .filter_map(
-                |(outpoint, confirmation_height)| match confirmation_height {
-                    Some(height) if height <= ord_height => Some(outpoint),
-                    _ => None,
-                },
-            )
-            .collect();
-        let classified_outpoints = queryable_outpoints
-            .iter()
-            .filter_map(|outpoint| outpoint.parse::<bitcoin::OutPoint>().ok())
-            .collect();
-        let resolved = client
-            .resolve_assets_for_outpoints(&queryable_outpoints)
+        // Preserve the legacy one-block lag limit while sharing the verified
+        // holdings path with the lock-free native and WASM orchestrators.
+        self.verify_ord_indexer_is_current(ord_height, self.chain_tip_height())?;
+        let result = client
+            .reconcile_at_height(self.ord_chain_context(), ord_height)
             .await
             .map_err(serialize_ord_error)?;
-
-        let count = self.apply_complete_verified_ordinals_update_with_rare_sats(
-            resolved.inscriptions,
-            resolved.protected_outpoints,
-            resolved.rune_balances,
-            resolved.rare_sat_outpoints,
-            resolved.outpoint_runes,
-            resolved.rune_infos,
-            classified_outpoints,
-            chain_generation,
-        )?;
-        Ok(count)
+        self.apply_reconciled_ord_holdings(result)
     }
 
     /// Refresh inscription metadata used by UI and PSBT analysis.

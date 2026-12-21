@@ -38,6 +38,7 @@ fn rune_display_preserves_unknown_parent_and_resolved_absence_without_authority(
     assert!(view[0].get("parentResolved").is_none());
     assert_eq!(view[0]["amount"], "17");
     wallet.cache_rune_infos([info(Some("parenti0"), true)]);
+    assert!(!wallet.rune_info("100:2").unwrap().mintable);
     let view = serde_json::to_value(wallet.rune_balances_for_display()).unwrap();
     assert_eq!(view[0]["parent"], "parenti0");
     assert_eq!(view[0]["parentResolved"], true);

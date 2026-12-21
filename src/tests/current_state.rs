@@ -1941,3 +1941,6 @@ mod taproot_watch;
 
 #[path = "sync_reads.rs"]
 mod sync_reads;
+
+#[path = "rune_cache.rs"]
+mod rune_cache;

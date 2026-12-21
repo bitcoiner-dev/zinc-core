@@ -1,5 +1,6 @@
 //! Sealed reconciliation of Ord classification with a trusted current-chain snapshot.
 //! No host-provided observation can construct or mutate this proof.
+use super::rune_cache::{self, RuneCache};
 use super::{OrdClient, OrdError, ResolvedAssets};
 use crate::backend_error::{
     BackendDependencyV1, BackendFailureCategoryV1, BackendFailureV1, BackendOperationV1,
@@ -8,6 +9,7 @@ use crate::builder::{wasm_now_secs, ZincWallet};
 use bdk_wallet::KeychainKind;
 use bitcoin::{Network, OutPoint, ScriptBuf};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Opaque owned-output context captured by the trusted wallet, not a display cache.
 /// It deliberately has no serialization, Debug output or public constructor.
@@ -18,6 +20,8 @@ pub struct OrdChainContext {
     chain_generation: u64,
     observed_at: Option<u64>,
     wallet_height: u32,
+    tip: bdk_chain::CheckPoint,
+    etchings: Option<Arc<RuneCache>>,
     outputs: HashMap<String, (Option<u32>, u64, ScriptBuf)>,
 }
 
@@ -28,6 +32,7 @@ pub struct ReconciledOrdHoldings {
     assets: ResolvedAssets,
     classified: HashSet<OutPoint>,
     ord_height: u32,
+    verified_etchings: Option<Arc<RuneCache>>,
 }
 
 impl OrdChainContext {
@@ -82,6 +87,8 @@ impl ZincWallet {
             chain_generation: self.chain_state_generation(),
             observed_at: self.chain_observed_at_unix,
             wallet_height: self.chain_tip_height(),
+            tip: self.vault_wallet.latest_checkpoint(),
+            etchings: self.verified_etchings.clone(),
             outputs,
         }
     }
@@ -99,6 +106,7 @@ impl ZincWallet {
             || context.observed_at.is_none()
             || context.observed_at != current.observed_at
             || context.wallet_height != current.wallet_height
+            || context.tip.block_id() != current.tip.block_id()
             || context.outputs != current.outputs
         {
             return Err("Stale Ord reconciliation result".into());
@@ -115,6 +123,7 @@ impl ZincWallet {
             result.classified,
             context.chain_generation,
         )?;
+        self.verified_etchings = result.verified_etchings;
         self.idle_refresh.ord_applied(provider);
         Ok(count)
     }
@@ -128,6 +137,14 @@ impl OrdClient {
         context: OrdChainContext,
     ) -> Result<ReconciledOrdHoldings, OrdError> {
         let ord_height = self.get_indexing_height().await?;
+        self.reconcile_at_height(context, ord_height).await
+    }
+
+    pub(crate) async fn reconcile_at_height(
+        &self,
+        context: OrdChainContext,
+        ord_height: u32,
+    ) -> Result<ReconciledOrdHoldings, OrdError> {
         if ord_height < context.wallet_height.saturating_sub(2) {
             return Err(BackendFailureV1::new(
                 BackendDependencyV1::Ord,
@@ -160,12 +177,69 @@ impl OrdClient {
             .iter()
             .map(|(op, _)| op.parse().map_err(|_| OrdError::InvalidRequest))
             .collect::<Result<_, _>>()?;
+        let provider = self.configured_base_url();
+        let at_tip = context.wallet_height > 0 && ord_height >= context.wallet_height;
+        let cached = context
+            .etchings
+            .as_ref()
+            .and_then(|cache| cache.eligible(provider, context.network, &context.tip))
+            .filter(|_| at_tip);
+        let empty = HashMap::new();
         let mut assets = self
-            .resolve_assets_for_owned_utxos(&queryable, &scripts, context.network)
+            .resolve_wallet_outputs(
+                &queryable,
+                &scripts,
+                context.network,
+                Some(cached.unwrap_or(&empty)),
+            )
             .await?;
+        // An etching cannot postdate the confirmed output that holds it.
+        for (op, held) in &assets.outpoint_runes {
+            let height = context
+                .outputs
+                .get(&op.to_string())
+                .and_then(|v| v.0)
+                .ok_or_else(rune_cache::invalid)?;
+            let mut seen = HashSet::new();
+            for (id, _) in held {
+                if !seen.insert(id) {
+                    return Err(rune_cache::invalid());
+                }
+                let parsed = id
+                    .parse::<ordinals::RuneId>()
+                    .map_err(|_| rune_cache::invalid())?;
+                if parsed.block == 0
+                    || parsed.block > u64::from(height)
+                    || parsed.to_string() != *id
+                {
+                    return Err(rune_cache::invalid());
+                }
+            }
+        }
+        // A checkpoint at or above every etching commits to their positions.
+        // Require Ord and the captured BDK chain to agree after resolving the
+        // live outputs. Never publish a cache hit on missing or conflicting proof.
+        let verified_etchings = if at_tip && !assets.rune_infos.is_empty() {
+            let anchor = context.tip.block_id();
+            if self.matches_checkpoint(anchor).await? {
+                Some(Arc::new(RuneCache::new(
+                    provider,
+                    context.network,
+                    anchor,
+                    &assets.rune_infos,
+                )?))
+            } else if cached.is_some() {
+                return Err(rune_cache::invalid());
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         assets.protected_outpoints.extend(pending);
         Ok(ReconciledOrdHoldings {
-            provider: self.configured_base_url().to_owned(),
+            provider: provider.to_owned(),
+            verified_etchings,
             context,
             assets,
             classified,

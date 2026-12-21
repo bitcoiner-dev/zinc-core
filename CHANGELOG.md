@@ -14,6 +14,11 @@ All notable changes to this project will be documented in this file.
   sync can rebuild balances, transaction history and Ord ownership.
 
 ### Changed
+- Native and WASM wallet refreshes reuse verified rune etchings within the
+  open wallet when BDK retains the checkpoint and Ord agrees on the tip hash.
+  Holdings and inscription locations are still read on every scan. Reopening
+  the wallet or changing providers requires fresh rune lookups. Cached rune
+  metadata never establishes mint eligibility.
 - Native and WASM sync can overlap independent outspend batches, historical
   block hash lookups and bulk inscription reads. Each group is limited to
   four concurrent requests. Standard native clients reuse HTTP connections.

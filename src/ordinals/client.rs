@@ -1,3 +1,4 @@
+use super::rune_cache::{self, Identities};
 use crate::backend_error::{BackendDependencyV1, BackendFailureV1, BackendOperationV1};
 use crate::ordinals::error::OrdError;
 use crate::ordinals::types::{Inscription, RuneBalance, RuneInfo};
@@ -1081,6 +1082,16 @@ impl OrdClient {
     /// unspaced) rune name. Fails when the response carries no rune ID, since
     /// ID-less metadata cannot be joined to runestone edicts.
     pub async fn get_rune_info(&self, id_or_name: &str) -> Result<RuneInfo, OrdError> {
+        self.fetch_rune_info(id_or_name, false).await
+    }
+
+    // Never treat compatibility defaults (such as a missing name) as a
+    // verified name-to-ID mapping for subsequent wallet refreshes.
+    async fn fetch_rune_info(
+        &self,
+        id_or_name: &str,
+        for_cache: bool,
+    ) -> Result<RuneInfo, OrdError> {
         let url = format!("{}/rune/{}", self.base_url, id_or_name);
         let response = send_ord_request(
             self.http_client
@@ -1101,6 +1112,18 @@ impl OrdClient {
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| OrdError::invalid_response(BackendOperationV1::RuneInfo))?;
         let entry = parsed.entry;
+        if for_cache {
+            let entry = entry.as_ref().ok_or_else(rune_cache::invalid)?;
+            let name = entry
+                .spaced_rune
+                .as_deref()
+                .ok_or_else(rune_cache::invalid)?;
+            if rune_cache::name_key(name)? != rune_cache::name_key(id_or_name)?
+                || entry.divisibility.is_none_or(|d| d > 38)
+            {
+                return Err(rune_cache::invalid());
+            }
+        }
         let spaced_rune = entry
             .as_ref()
             .and_then(|e| e.spaced_rune.clone())
@@ -1118,6 +1141,39 @@ impl OrdClient {
             terms_cap: terms.and_then(|t| json_amount_to_decimal_string(&t.cap)),
             mintable: parsed.mintable.unwrap_or(false),
         })
+    }
+
+    /// An optional Ord capability. Unsupported endpoints can still perform
+    /// fully fresh reads, but cannot establish or confirm a cache entry.
+    pub(super) async fn matches_checkpoint(
+        &self,
+        block: bdk_chain::BlockId,
+    ) -> Result<bool, OrdError> {
+        let operation = BackendOperationV1::BlockHeight;
+        let response = send_ord_request(
+            self.http_client
+                .get(format!("{}/blockhash/{}", self.base_url, block.height)),
+            operation,
+        )
+        .await?;
+        if matches!(response.status().as_u16(), 404 | 405 | 501) {
+            return Ok(false);
+        }
+        ensure_ord_success(&response, operation)?;
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::with_capacity(66);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| OrdError::invalid_response(operation))?;
+            if chunk.len() > 66 - body.len() {
+                return Err(OrdError::invalid_response(operation));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let hash = std::str::from_utf8(&body).map_err(|_| OrdError::invalid_response(operation))?;
+        if hash.trim().parse::<bitcoin::BlockHash>().ok() != Some(block.hash) {
+            return Err(OrdError::invalid_response(operation));
+        }
+        Ok(true)
     }
 
     /// Bulk-fetch output metadata for many outpoints in ONE request via ord's `POST /outputs`.
@@ -1190,7 +1246,7 @@ impl OrdClient {
         &self,
         outpoints: &[String],
     ) -> Result<ResolvedAssets, OrdError> {
-        self.resolve_assets_for_outpoints_inner(outpoints, None, None)
+        self.resolve_assets_for_outpoints_inner(outpoints, None, None, None)
             .await
     }
 
@@ -1212,7 +1268,7 @@ impl OrdClient {
             }
         }
         let outpoints: Vec<String> = utxos.iter().map(|(outpoint, _)| outpoint.clone()).collect();
-        self.resolve_assets_for_outpoints_inner(&outpoints, Some(&expected), None)
+        self.resolve_assets_for_outpoints_inner(&outpoints, Some(&expected), None, None)
             .await
     }
 
@@ -1221,6 +1277,17 @@ impl OrdClient {
         utxos: &[(String, u64)],
         scripts: &HashMap<String, bitcoin::ScriptBuf>,
         network: bitcoin::Network,
+    ) -> Result<ResolvedAssets, OrdError> {
+        self.resolve_wallet_outputs(utxos, scripts, network, None)
+            .await
+    }
+
+    pub(super) async fn resolve_wallet_outputs(
+        &self,
+        utxos: &[(String, u64)],
+        scripts: &HashMap<String, bitcoin::ScriptBuf>,
+        network: bitcoin::Network,
+        identities: Option<&Identities>,
     ) -> Result<ResolvedAssets, OrdError> {
         let expected: HashMap<String, u64> = utxos.iter().cloned().collect();
         if expected.len() != utxos.len() || scripts.len() != expected.len() {
@@ -1231,6 +1298,7 @@ impl OrdClient {
             &outpoints,
             Some(&expected),
             Some((scripts, network)),
+            identities,
         )
         .await
     }
@@ -1241,6 +1309,7 @@ impl OrdClient {
         outpoints: &[String],
         expected_values: Option<&HashMap<String, u64>>,
         expected_scripts: Option<(&HashMap<String, bitcoin::ScriptBuf>, bitcoin::Network)>,
+        identities: Option<&Identities>,
     ) -> Result<ResolvedAssets, OrdError> {
         if outpoints.is_empty() {
             return Ok(ResolvedAssets::default());
@@ -1395,9 +1464,15 @@ impl OrdClient {
         // cannot be resolved would otherwise simulate as rune-free, which is
         // the burn-masking failure mode.
         let mut distinct_names: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
         for (_, held) in &outpoint_rune_names {
             for (name, _) in held {
-                if !distinct_names.contains(name) {
+                let key = if identities.is_some() {
+                    rune_cache::name_key(name)?
+                } else {
+                    name.clone()
+                };
+                if seen.insert(key) {
                     distinct_names.push(name.clone());
                 }
             }
@@ -1407,11 +1482,16 @@ impl OrdClient {
         }
         // Both metadata families depend on outputs, not on each other. Keep each
         // bounded and share the existing origin admission/cooldown budget.
-        let rune_fetch = stream::iter(
-            distinct_names
-                .into_iter()
-                .map(|name| async move { self.get_rune_info(&name).await }),
-        )
+        let rune_fetch = stream::iter(distinct_names.into_iter().map(|name| async move {
+            if let Some(entries) = identities {
+                let key = rune_cache::name_key(&name)?;
+                if let Some(etching) = entries.get(&key) {
+                    return Ok(etching.metadata());
+                }
+                return self.fetch_rune_info(&name, true).await;
+            }
+            self.get_rune_info(&name).await
+        }))
         .buffer_unordered(4)
         .try_collect::<Vec<_>>();
         let (infos, inscriptions) = futures_util::future::try_join(
@@ -1421,9 +1501,31 @@ impl OrdClient {
         .await?;
         let mut rune_infos = HashMap::new();
         let mut id_by_name = HashMap::new();
-        for info in infos {
+        for mut info in infos {
+            if identities.is_some() {
+                info.mintable = false;
+                let key = rune_cache::name_key(&info.spaced_rune)?;
+                if id_by_name.get(&key).is_some_and(|id| id != &info.id)
+                    || rune_infos.get(&info.id).is_some_and(|old| old != &info)
+                {
+                    return Err(rune_cache::invalid());
+                }
+                id_by_name.insert(key, info.id.clone());
+            }
             id_by_name.insert(info.spaced_rune.clone(), info.id.clone());
             rune_infos.insert(info.id.clone(), info);
+        }
+        // Compare every raw holding before merging. Otherwise a conflicting
+        // symbol or divisibility on a second output would disappear.
+        if identities.is_some() {
+            for balance in &mut rune_balances {
+                let key = rune_cache::name_key(&balance.rune)?;
+                let id = id_by_name.get(&key).ok_or_else(rune_cache::invalid)?;
+                let info = rune_infos.get(id).ok_or_else(rune_cache::invalid)?;
+                rune_cache::check_balance(balance, info)?;
+                balance.id = Some(id.clone());
+                balance.rune.clone_from(&info.spaced_rune);
+            }
         }
         // Some ord deployments key /outputs runes by unspaced name; bridge by
         // comparing names with spacers stripped when the direct match misses.

@@ -12,6 +12,8 @@ pub mod error;
 /// Sealed current-chain classification reconciliation shared by all hosts.
 #[cfg(feature = "network")]
 pub mod reconciliation;
+#[cfg(feature = "network")]
+pub(crate) mod rune_cache;
 /// Runes protocol decoding and flow simulation.
 pub mod runes;
 /// Ordinal Shield analysis and audit helpers.

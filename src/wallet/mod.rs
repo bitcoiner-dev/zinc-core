@@ -241,6 +241,9 @@ pub struct ZincWallet {
     /// Per-outpoint rune holdings verified at last ord sync
     /// (rune id `"block:tx"` -> raw amount in base units).
     pub(crate) outpoint_runes: std::collections::HashMap<bitcoin::OutPoint, Vec<(String, u128)>>,
+    /// Sealed etchings, never populated from host or display metadata.
+    #[cfg(feature = "network")]
+    pub(crate) verified_etchings: Option<std::sync::Arc<crate::ordinals::rune_cache::RuneCache>>,
     /// Rune metadata cache keyed by rune ID.
     pub(crate) rune_info_cache: std::collections::HashMap<String, crate::ordinals::types::RuneInfo>,
     /// Whether ordinals protection state is currently verified.
@@ -605,7 +608,8 @@ impl ZincWallet {
         &self.inscriptions
     }
 
-    /// Look up cached rune metadata by canonical ID or (spaced) name.
+    /// Look up cached etching metadata by canonical ID or (spaced) name.
+    /// Cached `mintable` is always false (unknown). Query Ord live for mint eligibility.
     #[must_use]
     pub fn rune_info(&self, id_or_name: &str) -> Option<crate::ordinals::types::RuneInfo> {
         if let Some(info) = self.rune_info_cache.get(id_or_name) {
@@ -622,7 +626,8 @@ impl ZincWallet {
         &mut self,
         infos: impl IntoIterator<Item = crate::ordinals::types::RuneInfo>,
     ) {
-        for info in infos {
+        for mut info in infos {
+            info.mintable = false;
             self.rune_info_cache.insert(info.id.clone(), info);
         }
     }
@@ -634,7 +639,7 @@ impl ZincWallet {
     }
 
     /// Join immutable icon metadata onto the display holdings without another
-    /// backend read. Dynamic rune facts are still fetched by every Ord scan.
+    /// backend read. Mint eligibility requires a fresh review read.
     #[must_use]
     pub fn rune_balances_for_display(&self) -> Vec<crate::ordinals::types::RuneBalanceDisplay> {
         self.rune_balances
@@ -848,6 +853,10 @@ impl ZincWallet {
     /// that detect a lagging ord indexer during a lock-free ordinals refresh —
     /// mirrors what the in-wallet sync methods do on that error path.
     pub fn mark_ordinals_unverified(&mut self) {
+        #[cfg(feature = "network")]
+        {
+            self.verified_etchings = None;
+        }
         self.invalidate_asset_state();
     }
 

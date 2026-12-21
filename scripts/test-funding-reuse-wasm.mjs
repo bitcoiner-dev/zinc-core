@@ -168,6 +168,7 @@ console.log('PASS funding reuse, fresh outspends, removal and stale cache reject
 
 // More batches than the concurrency limit. A malformed last response must
 // not publish the first four batches, and a subsequent read must recover.
+const originalFetch = globalThis.fetch;
 const wallet = open();
 try {
   counts = { tips: 0, utxo: 0, tx: 0, spend: 0 };
@@ -224,8 +225,102 @@ try {
   }
 } finally {
   wallet.free();
+  globalThis.fetch = originalFetch;
 }
 console.log('PASS bulk Ord rejects incomplete reads and recovers all inscription offsets');
+
+// Exercise the real WASM sync boundary. No external network or storage.
+{
+  const chain = globalThis.fetch;
+  const ord = 'https://ord.example.invalid';
+  const second = 'https://other.example.invalid';
+  const originalHash = status.block_hash;
+  let proof = originalHash;
+  let runes = { TESTRUNE: { amount: 5, divisibility: 2, symbol: 'R' } };
+  let runeId = '1:1';
+  let reads = [];
+  let instance = open();
+  counts = { tips: 0, utxo: 0, tx: 0, spend: 0 };
+  globalThis.fetch = async (req) => {
+    const { origin, pathname } = new URL(req.url);
+    if (origin === endpoint) return chain(req);
+    assert.ok(origin === ord || origin === second);
+    reads.push(pathname);
+    let data;
+    if (pathname === '/blockheight') data = '1';
+    else if (pathname === '/blockhash/1') data = proof;
+    else if (pathname === '/outputs') {
+      assert.deepEqual(await req.json(), [txid + ':0']);
+      data = [{
+        outpoint: txid + ':0', transaction: txid, indexed: true, value: 50000,
+        sat_ranges: [[100, 50100]], inscriptions: [], runes,
+      }];
+    } else if (pathname === '/rune/TESTRUNE' || pathname === '/rune/NEW') {
+      const known = pathname.endsWith('TESTRUNE');
+      data = {
+        id: known ? runeId : '1:2',
+        entry: { spaced_rune: known ? 'TEST•RUNE' : 'NEW', divisibility: 2, symbol: 'R' },
+        mintable: true,
+      };
+    } else throw new Error('unexpected Ord read');
+    const response = new Response(typeof data === 'string' ? data : JSON.stringify(data));
+    Object.defineProperty(response, 'url', { value: req.url });
+    return response;
+  };
+  const scan = async (expected, origin = ord, bulk = true) => {
+    reads = [];
+    await instance.syncOrdinals(origin, bulk);
+    assert.deepEqual(reads.filter((p) => p.startsWith('/rune/')).sort(), expected);
+    assert.equal(reads.filter((p) => p === '/outputs').length, 1);
+    assert.equal(reads.filter((p) => p === '/blockheight').length, 1);
+    assert.equal(reads.filter((p) => p === '/blockhash/1').length, Object.keys(runes).length ? 1 : 0);
+    const balances = instance.getRuneBalances();
+    assert.ok(balances.every((b) => !('mintable' in b)));
+    return balances;
+  };
+  const cold = ['/rune/TESTRUNE'];
+  try {
+    await instance.sync(endpoint, true);
+    assert.equal((await scan(cold))[0].id, runeId);
+    runes = { TESTRUNE: { amount: '18446744073709551618', divisibility: 2, symbol: 'R' } };
+    await instance.sync(endpoint, true);
+    assert.equal((await scan([]))[0].amount, '18446744073709551618');
+    runes.NEW = { amount: 7, divisibility: 2 };
+    assert.equal((await scan(['/rune/NEW'])).length, 2);
+    delete runes.NEW;
+    assert.equal((await scan([])).length, 1);
+    const saved = instance.export_changeset();
+    assert.ok(!saved.includes('TEST•RUNE'));
+    instance.free();
+    instance = open(saved);
+    await instance.sync(endpoint, true);
+    await scan(cold);
+    await scan(cold, second, false);
+    await scan([], second, false);
+    await scan(cold);
+    proof = '08'.repeat(32);
+    await assert.rejects(instance.syncOrdinals(ord, true));
+    proof = originalHash;
+    await scan(cold);
+    runes.TESTRUNE.divisibility = 3;
+    await assert.rejects(instance.syncOrdinals(ord, true));
+    runes.TESTRUNE.divisibility = 2;
+    await scan(cold);
+    // Replace the tip at the same height, preserving the observed output.
+    status.block_hash = proof = '09'.repeat(32);
+    runeId = '1:3';
+    await instance.sync(endpoint, true);
+    assert.equal((await scan(cold))[0].id, runeId);
+    assert.equal((await scan([]))[0].id, runeId);
+    runes = {};
+    assert.deepEqual(await scan([]), []);
+  } finally {
+    status.block_hash = originalHash;
+    instance.free();
+    globalThis.fetch = chain;
+  }
+}
+console.log('PASS rune identity reuse, fresh holdings, provider changes, reorg and recovery');
 
 // A single fan-out payment exceeds the old wallet-wide 16,384-output cap.
 // Two wallet outputs are far apart. A second ordinary payment must still
