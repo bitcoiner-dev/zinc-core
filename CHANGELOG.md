@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.5] - 2026-12-21
+
+### Fixed
+- Native and WASM Esplora sync now reject inconsistent script summaries and
+  unspent outputs before replacing wallet balances or retiring inscriptions.
+  A new tip alone cannot erase confirmed history while its funding block
+  remains on the chain.
+- Wallet sync rechecks script totals after a tip change and when a previously
+  held outpoint disappears. These reads share a 200 ms delay per affected
+  wallet role. Unchanged refreshes at the same tip need no extra requests.
+  Split-phase hosts should use `prepare_esplora_requests` to include prior
+  outpoints in the consistency checks.
+
 ## [0.16.4] - 2026-12-21
 
 ### Fixed

@@ -86,7 +86,8 @@ function reply(path) {
         path === scriptPath
           ? { ...empty, funded_txo_count: 1, funded_txo_sum: 50000, tx_count: 1 }
           : empty,
-      mempool_stats: empty,
+      mempool_stats: path === scriptPath && !present
+        ? { ...empty, tx_count: 1, spent_txo_count: 1, spent_txo_sum: 50000 } : empty,
     };
   if (path === '/tx/' + txid) {
     counts.tx++;
@@ -165,6 +166,63 @@ for (const batch of [true, false]) {
   }
 }
 console.log('PASS funding reuse, fresh outspends, removal and stale cache rejection');
+
+// A stable tip alone cannot rule out a partially indexed block.
+for (const batch of [true, false]) {
+  const w = open();
+  const normalFetch = globalThis.fetch;
+  counts = { tips: 0, utxo: 0, tx: 0, spend: 0 };
+  try {
+    let summaries = 0;
+    let fault = 'gap';
+    globalThis.fetch = async req => {
+      const path = new URL(req.url).pathname;
+      let data;
+      if (fault === 'new-block') {
+        const next = '08'.repeat(32);
+        if (path === '/blocks/tip/hash') data = next;
+        if (path === '/blocks') {
+          const [first] = reply(path);
+          data = [{ ...first, height: 2, id: next, previousblockhash: first.id }, first];
+        }
+      }
+      if (path === scriptPath) {
+        assert.equal(req.cache, 'no-store');
+        summaries++;
+        if (fault === 'no-history' || fault === 'new-block' || (fault === 'gap' && summaries === 1)) {
+          data = { chain_stats: empty, mempool_stats: empty };
+        }
+      }
+      if (path === scriptPath + '/utxo' && fault) {
+        const row = { txid, vout: 0, value: 50000, status };
+        data = fault === 'duplicate' ? [row, row] :
+          fault === 'conflict' ? [row, { ...row, status: { confirmed: false } }] : [];
+      }
+      if (!data) return normalFetch(req);
+      const response = new Response(typeof data === 'string' ? data : JSON.stringify(data));
+      Object.defineProperty(response, 'url', { value: req.url });
+      return response;
+    };
+    await assert.rejects(w.sync(endpoint, batch));
+    assert.equal(summaries, 2);
+    fault = null;
+    await w.sync(endpoint, batch);
+    assert.equal(w.loadInscriptions(cached), 1);
+    for (fault of ['empty', 'no-history', 'new-block', 'duplicate', 'conflict']) {
+      await assert.rejects(w.sync(endpoint, batch));
+      assert.equal(Number(w.get_balance().total.confirmed), 50000);
+      assert.equal(w.get_inscriptions().length, 1);
+      assert.equal(w.getUtxos().length, 1);
+    }
+    fault = null;
+    await w.sync(endpoint, batch);
+    assert.equal(Number(w.get_balance().total.confirmed), 50000);
+  } finally {
+    globalThis.fetch = normalFetch;
+    w.free();
+  }
+}
+console.log('PASS inconsistent indexer views cannot replace wallet state');
 
 // More batches than the concurrency limit. A malformed last response must
 // not publish the first four batches, and a subsequent read must recover.
@@ -365,7 +423,9 @@ for (const batch of [true, false]) {
         const path = url.pathname;
         let body;
         let code = 200;
-        if (path === scriptPath + '/utxo') {
+        if (path === scriptPath) {
+          body = { chain_stats: { ...empty, funded_txo_count: 3, funded_txo_sum: 150000, tx_count: 2 }, mempool_stats: empty };
+        } else if (path === scriptPath + '/utxo') {
           body = [tx, wide, wide].map((t, i) => ({
             txid: t.txid, vout: i === 2 ? 16384 : 0, value: 50000, status,
           }));

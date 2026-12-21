@@ -7,6 +7,8 @@
 mod tests;
 
 #[cfg(feature = "network")]
+mod consistency;
+#[cfg(feature = "network")]
 mod reuse;
 #[cfg(feature = "network")]
 pub use reuse::{EsploraRequest, EsploraSyncRequest};
@@ -386,6 +388,22 @@ struct ScriptRead {
 }
 
 #[cfg(feature = "network")]
+fn has_activity(stats: esplora_client::ScriptHashStats) -> Result<bool, CurrentStateError> {
+    let mut active = false;
+    for summary in [stats.chain_stats, stats.mempool_stats] {
+        let has_outputs = summary.funded_txo_count != 0
+            || summary.funded_txo_sum != 0
+            || summary.spent_txo_count != 0
+            || summary.spent_txo_sum != 0;
+        if summary.tx_count == 0 && has_outputs {
+            return Err(CurrentStateError::Invalid("inconsistent script statistics"));
+        }
+        active |= summary.tx_count != 0;
+    }
+    Ok(active)
+}
+
+#[cfg(feature = "network")]
 async fn read_script(
     client: &esplora_client::AsyncClient<SyncSleeper>,
     script: ScriptBuf,
@@ -399,18 +417,7 @@ async fn read_script(
         true
     } else {
         let stats = client.get_scripthash_stats_fresh(&script).await?;
-        let mut active = false;
-        for summary in [stats.chain_stats, stats.mempool_stats] {
-            let has_outputs = summary.funded_txo_count != 0
-                || summary.funded_txo_sum != 0
-                || summary.spent_txo_count != 0
-                || summary.spent_txo_sum != 0;
-            if summary.tx_count == 0 && has_outputs {
-                return Err(CurrentStateError::Invalid("inconsistent script statistics"));
-            }
-            active |= summary.tx_count != 0;
-        }
-        active
+        has_activity(stats)?
     };
     let outputs = if active {
         client.get_scripthash_utxos(&script).await?
@@ -558,7 +565,11 @@ pub async fn fetch_esplora_with_policy(
     if stop_gap == 0 || parallel_requests == 0 {
         return Err(CurrentStateError::Invalid("zero scan bound"));
     }
-    let EsploraRequest { request, bodies } = request.into();
+    let EsploraRequest {
+        request,
+        bodies,
+        previous,
+    } = request.into();
     let parallel_requests = parallel_requests.min(8);
     let initial_timing =
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::InitialTip);
@@ -629,6 +640,12 @@ pub async fn fetch_esplora_with_policy(
             .await?;
         }
     }
+    let changed_tip = chain_tip
+        .as_ref()
+        .is_some_and(|tip| tip.block_id().hash != initial_tip);
+    let lost_history = previous
+        .verify(client, &reads, changed_tip, parallel_requests)
+        .await?;
     coverage_timing.finish();
     let mut outputs = BTreeMap::new();
     let mut funding_statuses = HashMap::new();
@@ -702,6 +719,7 @@ pub async fn fetch_esplora_with_policy(
     funding_timing.finish();
     let validation_timing =
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::Validation);
+    lost_history.check(response.chain_update.as_ref())?;
     // Require the final graph to reflect every fresh UTXO observation.
     for (id, status) in &funding_statuses {
         let matches = match (status.block_height, status.block_hash, status.block_time) {

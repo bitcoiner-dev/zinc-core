@@ -136,6 +136,10 @@ enum Case {
     Pending,
     TipMoved,
     Gone,
+    FalseEmpty,
+    LostHistory,
+    Duplicate,
+    Conflict,
 }
 
 async fn check_read(case: Case, batch: bool) {
@@ -159,8 +163,16 @@ async fn check_read(case: Case, batch: bool) {
         _ => json!({"confirmed":true,"block_height":200,"block_time":1000,
             "block_hash": if case==Case::Reorg {"09".repeat(32)} else {"07".repeat(32)}}),
     };
-    let utxos = if case == Case::Gone {
+    let utxos = if matches!(case, Case::Gone | Case::FalseEmpty | Case::LostHistory) {
         json!([])
+    } else if matches!(case, Case::Duplicate | Case::Conflict) {
+        let second = if case == Case::Duplicate {
+            status.clone()
+        } else {
+            json!({"confirmed":false})
+        };
+        json!([{"txid":id,"vout":0,"value":50000,"status":status},
+               {"txid":id,"vout":0,"value":50000,"status":second}])
     } else {
         json!([{"txid":id,"vout":0,"value":if case==Case::ChangedValue {50_001}else{50_000},"status":status}])
     };
@@ -207,6 +219,31 @@ async fn check_read(case: Case, batch: bool) {
             .create_async()
             .await,
     ];
+    if matches!(case, Case::Gone | Case::FalseEmpty | Case::LostHistory) {
+        let zero = json!({"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,
+            "spent_txo_count":0,"spent_txo_sum":0});
+        let chain = if case == Case::LostHistory {
+            zero.clone()
+        } else {
+            json!({"tx_count":1,"funded_txo_count":1,"funded_txo_sum":50000,
+            "spent_txo_count":0,"spent_txo_sum":0})
+        };
+        let pool = if case == Case::Gone {
+            json!({"tx_count":1,"funded_txo_count":0,"funded_txo_sum":0,
+            "spent_txo_count":1,"spent_txo_sum":50000})
+        } else {
+            zero
+        };
+        mocks.push(
+            server
+                .mock("GET", path.trim_end_matches("/utxo"))
+                .match_header("cache-control", "no-cache, no-store")
+                .with_body(json!({"chain_stats":chain,"mempool_stats":pool}).to_string())
+                .expect(1)
+                .create_async()
+                .await,
+        );
+    }
     if case == Case::TipMoved {
         mocks.push(
             server
@@ -285,6 +322,18 @@ async fn check_read(case: Case, batch: bool) {
             }
         }
         Case::Gone => assert!(result.unwrap().outputs.is_empty()),
+        Case::FalseEmpty | Case::LostHistory | Case::Duplicate | Case::Conflict => {
+            let expected = match case {
+                Case::FalseEmpty => "script statistics disagree with outputs",
+                Case::LostHistory => "script activity changed during read",
+                Case::Duplicate => "duplicate outpoint",
+                _ => "conflicting funding status",
+            };
+            assert!(
+                matches!(result, Err(crate::current_state::CurrentStateError::Invalid(msg)) if msg == expected),
+                "{case:?}"
+            );
+        }
         _ => assert!(result.is_err(), "{case:?} must fail closed"),
     }
     assert_eq!(original_generation, w.chain_state_generation());
@@ -312,6 +361,10 @@ async fn fresh_evidence_is_required_with_and_without_outspend_batching() {
             Case::Pending,
             Case::TipMoved,
             Case::Gone,
+            Case::FalseEmpty,
+            Case::LostHistory,
+            Case::Duplicate,
+            Case::Conflict,
         ] {
             check_read(case, batch).await;
         }
@@ -479,4 +532,151 @@ fn every_prevout_is_required_and_sibling_outputs_share_one_body() {
                 .sum::<u64>(),
         50_000
     );
+}
+
+#[tokio::test]
+async fn new_tip_cannot_truncate_the_gap_on_a_transient_zero_summary() {
+    let (w, tx) = funded();
+    let script = tx.output[0].script_pubkey.clone();
+    let path = format!("/scripthash/{}", sha256::Hash::hash(script.as_bytes()));
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    let _guard = crate::backend_pacing::test_scope::isolate(&server.url());
+    let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
+    let tip = server
+        .mock("GET", "/blocks/tip/hash")
+        .with_body("08".repeat(32))
+        .expect(1)
+        .create_async()
+        .await;
+    let zero = json!({"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,
+        "spent_txo_count":0,"spent_txo_sum":0});
+    let mut replies = vec![];
+    for active in [false, true] {
+        let chain = if active {
+            json!({"tx_count":2,"funded_txo_count":1,"funded_txo_sum":50000,
+                "spent_txo_count":1,"spent_txo_sum":50000})
+        } else {
+            zero.clone()
+        };
+        replies.push(
+            server
+                .mock("GET", path.as_str())
+                .match_header("cache-control", "no-cache, no-store")
+                .with_body(json!({"chain_stats":chain,"mempool_stats":zero}).to_string())
+                .expect(1)
+                .create_async()
+                .await,
+        );
+    }
+    let scan = bdk_chain::spk_client::FullScanRequest::builder_at(2000)
+        .chain_tip(w.vault_wallet.latest_checkpoint())
+        .spks_for_keychain(bdk_wallet::KeychainKind::External, [(0, script)])
+        .build();
+    let result = fetch_esplora_with_policy(
+        &client,
+        SyncRequestType::Full(scan),
+        &Default::default(),
+        1,
+        1,
+        false,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(crate::current_state::CurrentStateError::Invalid(
+            "script activity changed during read"
+        ))
+    ));
+    tip.assert_async().await;
+    for reply in replies {
+        reply.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn only_a_displaced_anchor_can_erase_confirmed_history_on_a_new_tip() {
+    for reorg in [false, true] {
+        let (w, tx) = funded();
+        let script = tx.output[0].script_pubkey.clone();
+        let mut prepared = w.prepare_esplora_requests(true);
+        let scan = bdk_chain::spk_client::FullScanRequest::builder_at(2000)
+            .chain_tip(w.vault_wallet.latest_checkpoint())
+            .spks_for_keychain(bdk_wallet::KeychainKind::External, [(0, script.clone())])
+            .build();
+        prepared.taproot.request = SyncRequestType::Full(scan);
+        let path = format!("/scripthash/{}", sha256::Hash::hash(script.as_bytes()));
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let _guard = crate::backend_pacing::test_scope::isolate(&server.url());
+        let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
+        let zero = json!({"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,
+            "spent_txo_count":0,"spent_txo_sum":0});
+        let block = |height, id| {
+            json!({"height":height,"id":id,"version":1,"timestamp":1000,
+            "tx_count":1,"size":10,"weight":40,"merkle_root":"00".repeat(32),
+            "mediantime":990,"nonce":0,"bits":0,"difficulty":1.0})
+        };
+        let tip = "08".repeat(32);
+        let prev = if reorg {
+            "09".repeat(32)
+        } else {
+            "07".repeat(32)
+        };
+        let genesis =
+            bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
+        let mut mocks = Vec::new();
+        for (route, body, count) in [
+            (
+                "/blocks/tip/hash".to_owned(),
+                tip.clone(),
+                if reorg { 2 } else { 1 },
+            ),
+            (
+                "/blocks".to_owned(),
+                json!([block(201, tip), block(200, prev)]).to_string(),
+                1,
+            ),
+            (
+                "/block-height/0".to_owned(),
+                genesis.to_string(),
+                usize::from(reorg),
+            ),
+            (format!("{path}/utxo"), "[]".to_owned(), 1),
+            (
+                path,
+                json!({"chain_stats":zero,"mempool_stats":zero}).to_string(),
+                1,
+            ),
+        ] {
+            mocks.push(
+                server
+                    .mock("GET", route.as_str())
+                    .with_body(body)
+                    .expect(count)
+                    .create_async()
+                    .await,
+            );
+        }
+        let result = fetch_esplora_with_policy(
+            &client,
+            prepared.taproot,
+            &prepared.active_scripts,
+            1,
+            1,
+            true,
+        )
+        .await;
+        if reorg {
+            assert!(result.unwrap().outputs.is_empty());
+        } else {
+            assert!(matches!(
+                result,
+                Err(crate::current_state::CurrentStateError::Invalid(
+                    "confirmed script history disappeared"
+                ))
+            ));
+        }
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
 }

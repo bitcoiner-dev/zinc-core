@@ -19,6 +19,7 @@ pub struct EsploraSyncRequest {
 pub struct EsploraRequest {
     pub(super) request: SyncRequestType,
     pub(super) bodies: Bodies,
+    pub(super) previous: super::consistency::Previous,
 }
 
 impl From<SyncRequestType> for EsploraRequest {
@@ -26,6 +27,7 @@ impl From<SyncRequestType> for EsploraRequest {
         Self {
             request,
             bodies: Bodies::new(),
+            previous: Default::default(),
         }
     }
 }
@@ -42,7 +44,16 @@ impl ZincWallet {
                 (SyncRequestType::Incremental(_), Some(state)) => capture(self, role, state),
                 _ => Bodies::new(),
             };
-            EsploraRequest { request, bodies }
+            let previous = self
+                .current_state
+                .as_ref()
+                .map(|state| super::consistency::Previous::capture(role, state))
+                .unwrap_or_default();
+            EsploraRequest {
+                request,
+                bodies,
+                previous,
+            }
         };
         EsploraSyncRequest {
             taproot: prepare(&self.vault_wallet, requests.taproot),
