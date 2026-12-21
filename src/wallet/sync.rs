@@ -187,12 +187,29 @@ impl ZincWallet {
             full && !force_full && self.primary_address_scope && self.fixed_index().is_none();
 
         let build = |w: &Wallet| -> SyncRequestType {
-            if primary_only {
+            if let Some(index) = &self.watch_index {
+                let script = index
+                    .all_spks()
+                    .values()
+                    .next()
+                    .expect("single watch script")
+                    .clone();
+                if full {
+                    SyncRequestType::Full(
+                        FullScanRequest::builder_at(now)
+                            .chain_tip(w.latest_checkpoint())
+                            .spks_for_keychain(KeychainKind::External, [(0, script)])
+                            .build(),
+                    )
+                } else {
+                    SyncRequestType::Incremental(self.flexible_sync_request(w, now))
+                }
+            } else if primary_only {
                 SyncRequestType::Full(Self::primary_scope_full_scan_request(w, now))
             } else if full {
                 SyncRequestType::Full(Self::flexible_full_scan_request(w, policy, now))
             } else {
-                SyncRequestType::Incremental(Self::flexible_sync_request(w, now))
+                SyncRequestType::Incremental(self.flexible_sync_request(w, now))
             }
         };
 
@@ -261,14 +278,17 @@ impl ZincWallet {
         // owned output actually changes. Esplora may return a valid but identical
         // update on every poll; treating that as a new generation needlessly retires
         // verified Ordinals state and every transaction prepared from it.
-        let construction_state = |wallet: &Wallet| {
+        let construction_state = |owner: &Self, wallet: &Wallet| {
             let tip = wallet.latest_checkpoint().block_id();
-            let mut outputs: Vec<_> = wallet.list_unspent().collect();
+            let mut outputs: Vec<_> = owner.role_unspent(wallet).collect();
             outputs.sort_by_key(|output| output.outpoint);
             (tip, outputs)
         };
-        let vault_before = construction_state(&self.vault_wallet);
-        let payment_before = self.payment_wallet.as_ref().map(&construction_state);
+        let vault_before = construction_state(self, &self.vault_wallet);
+        let payment_before = self
+            .payment_wallet
+            .as_ref()
+            .map(|w| construction_state(self, w));
         let balance_before = self.get_raw_balance();
         let history_before = self.get_transaction_page(20, None).ok();
 
@@ -285,7 +305,11 @@ impl ZincWallet {
             }
             Ok(())
         };
-        preflight(&self.vault_wallet, &vault_update)?;
+        if self.watch_index.is_some() {
+            self.check_watch_spends(&vault_update)?;
+        } else {
+            preflight(&self.vault_wallet, &vault_update)?;
+        }
         if let (Some(wallet), Some(update)) = (&self.payment_wallet, &payment_update) {
             preflight(wallet, update)?;
         }
@@ -304,6 +328,7 @@ impl ZincWallet {
             }
         };
 
+        self.rebuild_watch_index();
         for event in vault_events {
             all_events.push(format!("taproot:{event:?}"));
         }
@@ -329,8 +354,11 @@ impl ZincWallet {
             (None, _) => {}
         }
 
-        let vault_after = construction_state(&self.vault_wallet);
-        let payment_after = self.payment_wallet.as_ref().map(construction_state);
+        let vault_after = construction_state(self, &self.vault_wallet);
+        let payment_after = self
+            .payment_wallet
+            .as_ref()
+            .map(|w| construction_state(self, w));
         let balance_after = self.get_raw_balance();
         let history_after = self.get_transaction_page(20, None).ok();
         let vault_confirmation_view_changed = vault_before.0 != vault_after.0
@@ -398,6 +426,7 @@ impl ZincWallet {
                 .create_wallet_no_persist()
                 .map_err(|e| format!("Failed to reset taproot wallet: {e}"))?
         };
+        self.rebuild_watch_index();
         self.loaded_vault_changeset = bdk_wallet::ChangeSet::default();
 
         // 2. Reset Payment Wallet (if exists)
@@ -1042,6 +1071,12 @@ impl ZincWallet {
 
     /// Return recently revealed addresses for the given keychain.
     pub fn get_revealed_addresses(&self, keychain: KeychainKind) -> Vec<String> {
+        if self.watch_index.is_some() {
+            return (keychain == KeychainKind::External)
+                .then(|| self.peek_taproot_address(0).to_string())
+                .into_iter()
+                .collect();
+        }
         let wallet = match keychain {
             KeychainKind::External | KeychainKind::Internal => &self.vault_wallet,
         };
@@ -1088,13 +1123,13 @@ impl ZincWallet {
     /// Build an incremental sync request over the wallet's already-revealed spks. Much cheaper than a
     /// full scan (it doesn't walk the gap), so it's the default for routine syncs. Uses the explicit
     /// `start_time` variant to avoid the std-time panic on wasm32-unknown-unknown.
-    fn flexible_sync_request(wallet: &Wallet, now: u64) -> SyncRequest<(KeychainKind, u32)> {
+    fn flexible_sync_request(&self, wallet: &Wallet, now: u64) -> SyncRequest<(KeychainKind, u32)> {
         // BDK remains the owner of pending/confirmed state. Reconcile only
         // locally known pending and shallow-confirmed transactions, not every
         // historical payment. Deeper records remain in BDK for reorg recovery.
         let height = wallet.latest_checkpoint().height();
-        let monitored = wallet
-            .transactions()
+        let monitored = self
+            .role_transactions(wallet)
             .filter_map(|tx| {
                 let track = match tx.chain_position {
                     bdk_chain::ChainPosition::Unconfirmed { .. } => true,
@@ -1105,6 +1140,13 @@ impl ZincWallet {
                 track.then_some(tx.tx_node.txid)
             })
             .collect::<Vec<_>>();
+        if let Some(index) = &self.watch_index {
+            return SyncRequest::builder_at(now)
+                .chain_tip(wallet.latest_checkpoint())
+                .spks_with_indexes(index.all_spks().clone())
+                .txids(monitored)
+                .build();
+        }
         wallet
             .start_sync_with_revealed_spks_at(now)
             .txids(monitored)

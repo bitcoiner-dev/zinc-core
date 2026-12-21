@@ -1979,3 +1979,6 @@ async fn funding_capacity_fallback_never_hides_invalid_transaction_evidence() {
 
 #[path = "reuse.rs"]
 mod reuse;
+
+#[path = "taproot_watch.rs"]
+mod taproot_watch;

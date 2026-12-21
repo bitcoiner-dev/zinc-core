@@ -298,17 +298,29 @@ impl WalletBuilder {
     }
 
     /// Build the `ZincWallet` instance.
-    pub fn build(self) -> Result<ZincWallet, String> {
+    pub fn build(mut self) -> Result<ZincWallet, String> {
         let kind = self
             .kind
             .ok_or_else(|| "Wallet identity must be set".to_string())?;
 
         let mut scheme = self.scheme;
-        if matches!(kind, WalletKind::WatchAddress(_)) {
+        if let WalletKind::WatchAddress(address) = &kind {
             if scheme == AddressScheme::Dual {
                 return Err("Address watch profiles support unified scheme only".to_string());
             }
             scheme = AddressScheme::Unified;
+            // Legacy snapshots observed the descriptor's re-tweaked script.
+            // Drop the entire graph and its tip, not just the display cache.
+            let expected = super::watch::identity(self.network, address);
+            self.persistence = self.persistence.filter(|p| {
+                p.payment.is_none()
+                    && p.taproot.as_ref().is_some_and(|cs| {
+                        cs.network == Some(self.network) && cs.change_descriptor.is_none()
+                    })
+                    && p.current_state
+                        .as_ref()
+                        .is_some_and(|s| s.matches_watch(&expected, &address.script_pubkey()))
+            });
         }
 
         let derivation_account = match self.derivation_mode {
@@ -439,6 +451,7 @@ impl WalletBuilder {
             };
 
         let mut wallet = ZincWallet {
+            watch_index: matches!(kind, WalletKind::WatchAddress(_)).then(Box::default),
             #[cfg(feature = "network")]
             activity_pager: None,
             activity_serial: 0,
@@ -488,6 +501,7 @@ impl WalletBuilder {
             account_generation: 0,
             force_next_full: false,
         };
+        wallet.rebuild_watch_index();
         wallet.ensure_primary_spks_revealed();
         wallet.restore_current_state(self.persistence.and_then(|p| p.current_state));
         Ok(wallet)
@@ -607,6 +621,7 @@ impl WalletBuilder {
         };
 
         let mut wallet = ZincWallet {
+            watch_index: None,
             #[cfg(feature = "network")]
             activity_pager: None,
             activity_serial: 0,

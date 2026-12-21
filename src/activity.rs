@@ -67,14 +67,18 @@ impl ZincWallet {
         }
         self.activity_serial = self.activity_serial.wrapping_add(1);
         self.activity_pages.clear();
-        let scripts: BTreeSet<_> = std::iter::once(&self.vault_wallet)
-            .chain(self.payment_wallet.iter())
-            .flat_map(|w| {
-                w.spk_index()
-                    .revealed_spks(..)
-                    .map(|(_, script)| script.clone())
-            })
-            .collect();
+        let scripts: BTreeSet<_> = if let Some(index) = &self.watch_index {
+            index.all_spks().values().cloned().collect()
+        } else {
+            std::iter::once(&self.vault_wallet)
+                .chain(self.payment_wallet.iter())
+                .flat_map(|w| {
+                    w.spk_index()
+                        .revealed_spks(..)
+                        .map(|(_, script)| script.clone())
+                })
+                .collect()
+        };
         Ok(ActivityPager {
             request_cursor: String::new(),
             cached_page: None,

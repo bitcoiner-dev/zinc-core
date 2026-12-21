@@ -238,7 +238,7 @@ impl ZincWallet {
         }
         let mut outputs = BTreeMap::new();
         for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.iter()) {
-            if wallet.transactions().any(|tx| {
+            if self.role_transactions(wallet).any(|tx| {
                 matches!(
                     tx.chain_position,
                     bdk_chain::ChainPosition::Unconfirmed { .. }

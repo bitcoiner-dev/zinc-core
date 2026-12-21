@@ -490,3 +490,16 @@ async fn oversized_pending_or_confirmed_pages_are_rejected() {
         assert!(!wallet.ordinals_verified());
     }
 }
+
+#[test]
+fn watch_activity_uses_only_the_imported_script() {
+    let address = wallet().peek_taproot_address(0);
+    let mut w = WalletBuilder::from_watch_only(Network::Regtest)
+        .with_watch_address(&address.to_string())
+        .unwrap()
+        .build()
+        .unwrap();
+    let pager = w.prepare_activity_page("http://127.0.0.1", None).unwrap();
+    assert_eq!(pager.sources.len(), 1);
+    assert_eq!(pager.sources[0].script, address.script_pubkey());
+}

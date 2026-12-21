@@ -38,6 +38,14 @@ pub struct CurrentStateSnapshot {
 }
 
 impl CurrentStateSnapshot {
+    pub(crate) fn matches_watch(&self, identity: &str, script: &bitcoin::Script) -> bool {
+        self.identity == identity
+            && self
+                .outputs
+                .values()
+                .all(|output| output.script_pubkey.as_script() == script)
+            && self.active_scripts.iter().all(|spk| spk == script)
+    }
     #[cfg_attr(not(feature = "network"), allow(dead_code))]
     pub(crate) fn outputs(&self) -> &BTreeMap<OutPoint, TxOut> {
         &self.outputs
@@ -50,6 +58,12 @@ impl CurrentStateSnapshot {
 impl ZincWallet {
     #[doc(hidden)]
     pub fn current_state_identity(&self) -> String {
+        if self.watch_index.is_some() {
+            return crate::wallet::watch::identity(
+                self.vault_wallet.network(),
+                self.watched_address().expect("watch profile"),
+            );
+        }
         let describe = |wallet: &bdk_wallet::Wallet| {
             format!(
                 "{}:{}:{}",
@@ -122,7 +136,7 @@ impl ZincWallet {
         &'a self,
         wallet: &'a bdk_wallet::Wallet,
     ) -> impl Iterator<Item = bdk_wallet::LocalOutput> + 'a {
-        wallet.list_unspent().filter(|u| {
+        self.role_unspent(wallet).filter(|u| {
             self.current_state
                 .as_ref()
                 .is_none_or(|s| s.outputs.get(&u.outpoint) == Some(&u.txout))
@@ -134,8 +148,7 @@ impl ZincWallet {
             wallet.local_chain(),
             wallet.latest_checkpoint().block_id(),
             bdk_chain::CanonicalizationParams::default(),
-            wallet
-                .spk_index()
+            self.role_index(wallet)
                 .outpoints()
                 .iter()
                 .copied()
@@ -154,8 +167,7 @@ impl ZincWallet {
         if let Some(snapshot) = &self.current_state {
             for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.iter()) {
                 result.extend(
-                    wallet
-                        .list_unspent()
+                    self.role_unspent(wallet)
                         .filter(|u| snapshot.outputs.get(&u.outpoint) != Some(&u.txout))
                         .map(|u| u.outpoint),
                 );
@@ -263,7 +275,7 @@ impl ZincWallet {
         // partly verified spendable balance or keeping old Ord authority alive.
         let canonical: BTreeMap<_, _> = std::iter::once(&self.vault_wallet)
             .chain(self.payment_wallet.iter())
-            .flat_map(bdk_wallet::Wallet::list_unspent)
+            .flat_map(|w| self.role_unspent(w))
             .map(|u| (u.outpoint, u.txout))
             .collect();
         let valid = self

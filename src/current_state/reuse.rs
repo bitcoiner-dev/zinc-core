@@ -42,7 +42,7 @@ impl ZincWallet {
         let requests = self.prepare_requests(force_full);
         let prepare = |role: &bdk_wallet::Wallet, request: SyncRequestType| {
             let bodies = match (&request, self.current_state.as_ref()) {
-                (SyncRequestType::Incremental(_), Some(state)) => capture(role, state),
+                (SyncRequestType::Incremental(_), Some(state)) => capture(self, role, state),
                 _ => Bodies::new(),
             };
             EsploraRequest { request, bodies }
@@ -70,7 +70,7 @@ pub(super) struct KnownBody {
 // Cap preparation independently of the fetched snapshot. Keep only Arc handles
 // to full transactions. Bound the prevout copies made under the wallet lock as
 // well as the decoded witness vectors constructed later outside that lock.
-fn capture(role: &bdk_wallet::Wallet, state: &CurrentStateSnapshot) -> Bodies {
+fn capture(owner: &ZincWallet, role: &bdk_wallet::Wallet, state: &CurrentStateSnapshot) -> Bodies {
     let limits = FundingSnapshotLimits::DEFAULT;
     let mut bodies = Bodies::new();
     if state.outputs.len() > limits.outputs {
@@ -83,7 +83,12 @@ fn capture(role: &bdk_wallet::Wallet, state: &CurrentStateSnapshot) -> Bodies {
         if bodies.len() >= limits.transactions {
             break;
         }
-        if previous == Some(op.txid) || !role.is_mine(output.script_pubkey.clone()) {
+        if previous == Some(op.txid)
+            || owner
+                .role_index(role)
+                .index_of_spk(output.script_pubkey.clone())
+                .is_none()
+        {
             continue;
         }
         previous = Some(op.txid);

@@ -288,7 +288,7 @@ impl ZincWallet {
         scan_depth: u32,
         out: &mut Vec<DappAddressCandidate>,
     ) {
-        let scan_depth = if self.fixed_index().is_some() {
+        let scan_depth = if self.watch_index.is_some() || self.fixed_index().is_some() {
             1
         } else {
             scan_depth
@@ -306,10 +306,14 @@ impl ZincWallet {
         let account = self.active_derivation_account();
 
         for (keychain, absolute_index) in indexed_keychains {
-            let address = wallet
-                .peek_address(keychain, absolute_index)
-                .address
-                .to_string();
+            let address = if self.watch_index.is_some() {
+                self.peek_taproot_address(0).to_string()
+            } else {
+                wallet
+                    .peek_address(keychain, absolute_index)
+                    .address
+                    .to_string()
+            };
             let chain = match keychain {
                 KeychainKind::External => 0,
                 KeychainKind::Internal => 1,
@@ -464,6 +468,15 @@ impl ZincWallet {
             _ => return None,
         };
         let script = address.script_pubkey();
+        if let Some(index) = &self.watch_index {
+            return index
+                .index_of_spk(script)
+                .map(|&(keychain, absolute_index)| OwnedAddressMatch {
+                    purpose,
+                    keychain,
+                    absolute_index,
+                });
+        }
         if let Some((keychain, absolute_index)) = wallet.derivation_of_spk(script.clone()) {
             return Some(OwnedAddressMatch {
                 purpose,
@@ -485,7 +498,7 @@ impl ZincWallet {
         purpose: u32,
         scan_depth: u32,
     ) -> Option<OwnedAddressMatch> {
-        let scan_depth = if self.fixed_index().is_some() {
+        let scan_depth = if self.watch_index.is_some() || self.fixed_index().is_some() {
             1
         } else {
             scan_depth
@@ -555,7 +568,7 @@ impl ZincWallet {
     }
 
     fn reveal_address_match(&mut self, address_match: OwnedAddressMatch) -> Result<(), String> {
-        let absolute_index = if self.fixed_index().is_some() {
+        let absolute_index = if self.watch_index.is_some() || self.fixed_index().is_some() {
             0
         } else {
             address_match.absolute_index
@@ -589,12 +602,9 @@ impl ZincWallet {
                 bdk_chain::ChainPosition::Unconfirmed { .. } => (false, 0),
             };
 
-            let address = Some(
-                wallet
-                    .peek_address(u.keychain, u.derivation_index)
-                    .address
-                    .to_string(),
-            );
+            let address = Address::from_script(&u.txout.script_pubkey, wallet.network())
+                .ok()
+                .map(|a| a.to_string());
 
             let is_inscribed = self.inscribed_utxos.contains(&u.outpoint);
             let mut inscription_ids = Vec::new();

@@ -99,10 +99,10 @@ impl ZincWallet {
         let tip = self.chain_tip_height();
         for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.iter()) {
             for unspent in self.current_unspent(wallet) {
-                let address = wallet
-                    .peek_address(unspent.keychain, unspent.derivation_index)
-                    .address
-                    .to_string();
+                let address =
+                    bitcoin::Address::from_script(&unspent.txout.script_pubkey, wallet.network())
+                        .map_err(|_| DappUtxoError::Unavailable)?
+                        .to_string();
                 if !addresses.contains(&address) {
                     continue;
                 }

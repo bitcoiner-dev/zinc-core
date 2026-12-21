@@ -128,8 +128,9 @@ impl WalletKind {
                 payment_external.as_ref().map(|e| e.replace("/0/*", "/1/*")),
             )),
             Self::WatchAddress(address) => {
-                let descriptor = taproot_watch_descriptor(address)
-                    .expect("watch-address identity must hold a validated taproot address");
+                // Only a stable key for BDK's descriptor-backed graph storage.
+                // The watch index owns the already-tweaked script (wallet/watch.rs).
+                let descriptor = taproot_watch_descriptor(address)?;
                 Ok((descriptor.clone(), descriptor, None, None))
             }
         }

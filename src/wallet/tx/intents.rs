@@ -480,6 +480,9 @@ impl ZincWallet {
     }
 
     pub(crate) fn owns_output_script(&self, script: &bitcoin::ScriptBuf) -> bool {
+        if let Some(index) = &self.watch_index {
+            return index.index_of_spk(script.clone()).is_some();
+        }
         self.vault_wallet.is_mine(script.clone())
             || self
                 .payment_wallet

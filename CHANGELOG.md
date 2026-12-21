@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Single-address Taproot watches now sync the imported output script on
+  native and WASM. Older watch snapshots are discarded on open so the next
+  sync can rebuild balances, transaction history and Ord ownership.
+
 ### Changed
 - Native and WASM incremental Esplora syncs can reuse confirmed funding
   transactions from BDK after checking fresh confirmation and spend data.

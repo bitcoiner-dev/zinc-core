@@ -188,13 +188,13 @@ impl ZincWallet {
 
         let decoded_cursor = cursor.map(decode_cursor).transpose()?;
         let candidate_limit = limit.saturating_add(1);
-        let mut candidates = Self::select_wallet_candidates(
+        let mut candidates = self.select_wallet_candidates(
             &self.vault_wallet,
             decoded_cursor.as_ref(),
             candidate_limit,
         );
         if let Some(payment_wallet) = &self.payment_wallet {
-            candidates.extend(Self::select_wallet_candidates(
+            candidates.extend(self.select_wallet_candidates(
                 payment_wallet,
                 decoded_cursor.as_ref(),
                 candidate_limit,
@@ -224,14 +224,14 @@ impl ZincWallet {
             .collect();
         let inscription_index = self.build_inscription_index();
         let mut combined: HashMap<String, TxItem> = HashMap::with_capacity(selected_txids.len());
-        Self::collect_selected_txs_from_wallet(
+        self.collect_selected_txs_from_wallet(
             &self.vault_wallet,
             &selected_txids,
             &inscription_index,
             &mut combined,
         );
         if let Some(payment_wallet) = &self.payment_wallet {
-            Self::collect_selected_txs_from_wallet(
+            self.collect_selected_txs_from_wallet(
                 payment_wallet,
                 &selected_txids,
                 &inscription_index,
@@ -262,12 +262,13 @@ impl ZincWallet {
     }
 
     fn select_wallet_candidates(
+        &self,
         wallet: &bdk_wallet::Wallet,
         cursor: Option<&TransactionCursorV1>,
         candidate_limit: usize,
     ) -> Vec<TxCandidate> {
         let mut selected = Vec::with_capacity(candidate_limit);
-        for tx in wallet.transactions() {
+        for tx in self.role_transactions(wallet) {
             let candidate = TxCandidate {
                 txid: tx.tx_node.txid.to_string(),
                 confirmation_time: confirmation_time(&tx),
@@ -312,18 +313,21 @@ impl ZincWallet {
     }
 
     fn collect_selected_txs_from_wallet(
+        &self,
         wallet: &bdk_wallet::Wallet,
         selected_txids: &HashSet<String>,
         inscription_index: &HashMap<OutPoint, Vec<InscriptionDetails>>,
         combined: &mut HashMap<String, TxItem>,
     ) {
-        for (index, tx) in wallet.transactions().enumerate() {
+        for (index, tx) in self.role_transactions(wallet).enumerate() {
             let txid = tx.tx_node.txid.to_string();
             if !selected_txids.contains(&txid) {
                 continue;
             }
 
-            let (sent, received) = wallet.sent_and_received(&tx.tx_node.tx);
+            let (sent, received) = self
+                .role_index(wallet)
+                .sent_and_received(&tx.tx_node.tx, ..);
             #[allow(clippy::cast_possible_wrap)]
             let amount_sats = received.to_sat() as i64 - sent.to_sat() as i64;
             let fee_sats = wallet

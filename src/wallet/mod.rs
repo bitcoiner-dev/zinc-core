@@ -8,6 +8,7 @@ pub mod builder;
 pub mod companion;
 pub mod sync;
 pub mod tx;
+pub(crate) mod watch;
 
 pub use crate::keys::{Seed64, WalletKind, ZincMnemonic};
 pub use builder::{WalletBuilder, ZincPersistence};
@@ -182,6 +183,7 @@ impl Default for ScanPolicy {
 
 /// Stateful wallet runtime that owns account wallets and safety state.
 pub struct ZincWallet {
+    pub(crate) watch_index: Option<Box<watch::ScriptIndex>>,
     #[cfg(feature = "network")]
     pub(crate) activity_pager: Option<crate::activity::ActivityPager>,
     pub(crate) activity_serial: u64,
@@ -743,6 +745,9 @@ impl ZincWallet {
     #[doc(hidden)]
     #[must_use]
     pub fn discovery_context_key(&self) -> String {
+        if self.watch_index.is_some() {
+            return self.current_state_identity();
+        }
         format!(
             "{}:{:?}:{:?}:{}",
             self.vault_wallet.network(),
@@ -1048,11 +1053,11 @@ impl ZincWallet {
                 .public_descriptor(KeychainKind::External)
                 .clone(),
         );
-        vault_changeset.change_descriptor = Some(
+        vault_changeset.change_descriptor = self.watch_index.is_none().then(|| {
             self.vault_wallet
                 .public_descriptor(KeychainKind::Internal)
-                .clone(),
-        );
+                .clone()
+        });
 
         let genesis_hash = bitcoin::blockdata::constants::genesis_block(network)
             .header

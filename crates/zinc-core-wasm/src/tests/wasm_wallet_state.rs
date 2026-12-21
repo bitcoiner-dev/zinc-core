@@ -293,6 +293,118 @@ mod tests {
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test]
+    fn taproot_watch_tracks_exact_output_across_reopen_and_removal() {
+        use bdk_wallet::{
+            chain::{BlockId, CheckPoint, ConfirmationBlockTime},
+            KeychainKind, Update,
+        };
+        use bitcoin::{hashes::Hash, Amount, BlockHash, OutPoint, Transaction, TxIn, TxOut};
+        use zinc_core::{current_state::CurrentStateUpdate, SyncRequestType};
+        let source = create_wallet();
+        let addr = source.inner.borrow().peek_taproot_address(0);
+        let open = |saved| {
+            ZincWasmWallet::new_watch_address("regtest", &addr.to_string(), saved, Some(0)).unwrap()
+        };
+        let watched = open(None);
+        let script = addr.script_pubkey();
+        let mut scan = match watched.inner.borrow().prepare_requests(false).taproot {
+            SyncRequestType::Full(r) => r,
+            _ => panic!("expected full scan"),
+        };
+        assert_eq!(
+            scan.next_spk(KeychainKind::External),
+            Some((0, script.clone()))
+        );
+        assert!(scan.next_spk(KeychainKind::External).is_none());
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([9; 32]), 1),
+                ..Default::default()
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(42_000),
+                    script_pubkey: script.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(90_000),
+                    script_pubkey: source
+                        .inner
+                        .borrow()
+                        .peek_taproot_address(1)
+                        .script_pubkey(),
+                },
+            ],
+        };
+        let apply = |wallet: &ZincWasmWallet, live: bool| {
+            let genesis = BlockId {
+                height: 0,
+                hash: bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash(),
+            };
+            let block = BlockId {
+                height: 202,
+                hash: BlockHash::from_byte_array([42; 32]),
+            };
+            let mut update = Update {
+                chain: Some(CheckPoint::new(genesis).push(block).unwrap()),
+                ..Default::default()
+            };
+            update.tx_update.txs.push(tx.clone().into());
+            update.tx_update.anchors.insert((
+                ConfirmationBlockTime {
+                    block_id: block,
+                    confirmation_time: 2000,
+                },
+                tx.compute_txid(),
+            ));
+            let outputs = live
+                .then(|| (OutPoint::new(tx.compute_txid(), 0), tx.output[0].clone()))
+                .into_iter()
+                .collect();
+            let read =
+                CurrentStateUpdate::from_complete_read(update, outputs, [script.clone()].into())
+                    .unwrap();
+            wallet
+                .inner
+                .borrow_mut()
+                .apply_current_state(read, None)
+                .unwrap();
+        };
+        apply(&watched, true);
+        let reopened = open(Some(watched.export_changeset().unwrap()));
+        for wallet in [&watched, &reopened] {
+            let balance: serde_json::Value =
+                serde_wasm_bindgen::from_value(wallet.get_balance().unwrap()).unwrap();
+            assert_eq!(balance["total"]["confirmed"], 42_000);
+            let outputs: serde_json::Value =
+                serde_wasm_bindgen::from_value(wallet.get_utxos().unwrap()).unwrap();
+            assert_eq!(outputs.as_array().unwrap().len(), 1);
+            assert_eq!(outputs[0]["address"], addr.to_string());
+            let SyncRequestType::Incremental(mut req) =
+                wallet.inner.borrow().prepare_requests(false).taproot
+            else {
+                panic!("expected incremental sync")
+            };
+            assert_eq!(
+                req.iter_spks_with_expected_txids()
+                    .map(|x| x.spk)
+                    .collect::<Vec<_>>(),
+                [script.clone()]
+            );
+            assert!(wallet.sign_message(&addr.to_string(), "test").is_err());
+        }
+        apply(&reopened, false);
+        let spent = open(Some(reopened.export_changeset().unwrap()));
+        for wallet in [&reopened, &spent] {
+            assert_eq!(wallet.inner.borrow().get_raw_balance().total().to_sat(), 0);
+            assert!(wallet.inner.borrow().list_utxos().is_empty());
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
     fn test_wasm_watch_address_constructor_accepts_matching_network() {
         let watch_address = regtest_taproot_watch_address();
         let wallet = ZincWasmWallet::new_watch_address("regtest", &watch_address, None, Some(0))
