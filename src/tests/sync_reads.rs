@@ -465,24 +465,23 @@ fn display_index_keeps_reinscription_pairs_and_rebuilds_after_removal() {
     let owned = rows.iter().find(|u| u.vout == 0).unwrap();
     assert_eq!(owned.inscription_ids, [a.id.clone(), b.id.clone()]);
     assert_eq!(owned.inscription_offsets, [17, 5]);
-    assert!(rows
-        .iter()
-        .find(|u| u.vout == 1)
-        .unwrap()
-        .inscription_ids
-        .is_empty());
+    assert_eq!(
+        rows.iter().find(|u| u.vout == 1).unwrap().inscription_ids,
+        Vec::<String>::new()
+    );
     let candidates = w.dapp_address_candidates(Some(2));
     assert_eq!(candidates.len(), 2);
     assert_eq!(candidates[0].inscription_ids, [b.id, a.id]);
     assert_eq!(candidates[0].protected_asset_count, 2);
     assert_eq!(candidates[0].clean_confirmed_btc_sats, 900_000);
     assert!(!candidates[0].eligible_payment && !candidates[0].eligible_ordinals);
-    assert!(candidates[1].inscription_ids.is_empty());
+    assert_eq!(candidates[1].inscription_ids, Vec::<String>::new());
     w.apply_current_state(update(&w, &tx, &[1]), None).unwrap();
-    assert!(w.list_utxos()[0].inscription_ids.is_empty());
-    assert!(w.dapp_address_candidates(Some(2))[0]
-        .inscription_ids
-        .is_empty());
+    assert_eq!(w.list_utxos()[0].inscription_ids, Vec::<String>::new());
+    assert_eq!(
+        w.dapp_address_candidates(Some(2))[0].inscription_ids,
+        Vec::<String>::new()
+    );
 }
 
 #[test]

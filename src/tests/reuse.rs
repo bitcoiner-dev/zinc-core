@@ -368,8 +368,8 @@ fn stale_cache_and_late_ord_cannot_restore_a_removed_inscription() {
     w.apply_current_state(update(&w, &tx, &[]), None).unwrap();
     // No Ord reply yet. Advertising the old item or balance is already wrong.
     assert_eq!(w.get_balance().total.total().to_sat(), 0);
-    assert!(w.inscriptions().is_empty());
-    assert!(w.rune_balances().is_empty());
+    assert_eq!(w.inscriptions(), []);
+    assert_eq!(w.rune_balances(), []);
     assert!(w.outpoint_runes.is_empty());
     assert!(!w.ordinals_verified());
     assert!(w

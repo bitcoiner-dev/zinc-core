@@ -82,9 +82,10 @@ fn only_imported_output_is_owned_even_with_retweaked_sibling() {
             current.get_revealed_addresses(KeychainKind::External),
             vec![address.to_string()]
         );
-        assert!(current
-            .get_revealed_addresses(KeychainKind::Internal)
-            .is_empty());
+        assert_eq!(
+            current.get_revealed_addresses(KeychainKind::Internal),
+            Vec::<String>::new()
+        );
         assert_eq!(
             current
                 .indexed_address_ownership(&[address.to_string(), wrong.to_string()])
@@ -103,7 +104,10 @@ fn only_imported_output_is_owned_even_with_retweaked_sibling() {
     assert!(restored.list_utxos().is_empty());
     restored.reset_sync_state().unwrap();
     assert!(restored.needs_full_scan());
-    assert!(restored.get_transactions(10).is_empty());
+    assert_eq!(
+        restored.get_transactions(10),
+        Vec::<crate::history::TxItem>::new()
+    );
     check_request(&restored, &address, false);
 }
 
@@ -127,7 +131,10 @@ fn legacy_foreign_or_incomplete_snapshot_requires_clean_scan() {
     }] {
         let old = watch(&address, Some(&serde_json::to_string(&legacy).unwrap()));
         assert!(old.needs_full_scan());
-        assert!(old.get_transactions(10).is_empty());
+        assert_eq!(
+            old.get_transactions(10),
+            Vec::<crate::history::TxItem>::new()
+        );
         assert!(old.list_utxos().is_empty());
         check_request(&old, &address, false);
     }
@@ -166,7 +173,7 @@ fn verifies_watched_pending_spends_before_changing_balance() {
     assert!(monitored_transactions(&w).contains(&signed.compute_txid()));
     assert!(w.list_utxos().is_empty());
     // Current-output reads deliberately leave the paginated Activity cache alone.
-    assert!(w.get_transactions(10).is_empty());
+    assert_eq!(w.get_transactions(10), Vec::<crate::history::TxItem>::new());
     w.apply_current_state(update(&w, &tx, &[0]), None).unwrap();
     assert_eq!(w.get_raw_balance().confirmed.to_sat(), 50_000);
 }
