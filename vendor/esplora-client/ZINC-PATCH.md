@@ -24,7 +24,7 @@ individual outspend responses at 16 KiB. Individual checks use the same
 fresh-read policy as batches and ignore any preloaded snapshot.
 Removing the path patch without equivalent APIs fails package compilation.
 
-This fork is packaged as `zinc-esplora-client` 0.1.0. The Rust library name is
+This fork is packaged as `zinc-esplora-client` 0.1.1. The Rust library name is
 still `esplora_client`; Cargo dependency aliases keep existing source imports
 working. Core and `zinc-bdk-esplora` depend explicitly on this package. Consumers
 do not need a `[patch]` table. It is a Zinc-maintained fork, not an official

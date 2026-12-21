@@ -1,6 +1,6 @@
 [package]
 name = "zinc-core"
-version = "0.16.3"
+version = "0.16.4"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -119,16 +119,16 @@ webpki-roots = { version = "1.0.10", optional = true }
 # This floor does not enable Reqwest HTTP/3. It also protects consumers that
 # activate that transport through feature unification in their own workspace.
 quinn-proto = { version = "0.11.19", default-features = false, optional = true }
-bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0", path = "vendor/bdk-esplora", default-features = false, features = ["async-https-rustls"], optional = true }
-esplora-client = { package = "zinc-esplora-client", version = "=0.1.0", path = "vendor/esplora-client", default-features = false, features = ["async-https-rustls"], optional = true }
+bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.1", path = "vendor/bdk-esplora", default-features = false, features = ["async-https-rustls"], optional = true }
+esplora-client = { package = "zinc-esplora-client", version = "=0.1.1", path = "vendor/esplora-client", default-features = false, features = ["async-https-rustls"], optional = true }
 reqwest = { version = "0.12.5", default-features = false, features = ["json", "rustls-tls", "stream"], optional = true }
 tokio = { version = "1.53.3", features = ["time", "sync", "macros", "net", "io-util"], optional = true }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"], optional = true }
 futures-util = { version = "0.3.32", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.0", path = "vendor/bdk-esplora", default-features = false, features = ["async-https"], optional = true }
-esplora-client = { package = "zinc-esplora-client", version = "=0.1.0", path = "vendor/esplora-client", default-features = false, features = ["async"], optional = true }
+bdk_esplora = { package = "zinc-bdk-esplora", version = "=0.1.1", path = "vendor/bdk-esplora", default-features = false, features = ["async-https"], optional = true }
+esplora-client = { package = "zinc-esplora-client", version = "=0.1.1", path = "vendor/esplora-client", default-features = false, features = ["async"], optional = true }
 reqwest = { version = "0.12.5", default-features = false, features = ["json", "stream"], optional = true }
 futures-util = { version = "0.3.32", optional = true }
 getrandom = { version = "0.2", features = ["js"] }

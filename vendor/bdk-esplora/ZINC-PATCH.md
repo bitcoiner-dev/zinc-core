@@ -16,7 +16,7 @@ all anchors together before returning. Standard sync starts with an empty update
 One `map_or(true, ...)` expression uses
 the equivalent `is_none_or(...)` spelling for the workspace's lint checks. The package is named
 `zinc-bdk-esplora`; its `esplora-client` dependency is explicitly aliased to
-`zinc-esplora-client` 0.1.0. This keeps the adapter and Core on the same client
+`zinc-esplora-client` 0.1.1. This keeps the adapter and Core on the same client
 type without a consuming workspace's `[patch]` table. The library import remains
 `bdk_esplora` for source compatibility.
 

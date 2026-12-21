@@ -7,10 +7,10 @@ a GitHub release.
 
 | Package | Version | Role |
 | --- | --- | --- |
-| zinc-esplora-client | 0.1.0 | Async-only Esplora client with Zinc request admission and current-state APIs |
-| zinc-bdk-esplora | 0.1.0 | Async-only BDK adapter using the same explicitly named client |
-| zinc-core | 0.16.3 | Pure-Rust wallet engine (`rlib`) |
-| zinc-core-wasm | 0.16.3 | Workspace-internal `wasm-bindgen` adapter (`publish = false`) |
+| zinc-esplora-client | 0.1.1 | Async-only Esplora client with Zinc request admission and current-state APIs |
+| zinc-bdk-esplora | 0.1.1 | Async-only BDK adapter using the same explicitly named client |
+| zinc-core | 0.16.4 | Pure-Rust wallet engine (`rlib`) |
+| zinc-core-wasm | 0.16.4 | Workspace-internal `wasm-bindgen` adapter (`publish = false`) |
 
 The helpers retain their upstream licenses and document differences in their
 `ZINC-PATCH.md` files. They do not replace upstream crates globally. Normal

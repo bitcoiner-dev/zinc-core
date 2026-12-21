@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.4] - 2026-12-21
+
 ### Fixed
 - Native and WASM Esplora sync now stage funding transactions directly in
   the BDK update. Large fan-out transactions no longer force the whole
@@ -14,6 +16,8 @@ All notable changes to this project will be documented in this file.
   sync can rebuild balances, transaction history and Ord ownership.
 
 ### Changed
+- Core now uses `zinc-esplora-client` and `zinc-bdk-esplora` 0.1.1. Applications
+  passing concrete Esplora client types to Core should update both helpers.
 - Native and WASM wallet refreshes reuse verified rune etchings within the
   open wallet when BDK retains the checkpoint and Ord agrees on the tip hash.
   Holdings and inscription locations are still read on every scan. Reopening

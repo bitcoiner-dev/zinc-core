@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "zinc-bdk-esplora"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bdk_core",
@@ -3309,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "zinc-core"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3349,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "zinc-core-wasm"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "base64 0.22.1",
  "bdk_wallet",
@@ -3376,7 +3376,7 @@ dependencies = [
 
 [[package]]
 name = "zinc-esplora-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bitcoin",
  "futures-util",
