@@ -2006,3 +2006,6 @@ mod sync_reads;
 
 #[path = "rune_cache.rs"]
 mod rune_cache;
+
+#[path = "perf_scorecard.rs"]
+mod perf_scorecard;
