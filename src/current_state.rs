@@ -582,12 +582,36 @@ pub async fn fetch_esplora_wallet_with_policy(
     parallel_requests: usize,
     batch_outspends: bool,
 ) -> Result<(CurrentStateUpdate, Option<CurrentStateUpdate>), CurrentStateError> {
+    fetch_esplora_wallet_with_policy_and_progress(
+        client,
+        requests,
+        stop_gap,
+        parallel_requests,
+        batch_outspends,
+    )
+    .await
+    .map_err(|(error, _)| error)
+}
+
+/// Like [`fetch_esplora_wallet_with_policy`], returning how many roles completed
+/// before a failure so hosts can populate `BackendScanOutcomeV1::incomplete`.
+#[cfg(feature = "network")]
+pub async fn fetch_esplora_wallet_with_policy_and_progress(
+    client: &esplora_client::AsyncClient<SyncSleeper>,
+    requests: EsploraSyncRequest,
+    stop_gap: usize,
+    parallel_requests: usize,
+    batch_outspends: bool,
+) -> Result<(CurrentStateUpdate, Option<CurrentStateUpdate>), (CurrentStateError, u8)> {
     if stop_gap == 0 || parallel_requests == 0 {
-        return Err(CurrentStateError::Invalid("zero scan bound"));
+        return Err((CurrentStateError::Invalid("zero scan bound"), 0));
     }
     let initial_timing =
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::InitialTip);
-    let initial_tip = client.get_tip_hash().await?;
+    let initial_tip = client
+        .get_tip_hash()
+        .await
+        .map_err(|error| (CurrentStateError::Backend(error), 0))?;
     initial_timing.finish();
     let mut shared = bdk_esplora::SharedChainReads::default();
     let taproot = fetch_role_with_shared_chain(
@@ -600,7 +624,8 @@ pub async fn fetch_esplora_wallet_with_policy(
         initial_tip,
         &mut shared,
     )
-    .await?;
+    .await
+    .map_err(|error| (error, 0))?;
     let payment = match requests.payment {
         Some(req) => Some(
             fetch_role_with_shared_chain(
@@ -613,14 +638,19 @@ pub async fn fetch_esplora_wallet_with_policy(
                 initial_tip,
                 &mut shared,
             )
-            .await?,
+            .await
+            .map_err(|error| (error, 1))?,
         ),
         None => None,
     };
     let final_timing =
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::FinalTip);
-    if client.get_tip_hash().await? != initial_tip {
-        return Err(CurrentStateError::Invalid("chain changed during read"));
+    let final_tip = client
+        .get_tip_hash()
+        .await
+        .map_err(|error| (CurrentStateError::Backend(error), 0))?;
+    if final_tip != initial_tip {
+        return Err((CurrentStateError::Invalid("chain changed during read"), 0));
     }
     final_timing.finish();
     Ok((taproot, payment))

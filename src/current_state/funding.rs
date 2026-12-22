@@ -157,6 +157,7 @@ fn owned(
     outputs.range(OutPoint::new(id, 0)..=OutPoint::new(id, u32::MAX))
 }
 
+#[cfg(test)]
 pub(super) async fn read(
     bodies: Bodies,
     batch_outspends: bool,

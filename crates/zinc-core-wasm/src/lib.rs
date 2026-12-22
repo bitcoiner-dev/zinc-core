@@ -2551,30 +2551,19 @@ impl ZincWasmWallet {
                 }
             };
 
-            // The roles are independent reads. One cancellation owner covers
-            // the joined pair; neither update is published before both succeed.
-            let payment = sync_req.payment.map(|request| {
-                zinc_core::current_state::fetch_esplora_with_policy(
-                    &client,
-                    request,
-                    &sync_req.active_scripts,
-                    20,
-                    5,
-                    batch_outspends,
-                )
-            });
+            // Share one atomic tip-checked session across Taproot and Payment so
+            // `/blocks/tip/hash`, `/blocks`, and shared `/block-height/{h}` reads
+            // are deduplicated; one cancellation owner covers the whole sync.
             let pair = sync_reads
-                .run(zinc_core::sync_pair::fetch(
-                    zinc_core::current_state::fetch_esplora_with_policy(
+                .run(
+                    zinc_core::current_state::fetch_esplora_wallet_with_policy_and_progress(
                         &client,
-                        sync_req.taproot,
-                        &sync_req.active_scripts,
+                        sync_req,
                         20,
                         5,
                         batch_outspends,
                     ),
-                    payment,
-                ))
+                )
                 .await
                 .map_err(|_| JsValue::from_str(SYNC_STALE_ERROR))?;
             let (vault_update, payment_update) = match pair {
