@@ -197,7 +197,7 @@ async fn warm_inscription_cache_reuses_unchanged_and_fetches_only_new_or_moved()
     let result = read(&wallet, &server).await.unwrap();
     wallet.apply_reconciled_ord_holdings(result).unwrap();
     zero_fetch.assert_async().await;
-    assert!(wallet.inscriptions.is_empty());
+    assert_eq!(wallet.inscriptions.len(), 0);
     assert!(wallet.verified_inscriptions.is_none());
 }
 

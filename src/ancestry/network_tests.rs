@@ -611,10 +611,7 @@ async fn psbt_review_latency_benchmark() {
                 let reqs = reqs_srv.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 8192];
-                    loop {
-                        let Ok(n) = stream.read(&mut buf).await else {
-                            break;
-                        };
+                    while let Ok(n) = stream.read(&mut buf).await {
                         if n == 0 {
                             break;
                         }

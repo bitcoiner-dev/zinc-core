@@ -134,7 +134,8 @@ for (const batch of [true, false]) {
     assert.equal(counts.tx, bodies);
     assert.equal(counts.utxo, 1);
     assert.equal(counts.spend, Number(present && amount === 50000));
-    if (!fail) assert.equal(counts.tips, 4);
+    // SharedChainReads shares pre-scan and post-scan tip checks across dual roles (2 instead of 4).
+    if (!fail) assert.equal(counts.tips, 2);
     assert.equal(Number(w.get_balance().total.confirmed), present ? 50000 : 0);
   }
   try {
@@ -231,7 +232,7 @@ const wallet = open();
 try {
   counts = { tips: 0, utxo: 0, tx: 0, spend: 0 };
   await wallet.sync(endpoint, true);
-  const ids = Array.from({ length: 129 }, (_, i) => txid + 'i' + i);
+  const ids = Array.from({ length: 401 }, (_, i) => txid + 'i' + i);
   for (const incomplete of [true, false]) {
     const batches = [];
     const unexpectedPaths = [];
@@ -241,6 +242,8 @@ try {
       let body;
       if (pathname === '/blockheight') {
         body = 1;
+      } else if (pathname === '/blockhash/1') {
+        body = status.block_hash;
       } else if (pathname === '/outputs') {
         body = [{
           outpoint: txid + ':0',
@@ -263,7 +266,7 @@ try {
         unexpectedPaths.push(pathname);
         throw new Error('unexpected Ord request');
       }
-      const response = new Response(JSON.stringify(body));
+      const response = new Response(typeof body === 'string' ? body : JSON.stringify(body));
       Object.defineProperty(response, 'url', { value: request.url });
       return response;
     };
@@ -272,7 +275,7 @@ try {
     else await pending;
     assert.deepEqual(unexpectedPaths, []);
     batches.sort((a, b) => ids.indexOf(a[0]) - ids.indexOf(b[0]));
-    assert.deepEqual(batches.map((batch) => batch.length), [32, 32, 32, 32, 1]);
+    assert.deepEqual(batches.map((batch) => batch.length), [100, 100, 100, 100, 1]);
     assert.deepEqual(batches.flat(), ids);
     const expected = incomplete ? [] : ids;
     assert.deepEqual(wallet.get_inscriptions().map((item) => item.id).sort(), [...expected].sort());
