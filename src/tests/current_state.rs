@@ -1960,9 +1960,39 @@ fn from_complete_read_validates_2000_outputs_linearly() {
         tx_update,
         ..Default::default()
     };
-    let active_scripts = BTreeSet::from([script]);
-    let built = CurrentStateUpdate::from_complete_read(update, outputs, active_scripts).unwrap();
+    let active_scripts = BTreeSet::from([script.clone()]);
+    let built =
+        CurrentStateUpdate::from_complete_read(update, outputs.clone(), active_scripts.clone())
+            .unwrap();
     assert_eq!(built.outputs.len(), 2_000);
+
+    // Verify missing funding transaction is rejected.
+    let err = CurrentStateUpdate::from_complete_read(
+        bdk_wallet::Update::default(),
+        outputs.clone(),
+        active_scripts.clone(),
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("Missing current-output funding transaction"), "{err}");
+
+    // Verify mismatched output value is rejected.
+    let mut mismatched = outputs;
+    let first_op = *mismatched.keys().next().unwrap();
+    let mut single_tx_update = bdk_chain::TxUpdate::default();
+    single_tx_update.txs = built.update.tx_update.txs;
+    mismatched.get_mut(&first_op).unwrap().value = Amount::from_sat(1);
+    let err = CurrentStateUpdate::from_complete_read(
+        bdk_wallet::Update {
+            tx_update: single_tx_update,
+            ..Default::default()
+        },
+        mismatched,
+        active_scripts,
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("Current-output funding transaction mismatch"), "{err}");
 }
 
 #[path = "reuse.rs"]
