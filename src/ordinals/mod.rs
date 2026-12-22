@@ -13,6 +13,8 @@ pub mod error;
 #[cfg(feature = "network")]
 pub mod reconciliation;
 #[cfg(feature = "network")]
+pub(crate) mod inscription_cache;
+#[cfg(feature = "network")]
 pub(crate) mod rune_cache;
 /// Runes protocol decoding and flow simulation.
 pub mod runes;

@@ -484,6 +484,8 @@ impl WalletBuilder {
             outpoint_runes: std::collections::HashMap::new(),
             #[cfg(feature = "network")]
             verified_etchings: None,
+            #[cfg(feature = "network")]
+            verified_inscriptions: None,
             rune_info_cache: std::collections::HashMap::new(),
             ordinals_verified: false,
             ordinals_metadata_complete: false,
@@ -656,6 +658,8 @@ impl WalletBuilder {
             outpoint_runes: std::collections::HashMap::new(),
             #[cfg(feature = "network")]
             verified_etchings: None,
+            #[cfg(feature = "network")]
+            verified_inscriptions: None,
             rune_info_cache: std::collections::HashMap::new(),
             ordinals_verified: false,
             ordinals_metadata_complete: false,

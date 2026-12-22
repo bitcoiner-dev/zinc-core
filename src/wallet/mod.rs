@@ -244,6 +244,9 @@ pub struct ZincWallet {
     /// Sealed etchings, never populated from host or display metadata.
     #[cfg(feature = "network")]
     pub(crate) verified_etchings: Option<std::sync::Arc<crate::ordinals::rune_cache::RuneCache>>,
+    #[cfg(feature = "network")]
+    pub(crate) verified_inscriptions:
+        Option<std::sync::Arc<crate::ordinals::inscription_cache::InscriptionCache>>,
     /// Rune metadata cache keyed by rune ID.
     pub(crate) rune_info_cache: std::collections::HashMap<String, crate::ordinals::types::RuneInfo>,
     /// Whether ordinals protection state is currently verified.
@@ -856,6 +859,7 @@ impl ZincWallet {
         #[cfg(feature = "network")]
         {
             self.verified_etchings = None;
+            self.verified_inscriptions = None;
         }
         self.invalidate_asset_state();
     }

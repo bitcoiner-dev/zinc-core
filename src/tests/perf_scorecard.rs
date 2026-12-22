@@ -1025,14 +1025,6 @@ async fn run_persona(spec: PersonaSpec) -> String {
         ),
     );
 
-    if !spec.bulk_inscriptions {
-        // Custom non-bulk Ord already demonstrated in A & B; skip redundant C/D.
-        e_handle.abort();
-        o_handle.abort();
-        out.push('\n');
-        return out;
-    }
-
     // Op C: Warm new-block refresh (+1 block, 1 new small BTC receive on payment addr)
     {
         let mut guard = chain.lock().unwrap();
@@ -1068,8 +1060,15 @@ async fn run_persona(spec: PersonaSpec) -> String {
         &e_m,
         &o_m,
         nb_ms,
-        "warm rune_cache active",
+        "warm rune+insc caches",
     );
+
+    if !spec.bulk_inscriptions {
+        e_handle.abort();
+        o_handle.abort();
+        out.push('\n');
+        return out;
+    }
 
     // Op D: Idle probe (same tip vs new tip)
     if spec.pending_btc_utxos == 0 && spec.pending_rune_utxos == 0 {

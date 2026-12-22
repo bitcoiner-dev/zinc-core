@@ -15,6 +15,8 @@ fn bulk_detail(n: u32) -> serde_json::Value {
 
 #[tokio::test]
 async fn bulk_inscriptions_chunks_and_preserves_explicit_selection_across_clones() {
+    use super::INSCRIPTIONS_BATCH;
+    let total = INSCRIPTIONS_BATCH + 1;
     let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
     let probe = server
         .mock("POST", "/inscriptions")
@@ -23,31 +25,47 @@ async fn bulk_inscriptions_chunks_and_preserves_explicit_selection_across_clones
         .expect(0)
         .create_async()
         .await;
-    let ids: Vec<_> = (0..33).map(bulk_id).collect();
+    let ids: Vec<_> = (0..total as u32).map(bulk_id).collect();
     let first = server
         .mock("POST", "/inscriptions")
-        .match_body(serde_json::to_string(&ids[..32]).unwrap().as_str())
+        .match_body(
+            serde_json::to_string(&ids[..INSCRIPTIONS_BATCH])
+                .unwrap()
+                .as_str(),
+        )
         .with_body(
-            serde_json::to_string(&(0..32).rev().map(bulk_detail).collect::<Vec<_>>()).unwrap(),
+            serde_json::to_string(
+                &(0..INSCRIPTIONS_BATCH as u32)
+                    .rev()
+                    .map(bulk_detail)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         )
         .expect(1)
         .create_async()
         .await;
     let last = server
         .mock("POST", "/inscriptions")
-        .match_body(serde_json::to_string(&ids[32..]).unwrap().as_str())
-        .with_body(serde_json::to_string(&vec![bulk_detail(32)]).unwrap())
+        .match_body(
+            serde_json::to_string(&ids[INSCRIPTIONS_BATCH..])
+                .unwrap()
+                .as_str(),
+        )
+        .with_body(
+            serde_json::to_string(&vec![bulk_detail(INSCRIPTIONS_BATCH as u32)]).unwrap(),
+        )
         .expect(2)
         .create_async()
         .await;
     let client = OrdClient::new(server.url()).with_bulk_inscriptions();
     assert_eq!(
         client.get_inscriptions_bounded(&ids).await.unwrap().len(),
-        33
+        total
     );
     client
         .clone()
-        .get_inscriptions_bounded(&ids[32..])
+        .get_inscriptions_bounded(&ids[INSCRIPTIONS_BATCH..])
         .await
         .unwrap();
     probe.assert_async().await;

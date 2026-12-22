@@ -397,6 +397,7 @@ impl ZincWallet {
         {
             self.activity_pager = None;
             self.verified_etchings = None;
+            self.verified_inscriptions = None;
         }
         self.activity_first_page = None;
         self.activity_pages.clear();

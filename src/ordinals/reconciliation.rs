@@ -1,5 +1,6 @@
 //! Sealed reconciliation of Ord classification with a trusted current-chain snapshot.
 //! No host-provided observation can construct or mutate this proof.
+use super::inscription_cache::{self, InscriptionCache};
 use super::rune_cache::{self, RuneCache};
 use super::{OrdClient, OrdError, ResolvedAssets};
 use crate::backend_error::{
@@ -22,6 +23,7 @@ pub struct OrdChainContext {
     wallet_height: u32,
     tip: bdk_chain::CheckPoint,
     etchings: Option<Arc<RuneCache>>,
+    inscriptions: Option<Arc<InscriptionCache>>,
     outputs: HashMap<String, (Option<u32>, u64, ScriptBuf)>,
 }
 
@@ -33,6 +35,7 @@ pub struct ReconciledOrdHoldings {
     classified: HashSet<OutPoint>,
     ord_height: u32,
     verified_etchings: Option<Arc<RuneCache>>,
+    verified_inscriptions: Option<Arc<InscriptionCache>>,
 }
 
 impl OrdChainContext {
@@ -89,6 +92,7 @@ impl ZincWallet {
             wallet_height: self.chain_tip_height(),
             tip: self.vault_wallet.latest_checkpoint(),
             etchings: self.verified_etchings.clone(),
+            inscriptions: self.verified_inscriptions.clone(),
             outputs,
         }
     }
@@ -124,6 +128,7 @@ impl ZincWallet {
             context.chain_generation,
         )?;
         self.verified_etchings = result.verified_etchings;
+        self.verified_inscriptions = result.verified_inscriptions;
         self.idle_refresh.ord_applied(provider);
         Ok(count)
     }
@@ -179,8 +184,13 @@ impl OrdClient {
             .collect::<Result<_, _>>()?;
         let provider = self.configured_base_url();
         let at_tip = context.wallet_height > 0 && ord_height >= context.wallet_height;
-        let cached = context
+        let cached_etchings = context
             .etchings
+            .as_ref()
+            .and_then(|cache| cache.eligible(provider, context.network, &context.tip))
+            .filter(|_| at_tip);
+        let cached_inscriptions = context
+            .inscriptions
             .as_ref()
             .and_then(|cache| cache.eligible(provider, context.network, &context.tip))
             .filter(|_| at_tip);
@@ -190,7 +200,8 @@ impl OrdClient {
                 &queryable,
                 &scripts,
                 context.network,
-                Some(cached.unwrap_or(&empty)),
+                Some(cached_etchings.unwrap_or(&empty)),
+                cached_inscriptions,
             )
             .await?;
         // An etching cannot postdate the confirmed output that holds it.
@@ -216,20 +227,43 @@ impl OrdClient {
                 }
             }
         }
-        // A checkpoint at or above every etching commits to their positions.
+        // A checkpoint at or above every etching/inscription commits to their positions.
         // Require Ord and the captured BDK chain to agree after resolving the
         // live outputs. Never publish a cache hit on missing or conflicting proof.
+        let need_checkpoint =
+            at_tip && (!assets.rune_infos.is_empty() || !assets.inscriptions.is_empty());
+        let checkpoint_matched = if need_checkpoint {
+            self.matches_checkpoint(context.tip.block_id()).await?
+        } else {
+            false
+        };
         let verified_etchings = if at_tip && !assets.rune_infos.is_empty() {
-            let anchor = context.tip.block_id();
-            if self.matches_checkpoint(anchor).await? {
+            if checkpoint_matched {
                 Some(Arc::new(RuneCache::new(
                     provider,
                     context.network,
-                    anchor,
+                    context.tip.block_id(),
                     &assets.rune_infos,
                 )?))
-            } else if cached.is_some() {
+            } else if cached_etchings.is_some() {
                 return Err(rune_cache::invalid());
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let verified_inscriptions = if at_tip && !assets.inscriptions.is_empty() {
+            if checkpoint_matched {
+                Some(Arc::new(InscriptionCache::new(
+                    provider,
+                    context.network,
+                    context.tip.block_id(),
+                    &assets.inscriptions,
+                    &context.outputs,
+                )?))
+            } else if cached_inscriptions.is_some() {
+                return Err(inscription_cache::invalid());
             } else {
                 None
             }
@@ -240,6 +274,7 @@ impl OrdClient {
         Ok(ReconciledOrdHoldings {
             provider: provider.to_owned(),
             verified_etchings,
+            verified_inscriptions,
             context,
             assets,
             classified,

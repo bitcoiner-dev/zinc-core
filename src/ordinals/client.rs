@@ -1,3 +1,4 @@
+use super::inscription_cache::CachedInscriptions;
 use super::rune_cache::{self, Identities};
 use crate::backend_error::{BackendDependencyV1, BackendFailureV1, BackendOperationV1};
 use crate::ordinals::error::OrdError;
@@ -9,7 +10,7 @@ use reqwest::Client;
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const INSCRIPTIONS_BATCH: usize = 32;
+pub(crate) const INSCRIPTIONS_BATCH: usize = 100;
 const INSCRIPTIONS_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 const OUTPUTS_BATCH: usize = 100;
 const OUTPUTS_MAX_CONCURRENCY: usize = 4;
@@ -1246,7 +1247,7 @@ impl OrdClient {
         &self,
         outpoints: &[String],
     ) -> Result<ResolvedAssets, OrdError> {
-        self.resolve_assets_for_outpoints_inner(outpoints, None, None, None)
+        self.resolve_assets_for_outpoints_inner(outpoints, None, None, None, None)
             .await
     }
 
@@ -1268,7 +1269,7 @@ impl OrdClient {
             }
         }
         let outpoints: Vec<String> = utxos.iter().map(|(outpoint, _)| outpoint.clone()).collect();
-        self.resolve_assets_for_outpoints_inner(&outpoints, Some(&expected), None, None)
+        self.resolve_assets_for_outpoints_inner(&outpoints, Some(&expected), None, None, None)
             .await
     }
 
@@ -1278,7 +1279,7 @@ impl OrdClient {
         scripts: &HashMap<String, bitcoin::ScriptBuf>,
         network: bitcoin::Network,
     ) -> Result<ResolvedAssets, OrdError> {
-        self.resolve_wallet_outputs(utxos, scripts, network, None)
+        self.resolve_wallet_outputs(utxos, scripts, network, None, None)
             .await
     }
 
@@ -1288,6 +1289,7 @@ impl OrdClient {
         scripts: &HashMap<String, bitcoin::ScriptBuf>,
         network: bitcoin::Network,
         identities: Option<&Identities>,
+        cached_inscriptions: Option<&CachedInscriptions>,
     ) -> Result<ResolvedAssets, OrdError> {
         let expected: HashMap<String, u64> = utxos.iter().cloned().collect();
         if expected.len() != utxos.len() || scripts.len() != expected.len() {
@@ -1299,6 +1301,7 @@ impl OrdClient {
             Some(&expected),
             Some((scripts, network)),
             identities,
+            cached_inscriptions,
         )
         .await
     }
@@ -1310,6 +1313,7 @@ impl OrdClient {
         expected_values: Option<&HashMap<String, u64>>,
         expected_scripts: Option<(&HashMap<String, bitcoin::ScriptBuf>, bitcoin::Network)>,
         identities: Option<&Identities>,
+        cached_inscriptions: Option<&CachedInscriptions>,
     ) -> Result<ResolvedAssets, OrdError> {
         if outpoints.is_empty() {
             return Ok(ResolvedAssets::default());
@@ -1480,6 +1484,45 @@ impl OrdClient {
         if self.bounded_ancestry_assets && distinct_names.len() > 128 {
             return Err(OrdError::invalid_response(BackendOperationV1::RuneInfo));
         }
+        // Build expected output locations before fetching details so duplicate IDs
+        // fail closed immediately and checkpoint-verified inscriptions on unchanged
+        // outpoints can reuse cached metadata without a network round-trip.
+        let mut locations = HashMap::new();
+        for entry in &entries {
+            for id in &entry.inscriptions {
+                let op = entry
+                    .outpoint
+                    .as_deref()
+                    .and_then(|op| op.parse::<OutPoint>().ok())
+                    .ok_or_else(|| {
+                        OrdError::invalid_response(BackendOperationV1::InscriptionDetails)
+                    })?;
+                if locations.insert(id.as_str(), (op, entry.value)).is_some() {
+                    return Err(OrdError::invalid_response(
+                        BackendOperationV1::InscriptionDetails,
+                    ));
+                }
+            }
+        }
+        let mut cached_hits: HashMap<String, Inscription> = HashMap::new();
+        let mut missing_inscription_ids: Vec<String> = Vec::new();
+        for id in &inscription_ids {
+            let (op, value) = locations[id.as_str()];
+            let hit = cached_inscriptions.and_then(|cache| {
+                let entry = cache.get(id)?;
+                (entry.id == *id
+                    && entry.satpoint.outpoint == op
+                    && entry.value == value
+                    && value.is_none_or(|v| entry.satpoint.offset < v))
+                .then(|| entry.clone())
+            });
+            if let Some(entry) = hit {
+                cached_hits.insert(id.clone(), entry);
+            } else {
+                missing_inscription_ids.push(id.clone());
+            }
+        }
+
         // Both metadata families depend on outputs, not on each other. Keep each
         // bounded and share the existing origin admission/cooldown budget.
         let rune_fetch = stream::iter(distinct_names.into_iter().map(|name| async move {
@@ -1494,11 +1537,25 @@ impl OrdClient {
         }))
         .buffer_unordered(4)
         .try_collect::<Vec<_>>();
-        let (infos, inscriptions) = futures_util::future::try_join(
+        let (infos, fetched_inscriptions) = futures_util::future::try_join(
             rune_fetch,
-            self.get_inscriptions_bounded_with_concurrency(&inscription_ids, 4),
+            self.get_inscriptions_bounded_with_concurrency(&missing_inscription_ids, 4),
         )
         .await?;
+        let mut fetched_by_id: HashMap<String, Inscription> = fetched_inscriptions
+            .into_iter()
+            .map(|item| (item.id.clone(), item))
+            .collect();
+        let mut inscriptions = Vec::with_capacity(inscription_ids.len());
+        for id in &inscription_ids {
+            let item = cached_hits
+                .remove(id)
+                .or_else(|| fetched_by_id.remove(id))
+                .ok_or_else(|| {
+                    OrdError::invalid_response(BackendOperationV1::InscriptionDetails)
+                })?;
+            inscriptions.push(item);
+        }
         let mut rune_infos = HashMap::new();
         let mut id_by_name = HashMap::new();
         for mut info in infos {
@@ -1552,24 +1609,7 @@ impl OrdClient {
             outpoint_runes.insert(op, resolved);
         }
 
-        // Every detail must agree with the output snapshot used for protection.
-        let mut locations = HashMap::new();
-        for entry in &entries {
-            for id in &entry.inscriptions {
-                let op = entry
-                    .outpoint
-                    .as_deref()
-                    .and_then(|op| op.parse::<OutPoint>().ok())
-                    .ok_or_else(|| {
-                        OrdError::invalid_response(BackendOperationV1::InscriptionDetails)
-                    })?;
-                if locations.insert(id.as_str(), (op, entry.value)).is_some() {
-                    return Err(OrdError::invalid_response(
-                        BackendOperationV1::InscriptionDetails,
-                    ));
-                }
-            }
-        }
+        // Every detail (live or cached) must agree with the live output snapshot.
         for inscription in &inscriptions {
             let (op, value) = locations[inscription.id.as_str()];
             if inscription.satpoint.outpoint != op

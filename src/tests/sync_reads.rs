@@ -248,11 +248,13 @@ async fn historical_hashes_overlap_and_skip_known_duplicate_and_future_heights()
 
 #[tokio::test]
 async fn parallel_ord_batches_keep_order_and_reject_partial_coverage() {
+    use crate::ordinals::client::INSCRIPTIONS_BATCH;
+    let total = INSCRIPTIONS_BATCH * 2 + 1;
     for broken in [false, true] {
         let (tcp, url, _scope) = listener().await;
         let client = OrdClient::new(url).with_bulk_inscriptions();
         let op = format!("{}:0", "22".repeat(32));
-        let ids: Vec<_> = (0..65)
+        let ids: Vec<_> = (0..total)
             .map(|n| format!("{}i{n}", "11".repeat(32)))
             .collect();
         let server = async {
@@ -274,7 +276,10 @@ async fn parallel_ord_batches_keep_order_and_reject_partial_coverage() {
                 let batch: Vec<String> = serde_json::from_slice(&body).unwrap();
                 let start = ids.iter().position(|i| i == &batch[0]).unwrap();
                 assert!(seen.insert(start));
-                assert_eq!(batch, &ids[start..(start + 32).min(ids.len())]);
+                assert_eq!(
+                    batch,
+                    &ids[start..(start + INSCRIPTIONS_BATCH).min(ids.len())]
+                );
                 let details: Vec<_> = batch
                     .iter()
                     .enumerate()
@@ -287,10 +292,13 @@ async fn parallel_ord_batches_keep_order_and_reject_partial_coverage() {
                     .collect();
                 pending.push((start, stream, details));
             }
-            assert_eq!(seen, BTreeSet::from([0, 32, 64]));
+            assert_eq!(
+                seen,
+                BTreeSet::from([0, INSCRIPTIONS_BATCH, INSCRIPTIONS_BATCH * 2])
+            );
             pending.sort_by_key(|v| v.0);
             for (start, mut stream, mut details) in pending.into_iter().rev() {
-                if broken && start == 32 {
+                if broken && start == INSCRIPTIONS_BATCH {
                     details.pop();
                 }
                 reply(&mut stream, &json!(details).to_string(), false).await;
