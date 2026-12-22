@@ -440,11 +440,9 @@ enum AccountDiscoveryProbeError {
 }
 
 #[cfg(target_arch = "wasm32")]
-const ACCOUNT_DISCOVERY_ADDRESS_BATCH_SIZE: u32 = 2;
+const ACCOUNT_DISCOVERY_ADDRESS_BATCH_SIZE: u32 = 4;
 #[cfg(target_arch = "wasm32")]
 const ACCOUNT_DISCOVERY_ADDRESS_REQUEST_TIMEOUT_MS: u32 = 10_000;
-#[cfg(target_arch = "wasm32")]
-const ACCOUNT_DISCOVERY_BATCH_COOLDOWN_MS: u32 = 250;
 
 #[cfg(target_arch = "wasm32")]
 async fn probe_esplora_address_activity(
@@ -580,10 +578,6 @@ where
         }
 
         batch_start = batch_end;
-        #[cfg(target_arch = "wasm32")]
-        if batch_start < depth {
-            gloo_timers::future::TimeoutFuture::new(ACCOUNT_DISCOVERY_BATCH_COOLDOWN_MS).await;
-        }
     }
 
     Ok(None)
@@ -2740,6 +2734,9 @@ impl ZincWasmWallet {
             let start_ms = js_sys::Date::now();
             let deadline_ms = start_ms + f64::from(timeout_ms);
             let mut stop_reason = AccountDiscoveryStopReasonV1::MaxAccounts;
+            let use_batched_lookup =
+                zinc_core::restore_batch::restore_batch_lookup_supported(&esplora_url);
+            let mut batched_lookup_failed = false;
 
             while account_index < max_accounts {
                 if js_sys::Date::now() >= deadline_ms {
@@ -2766,42 +2763,124 @@ impl ZincWasmWallet {
                     .with_account_index(account_index);
 
                 let zwallet = builder.build().map_err(|e| JsValue::from_str(&e))?;
-                let check_activity = |addr_str: String| {
-                    let client = client.clone();
-                    let url = format!("{}/address/{}", esplora_url, addr_str);
-                    async move { probe_esplora_address_activity(&client, url, deadline_ms).await }
-                };
 
-                // Scan each account's receive chain deeply enough to catch funds parked
-                // on later derived addresses during recovery.
-                let has_activity = account_is_active_from_receive_scan_strict(
-                    address_scan_depth,
-                    |address_index| {
-                        let vault_addr = zwallet.peek_taproot_address(address_index).to_string();
+                // On reviewed hosted Esplora, check the entire account's receive
+                // window in one group lookup (confirmed + mempool) before falling
+                // back to per-address probes on any group error.
+                let mut batched_activity: Option<Result<bool, AccountDiscoveryProbeError>> = None;
+                if use_batched_lookup && !batched_lookup_failed {
+                    let depth = address_scan_depth.max(1);
+                    let mut group_addrs = Vec::with_capacity(
+                        depth as usize * if scheme == AddressScheme::Dual { 2 } else { 1 },
+                    );
+                    for address_index in 0..depth {
+                        group_addrs.push(zwallet.peek_taproot_address(address_index).to_string());
+                        if scheme == AddressScheme::Dual {
+                            if let Some(addr) = zwallet.peek_payment_address(address_index) {
+                                group_addrs.push(addr.to_string());
+                            }
+                        }
+                    }
+                    if group_addrs.len() >= 2 {
+                        let mut any_active = false;
+                        let mut chunk_failed = false;
+                        let mut hit_deadline = false;
+                        for chunk in
+                            group_addrs.chunks(zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES)
+                        {
+                            let remaining_ms = deadline_ms - js_sys::Date::now();
+                            if remaining_ms <= 0.0 {
+                                hit_deadline = true;
+                                break;
+                            }
+                            let timeout = zinc_core::restore_batch::RESTORE_BATCH_REQUEST_TIMEOUT
+                                .min(std::time::Duration::from_millis(
+                                    remaining_ms.ceil().max(1.0) as u64,
+                                ));
+                            match zinc_core::restore_batch::restore_group_has_activity(
+                                &client,
+                                &esplora_url,
+                                chunk,
+                                zinc_core::restore_batch::RestoreActivityScope::ConfirmedAndUnconfirmed,
+                                timeout,
+                            )
+                            .await
+                            {
+                                Ok(true) => {
+                                    any_active = true;
+                                    break;
+                                }
+                                Ok(false) => {}
+                                Err(_) => {
+                                    if js_sys::Date::now() >= deadline_ms {
+                                        hit_deadline = true;
+                                    } else {
+                                        chunk_failed = true;
+                                        batched_lookup_failed = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if hit_deadline {
+                            batched_activity = Some(Err(AccountDiscoveryProbeError::Deadline));
+                        } else if !chunk_failed {
+                            batched_activity = Some(Ok(any_active));
+                        }
+                    }
+                }
 
-                        let payment_addr = if scheme == AddressScheme::Dual {
-                            zwallet
-                                .peek_payment_address(address_index)
-                                .map(|addr| addr.to_string())
-                        } else {
-                            None
+                let has_activity = match batched_activity {
+                    Some(res) => res,
+                    None => {
+                        let check_activity = |addr_str: String| {
+                            let client = client.clone();
+                            let url = format!("{}/address/{}", esplora_url, addr_str);
+                            async move {
+                                probe_esplora_address_activity(&client, url, deadline_ms).await
+                            }
                         };
 
-                        async {
-                            if js_sys::Date::now() >= deadline_ms {
-                                return Err(AccountDiscoveryProbeError::Deadline);
-                            }
-                            if check_activity(vault_addr).await? {
-                                return Ok(true);
-                            }
-                            if let Some(payment_addr) = payment_addr {
-                                return check_activity(payment_addr).await;
-                            }
-                            Ok(false)
-                        }
-                    },
-                )
-                .await;
+                        // Scan each account's receive chain deeply enough to catch funds parked
+                        // on later derived addresses during recovery.
+                        account_is_active_from_receive_scan_strict(
+                            address_scan_depth,
+                            |address_index| {
+                                let vault_addr =
+                                    zwallet.peek_taproot_address(address_index).to_string();
+
+                                let payment_addr = if scheme == AddressScheme::Dual {
+                                    zwallet
+                                        .peek_payment_address(address_index)
+                                        .map(|addr| addr.to_string())
+                                } else {
+                                    None
+                                };
+
+                                async {
+                                    if js_sys::Date::now() >= deadline_ms {
+                                        return Err(AccountDiscoveryProbeError::Deadline);
+                                    }
+                                    if let Some(payment_addr) = payment_addr {
+                                        let (v_res, p_res) = futures_util::future::join(
+                                            check_activity(vault_addr),
+                                            check_activity(payment_addr),
+                                        )
+                                        .await;
+                                        if matches!(v_res, Ok(true)) || matches!(p_res, Ok(true)) {
+                                            return Ok(true);
+                                        }
+                                        v_res?;
+                                        p_res
+                                    } else {
+                                        check_activity(vault_addr).await
+                                    }
+                                }
+                            },
+                        )
+                        .await
+                    }
+                };
 
                 let has_activity = match has_activity {
                     Ok(active) => active,
@@ -3092,12 +3171,16 @@ impl ZincWasmWallet {
                         }
                         let check_activity = &check_activity;
                         async move {
+                            if js_sys::Date::now() >= deadline_ms {
+                                return Err(AccountDiscoveryProbeError::Deadline);
+                            }
+                            let results = futures_util::future::join_all(
+                                addresses.into_iter().map(check_activity),
+                            )
+                            .await;
                             let mut failure = None;
-                            for address in addresses {
-                                if js_sys::Date::now() >= deadline_ms {
-                                    return Err(AccountDiscoveryProbeError::Deadline);
-                                }
-                                match check_activity(address).await {
+                            for res in results {
+                                match res {
                                     Ok(true) => return Ok(true),
                                     Ok(false) => {}
                                     Err(error) => failure = Some(error),
@@ -3218,13 +3301,25 @@ impl ZincWasmWallet {
                 let client = client.clone();
                 let esplora_url = esplora_url.clone();
                 async move {
-                    for address in addresses {
-                        let url = format!("{}/address/{}", esplora_url, address);
-                        if probe_esplora_address_activity(&client, url, deadline_ms).await? {
-                            return Ok(true);
+                    let results = futures_util::future::join_all(addresses.into_iter().map(
+                        |address| {
+                            let client = client.clone();
+                            let url = format!("{}/address/{}", esplora_url, address);
+                            async move {
+                                probe_esplora_address_activity(&client, url, deadline_ms).await
+                            }
+                        },
+                    ))
+                    .await;
+                    let mut failure = None;
+                    for res in results {
+                        match res {
+                            Ok(true) => return Ok(true),
+                            Ok(false) => {}
+                            Err(error) => failure = Some(error),
                         }
                     }
-                    Ok(false)
+                    failure.map_or(Ok(false), Err)
                 }
             })
             .await;
