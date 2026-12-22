@@ -9,7 +9,95 @@ use bitcoin::{OutPoint, Transaction, TxOut, Txid};
 #[cfg(feature = "network")]
 use serde::de::DeserializeOwned;
 #[cfg(feature = "network")]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[cfg(feature = "network")]
+const ANCESTRY_FETCH_CONCURRENCY: usize = 8;
+
+/// Fetch outspend status for a wave of outpoints, batching via
+/// `GET /txs/outspends?txids=...` (up to 50 txids/request) when `use_batch` is
+/// enabled and falling back to concurrent per-outpoint reads for any missing or
+/// unbatched entry.
+#[cfg(feature = "network")]
+pub(crate) async fn fetch_outspends_wave(
+    chain: &esplora_client::AsyncClient<SyncSleeper>,
+    ops: &[OutPoint],
+    use_batch: bool,
+) -> HashMap<OutPoint, Result<Option<esplora_client::OutputStatus>>> {
+    use futures_util::{stream, StreamExt};
+
+    let mut results: HashMap<OutPoint, Result<Option<esplora_client::OutputStatus>>> =
+        HashMap::with_capacity(ops.len());
+    if ops.is_empty() {
+        return results;
+    }
+
+    if use_batch {
+        let mut unique_txids: Vec<Txid> = Vec::new();
+        let mut seen: BTreeSet<Txid> = BTreeSet::new();
+        for op in ops {
+            if seen.insert(op.txid) {
+                unique_txids.push(op.txid);
+            }
+        }
+        if unique_txids.len() >= 2 {
+            let chunks: Vec<Vec<Txid>> = unique_txids
+                .chunks(esplora_client::MAX_OUTSPENDS_BATCH_IDS)
+                .map(<[Txid]>::to_vec)
+                .collect();
+            let batch_results = stream::iter(chunks.into_iter().map(|chunk| async move {
+                let res = chain.get_outspends_batch(&chunk).await;
+                (chunk, res)
+            }))
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+
+            let mut by_txid: HashMap<Txid, Vec<esplora_client::OutputStatus>> = HashMap::new();
+            for (chunk, res) in batch_results {
+                if let Ok(lists) = res {
+                    if lists.len() == chunk.len() {
+                        for (txid, list) in chunk.into_iter().zip(lists) {
+                            by_txid.insert(txid, list);
+                        }
+                    }
+                }
+            }
+            for &op in ops {
+                if let Some(status) = by_txid
+                    .get(&op.txid)
+                    .and_then(|list| list.get(op.vout as usize))
+                {
+                    results.insert(op, Ok(Some(status.clone())));
+                }
+            }
+        }
+    }
+
+    let remaining: Vec<OutPoint> = ops
+        .iter()
+        .copied()
+        .filter(|op| !results.contains_key(op))
+        .collect();
+    if !remaining.is_empty() {
+        let single_results = stream::iter(remaining.into_iter().map(|op| async move {
+            let observed = json_optional::<esplora_client::OutputStatus>(
+                chain,
+                &format!("/tx/{}/outspend/{}", op.txid, op.vout),
+            )
+            .await;
+            (op, observed)
+        }))
+        .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        for (op, observed) in single_results {
+            results.insert(op, observed);
+        }
+    }
+
+    results
+}
 
 pub(crate) const MAX_BODY: usize = 400_000;
 #[cfg(feature = "network")]
@@ -45,16 +133,15 @@ pub(crate) async fn indexed_chain_tip(
     use esplora_client::Sleeper;
     wait_for_asset_index(
         || async {
-            let chain_height = height(chain).await?;
+            let (chain_res, ord_res) =
+                futures_util::future::join(height(chain), ord.get_bounded_cpfp_height()).await;
+            let chain_height = chain_res?;
             // An obsolete wallet must refresh rather than wait for an index
             // against a chain snapshot it cannot authorize in the first place.
             if chain_height < captured_height || chain_height > captured_height.saturating_add(2) {
                 return Err(Failure("review_stale"));
             }
-            let indexed = ord
-                .get_bounded_cpfp_height()
-                .await
-                .map_err(|_| Failure("indexer_unavailable"))?;
+            let indexed = ord_res.map_err(|_| Failure("indexer_unavailable"))?;
             Ok((chain_height, indexed))
         },
         SyncSleeper::sleep,
@@ -499,6 +586,8 @@ impl AncestryEvidence {
         exempt_required: &BTreeSet<Txid>,
     ) -> std::result::Result<Self, ResolveFailure> {
         let mut origin = None;
+        let use_batch_outspends =
+            crate::restore_batch::restore_batch_lookup_supported(chain.url());
         Self::resolve_inner(
             chain,
             targets,
@@ -506,6 +595,7 @@ impl AncestryEvidence {
             ord_height,
             supplied,
             exempt_required,
+            use_batch_outspends,
             &mut origin,
         )
         .await
@@ -514,6 +604,7 @@ impl AncestryEvidence {
             origin,
         })
     }
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // Cohesive wave-based concurrent prefetch with deterministic verification.
     async fn resolve_inner(
         chain: &esplora_client::AsyncClient<SyncSleeper>,
         targets: &BTreeMap<OutPoint, TxOut>,
@@ -521,8 +612,12 @@ impl AncestryEvidence {
         ord_height: u32,
         supplied: &SuppliedParents,
         exempt_required: &BTreeSet<Txid>,
+        use_batch_outspends: bool,
         failure_origin: &mut Option<OutPoint>,
     ) -> Result<Self> {
+        use futures_util::{stream, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let mut evidence = Self {
             transactions: BTreeMap::new(),
             roots: BTreeMap::new(),
@@ -532,165 +627,395 @@ impl AncestryEvidence {
             spends: BTreeMap::new(),
         };
         let started = wasm_now_secs();
-        let mut queue: Vec<_> = targets
+        let mut wave: Vec<_> = targets
             .keys()
-            .rev()
             .map(|op| (*op, Vec::<Txid>::new(), None::<(Txid, usize)>, *op))
             .collect();
         let mut seen = BTreeSet::new();
         let mut expanded = BTreeSet::new();
+        let mut block_hashes: HashMap<u32, bitcoin::BlockHash> = HashMap::new();
         let mut total_bytes = supplied.bodies.values().try_fold(0usize, |sum, b| {
             sum.checked_add(b.len())
                 .filter(|n| *n <= MAX_BYTES)
                 .ok_or_else(limit)
         })?;
         let mut pending_vsize = 0usize;
-        while let Some((op, path, expected_spender, origin)) = queue.pop() {
-            *failure_origin = Some(origin);
+
+        while !wave.is_empty() {
             let now = wasm_now_secs();
             if now < started || now - started > MAX_LIFETIME {
+                *failure_origin = Some(wave[0].3);
                 return Err(Failure("review_stale"));
             }
-            if path.len() > MAX_ANCESTORS {
-                return Err(limit());
-            }
-            if path.contains(&op.txid) {
-                return Err(inconsistent());
-            }
-            if let Some(spender) = expected_spender {
-                if evidence
-                    .spends
-                    .insert(op, spender)
-                    .is_some_and(|old| old != spender)
+
+            // Collect unique txids and outpoints eligible for this wave while respecting
+            // depth, cycle, and total transaction bounds before issuing network reads.
+            let mut txids_to_fetch: Vec<Txid> = Vec::new();
+            let mut txids_seen: BTreeSet<Txid> = BTreeSet::new();
+            let mut ops_to_fetch: Vec<OutPoint> = Vec::new();
+            let mut ops_seen: BTreeSet<OutPoint> = BTreeSet::new();
+            for (op, path, _, _) in &wave {
+                if path.len() > MAX_ANCESTORS || path.contains(&op.txid) {
+                    continue;
+                }
+                if !evidence.transactions.contains_key(&op.txid)
+                    && evidence.transactions.len() + txids_to_fetch.len()
+                        < MAX_ANCESTORS + MAX_ROOTS
+                    && txids_seen.insert(op.txid)
                 {
-                    return Err(inconsistent());
+                    txids_to_fetch.push(op.txid);
                 }
-                if targets.contains_key(&op) {
-                    return Err(inconsistent());
+                if ops_seen.insert(*op) {
+                    ops_to_fetch.push(*op);
                 }
             }
-            if !evidence.transactions.contains_key(&op.txid) {
-                if evidence.transactions.len() >= MAX_ANCESTORS + MAX_ROOTS {
-                    return Err(limit());
+
+            // Only fetch `/tx/{id}/raw` eagerly alongside `/status` when this wave cannot
+            // exceed the `MAX_ANCESTORS` unconfirmed ceiling, preserving the guarantee that
+            // ancestor 26 is refused before fetching its raw body.
+            let can_eager_fetch_raw =
+                evidence.unconfirmed.len().saturating_add(txids_to_fetch.len()) <= MAX_ANCESTORS;
+            let wave_remaining = MAX_BYTES.saturating_sub(total_bytes);
+            let raw_cap = MAX_BODY.min(wave_remaining);
+            let wave_bytes = AtomicUsize::new(total_bytes);
+
+            let fetch_raw = |txid: Txid| {
+                let wave_bytes = &wave_bytes;
+                async move {
+                    if wave_bytes.load(Ordering::Relaxed) >= MAX_BYTES {
+                        return None;
+                    }
+                    let res = chain
+                        .get_bounded_bytes(&format!("/tx/{txid}/raw"), raw_cap)
+                        .await
+                        .map_err(|error| {
+                            if matches!(error, esplora_client::Error::InvalidResponse) {
+                                limit()
+                            } else {
+                                Failure("backend_unavailable")
+                            }
+                        });
+                    if let Ok(Some(ref bytes)) = res {
+                        wave_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+                    }
+                    Some(res)
                 }
-                let status = json_optional::<esplora_client::TxStatus>(
-                    chain,
-                    &format!("/tx/{}/status", op.txid),
-                )
-                .await?;
-                let confirmed = status.as_ref().is_some_and(|status| status.confirmed);
-                if !confirmed && evidence.unconfirmed.len() >= MAX_ANCESTORS {
-                    return Err(limit());
+            };
+
+            let mut wave_statuses: HashMap<Txid, Result<Option<esplora_client::TxStatus>>> =
+                HashMap::new();
+            let mut wave_raws: HashMap<Txid, Result<Option<Vec<u8>>>> = HashMap::new();
+            let mut wave_outspends: HashMap<OutPoint, Result<Option<esplora_client::OutputStatus>>> =
+                HashMap::new();
+
+            if can_eager_fetch_raw {
+                let tx_fetches = stream::iter(txids_to_fetch.iter().copied().map(|txid| {
+                    async move {
+                        let (status, raw) = futures_util::future::join(
+                            json_optional::<esplora_client::TxStatus>(
+                                chain,
+                                &format!("/tx/{txid}/status"),
+                            ),
+                            fetch_raw(txid),
+                        )
+                        .await;
+                        (txid, status, raw)
+                    }
+                }))
+                .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
+                .collect::<Vec<_>>();
+
+                let outspend_fetches =
+                    fetch_outspends_wave(chain, &ops_to_fetch, use_batch_outspends);
+
+                let (tx_results, outspend_results) =
+                    futures_util::future::join(tx_fetches, outspend_fetches).await;
+                for (txid, status, raw) in tx_results {
+                    wave_statuses.insert(txid, status);
+                    if let Some(raw) = raw {
+                        wave_raws.insert(txid, raw);
+                    }
                 }
-                let remaining = MAX_BYTES.checked_sub(total_bytes).ok_or_else(limit)?;
-                let fetched = chain
-                    .get_bounded_bytes(&format!("/tx/{}/raw", op.txid), MAX_BODY.min(remaining))
-                    .await
-                    .map_err(|error| {
-                        if matches!(error, esplora_client::Error::InvalidResponse) {
-                            limit()
-                        } else {
-                            Failure("backend_unavailable")
+                wave_outspends.extend(outspend_results);
+            } else {
+                // Boundary path: check status first so an excess unconfirmed ancestor never
+                // fetches its raw transaction body.
+                let status_results = stream::iter(txids_to_fetch.iter().copied().map(|txid| {
+                    async move {
+                        let status = json_optional::<esplora_client::TxStatus>(
+                            chain,
+                            &format!("/tx/{txid}/status"),
+                        )
+                        .await;
+                        (txid, status)
+                    }
+                }))
+                .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+                for (txid, status) in status_results {
+                    wave_statuses.insert(txid, status);
+                }
+
+                let mut remaining_unconfirmed =
+                    MAX_ANCESTORS.saturating_sub(evidence.unconfirmed.len());
+                let mut raw_txids = Vec::new();
+                for &txid in &txids_to_fetch {
+                    if let Some(Ok(status)) = wave_statuses.get(&txid) {
+                        let confirmed = status.as_ref().is_some_and(|s| s.confirmed);
+                        if confirmed {
+                            raw_txids.push(txid);
+                        } else if remaining_unconfirmed > 0 {
+                            remaining_unconfirmed -= 1;
+                            raw_txids.push(txid);
                         }
-                    })?;
-                let raw = if let Some(raw) = fetched {
-                    total_bytes = total_bytes
-                        .checked_add(raw.len())
-                        .filter(|n| *n <= MAX_BYTES)
-                        .ok_or_else(limit)?;
-                    if status.is_none() {
-                        return Err(Failure("status_unavailable"));
                     }
-                    raw
-                } else {
-                    if confirmed {
-                        return Err(inconsistent());
-                    }
-                    evidence.unpublished.insert(op.txid);
-                    supplied
-                        .bodies
-                        .get(&op.txid)
-                        .cloned()
-                        .ok_or_else(unavailable)?
-                };
-                let tx = authenticate(&raw, op.txid)?;
-                if confirmed {
-                    let status = status.as_ref().ok_or(Failure("status_unavailable"))?;
-                    let height = status.block_height.ok_or(Failure("status_unavailable"))?;
-                    let block = status.block_hash.ok_or(Failure("status_unavailable"))?;
-                    if height > chain_height {
-                        return Err(inconsistent());
-                    }
-                    if height > ord_height {
-                        return Err(Failure("indexer_stale"));
-                    }
-                    if block_hash(chain, height).await? != block {
-                        return Err(Failure("chain_mismatch"));
-                    }
-                    evidence.confirmed.insert(op.txid);
-                } else {
-                    if tx.is_coinbase() {
-                        return Err(inconsistent());
-                    }
-                    pending_vsize = pending_vsize
-                        .checked_add(tx.vsize())
-                        .filter(|n| *n <= MAX_VBYTES)
-                        .ok_or_else(limit)?;
-                    evidence.unconfirmed.insert(op.txid);
                 }
-                evidence.transactions.insert(op.txid, tx);
+
+                let allowed_raw: BTreeSet<Txid> = raw_txids.iter().copied().collect();
+                let eligible_ops: Vec<OutPoint> = ops_to_fetch
+                    .iter()
+                    .copied()
+                    .filter(|op| {
+                        evidence.transactions.contains_key(&op.txid)
+                            || allowed_raw.contains(&op.txid)
+                    })
+                    .collect();
+
+                let raw_fetches = stream::iter(raw_txids.into_iter().map(|txid| async move {
+                    let raw = fetch_raw(txid).await;
+                    (txid, raw)
+                }))
+                .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
+                .collect::<Vec<_>>();
+
+                let outspend_fetches =
+                    fetch_outspends_wave(chain, &eligible_ops, use_batch_outspends);
+
+                let (raw_results, outspend_results) =
+                    futures_util::future::join(raw_fetches, outspend_fetches).await;
+                for (txid, raw) in raw_results {
+                    if let Some(raw) = raw {
+                        wave_raws.insert(txid, raw);
+                    }
+                }
+                wave_outspends.extend(outspend_results);
             }
-            let tx = &evidence.transactions[&op.txid];
-            let output = tx
-                .output
-                .get(op.vout as usize)
-                .ok_or(Failure("prevout_mismatch"))?;
-            if targets.get(&op).is_some_and(|expected| expected != output) {
-                return Err(Failure("prevout_mismatch"));
+
+            // Concurrently prefetch unique uncached block hashes needed by confirmed txs in this wave.
+            let mut heights_to_fetch: BTreeSet<u32> = BTreeSet::new();
+            for status_res in wave_statuses.values() {
+                if let Ok(Some(status)) = status_res {
+                    if status.confirmed {
+                        if let Some(h) = status.block_height {
+                            if h <= chain_height
+                                && h <= ord_height
+                                && !block_hashes.contains_key(&h)
+                            {
+                                heights_to_fetch.insert(h);
+                            }
+                        }
+                    }
+                }
             }
-            // Unpublished candidates may spend roots that are currently unspent.
-            // They may never override an observed different spender. Missing
-            // observations are allowed only for the candidate's own outputs.
-            let observed = json_optional::<esplora_client::OutputStatus>(
-                chain,
-                &format!("/tx/{}/outspend/{}", op.txid, op.vout),
-            )
-            .await?;
-            match (expected_spender, observed) {
-                (Some((id, vin)), Some(status)) if status.spent => {
-                    if status.txid != Some(id) || status.vin != Some(vin as u64) {
+            let mut wave_block_errors: HashMap<u32, Failure> = HashMap::new();
+            if !heights_to_fetch.is_empty() {
+                let hash_results = stream::iter(heights_to_fetch.into_iter().map(|h| async move {
+                    (h, block_hash(chain, h).await)
+                }))
+                .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+                for (h, res) in hash_results {
+                    match res {
+                        Ok(hash) => {
+                            block_hashes.insert(h, hash);
+                        }
+                        Err(err) => {
+                            wave_block_errors.insert(h, err);
+                        }
+                    }
+                }
+            }
+
+            // Deterministic sequential verification in original order.
+            let mut next_wave = Vec::new();
+            for (op, path, expected_spender, origin) in wave {
+                *failure_origin = Some(origin);
+                let now = wasm_now_secs();
+                if now < started || now - started > MAX_LIFETIME {
+                    return Err(Failure("review_stale"));
+                }
+                if path.len() > MAX_ANCESTORS {
+                    return Err(limit());
+                }
+                if path.contains(&op.txid) {
+                    return Err(inconsistent());
+                }
+                if let Some(spender) = expected_spender {
+                    if evidence
+                        .spends
+                        .insert(op, spender)
+                        .is_some_and(|old| old != spender)
+                    {
+                        return Err(inconsistent());
+                    }
+                    if targets.contains_key(&op) {
+                        return Err(inconsistent());
+                    }
+                }
+                if !evidence.transactions.contains_key(&op.txid) {
+                    if evidence.transactions.len() >= MAX_ANCESTORS + MAX_ROOTS {
+                        return Err(limit());
+                    }
+                    let status = match wave_statuses.remove(&op.txid) {
+                        Some(res) => res?,
+                        None => {
+                            json_optional::<esplora_client::TxStatus>(
+                                chain,
+                                &format!("/tx/{}/status", op.txid),
+                            )
+                            .await?
+                        }
+                    };
+                    let confirmed = status.as_ref().is_some_and(|status| status.confirmed);
+                    if !confirmed && evidence.unconfirmed.len() >= MAX_ANCESTORS {
+                        return Err(limit());
+                    }
+                    let remaining = MAX_BYTES.checked_sub(total_bytes).ok_or_else(limit)?;
+                    let fetched = match wave_raws.remove(&op.txid) {
+                        Some(res) => res?,
+                        None => chain
+                            .get_bounded_bytes(
+                                &format!("/tx/{}/raw", op.txid),
+                                MAX_BODY.min(remaining),
+                            )
+                            .await
+                            .map_err(|error| {
+                                if matches!(error, esplora_client::Error::InvalidResponse) {
+                                    limit()
+                                } else {
+                                    Failure("backend_unavailable")
+                                }
+                            })?,
+                    };
+                    let raw = if let Some(raw) = fetched {
+                        total_bytes = total_bytes
+                            .checked_add(raw.len())
+                            .filter(|n| *n <= MAX_BYTES)
+                            .ok_or_else(limit)?;
+                        if status.is_none() {
+                            return Err(Failure("status_unavailable"));
+                        }
+                        raw
+                    } else {
+                        if confirmed {
+                            return Err(inconsistent());
+                        }
+                        evidence.unpublished.insert(op.txid);
+                        supplied
+                            .bodies
+                            .get(&op.txid)
+                            .cloned()
+                            .ok_or_else(unavailable)?
+                    };
+                    let tx = authenticate(&raw, op.txid)?;
+                    if confirmed {
+                        let status = status.as_ref().ok_or(Failure("status_unavailable"))?;
+                        let height = status.block_height.ok_or(Failure("status_unavailable"))?;
+                        let block = status.block_hash.ok_or(Failure("status_unavailable"))?;
+                        if height > chain_height {
+                            return Err(inconsistent());
+                        }
+                        if height > ord_height {
+                            return Err(Failure("indexer_stale"));
+                        }
+                        let expected_block = if let Some(&cached) = block_hashes.get(&height) {
+                            cached
+                        } else if let Some(&err) = wave_block_errors.get(&height) {
+                            return Err(err);
+                        } else {
+                            let h = block_hash(chain, height).await?;
+                            block_hashes.insert(height, h);
+                            h
+                        };
+                        if expected_block != block {
+                            return Err(Failure("chain_mismatch"));
+                        }
+                        evidence.confirmed.insert(op.txid);
+                    } else {
+                        if tx.is_coinbase() {
+                            return Err(inconsistent());
+                        }
+                        pending_vsize = pending_vsize
+                            .checked_add(tx.vsize())
+                            .filter(|n| *n <= MAX_VBYTES)
+                            .ok_or_else(limit)?;
+                        evidence.unconfirmed.insert(op.txid);
+                    }
+                    evidence.transactions.insert(op.txid, tx);
+                }
+                let tx = &evidence.transactions[&op.txid];
+                let output = tx
+                    .output
+                    .get(op.vout as usize)
+                    .ok_or(Failure("prevout_mismatch"))?;
+                if targets.get(&op).is_some_and(|expected| expected != output) {
+                    return Err(Failure("prevout_mismatch"));
+                }
+                // Unpublished candidates may spend roots that are currently unspent.
+                // They may never override an observed different spender. Missing
+                // observations are allowed only for the candidate's own outputs.
+                let observed = match wave_outspends.get(&op) {
+                    Some(Ok(status)) => status.clone(),
+                    Some(Err(err)) => return Err(*err),
+                    None => {
+                        json_optional::<esplora_client::OutputStatus>(
+                            chain,
+                            &format!("/tx/{}/outspend/{}", op.txid, op.vout),
+                        )
+                        .await?
+                    }
+                };
+                match (expected_spender, observed) {
+                    (Some((id, vin)), Some(status)) if status.spent => {
+                        if status.txid != Some(id) || status.vin != Some(vin as u64) {
+                            return Err(Failure("outpoint_spent"));
+                        }
+                    }
+                    (Some((id, _)), Some(_)) if !evidence.unpublished.contains(&id) => {
                         return Err(Failure("outpoint_spent"));
                     }
+                    (None, Some(status)) if status.spent => {
+                        return Err(Failure("outpoint_spent"));
+                    }
+                    (_, None) if !evidence.unpublished.contains(&op.txid) => {
+                        return Err(Failure("status_unavailable"));
+                    }
+                    _ => {}
                 }
-                (Some((id, _)), Some(_)) if !evidence.unpublished.contains(&id) => {
-                    return Err(Failure("outpoint_spent"))
+                if !seen.insert(op) {
+                    continue;
                 }
-                (None, Some(status)) if status.spent => return Err(Failure("outpoint_spent")),
-                (_, None) if !evidence.unpublished.contains(&op.txid) => {
-                    return Err(Failure("status_unavailable"))
+                if evidence.confirmed.contains(&op.txid) {
+                    if evidence.roots.len() >= MAX_ROOTS {
+                        return Err(limit());
+                    }
+                    evidence.roots.insert(op, output.clone());
+                } else if expanded.insert(op.txid) {
+                    let mut path = path;
+                    path.push(op.txid);
+                    for (index, input) in tx.input.iter().enumerate() {
+                        next_wave.push((
+                            input.previous_output,
+                            path.clone(),
+                            Some((op.txid, index)),
+                            origin,
+                        ));
+                    }
                 }
-                _ => {}
             }
-            if !seen.insert(op) {
-                continue;
-            }
-            if evidence.confirmed.contains(&op.txid) {
-                if evidence.roots.len() >= MAX_ROOTS {
-                    return Err(limit());
-                }
-                evidence.roots.insert(op, output.clone());
-            } else if expanded.insert(op.txid) {
-                let mut path = path;
-                path.push(op.txid);
-                for (index, input) in tx.input.iter().enumerate().rev() {
-                    queue.push((
-                        input.previous_output,
-                        path.clone(),
-                        Some((op.txid, index)),
-                        origin,
-                    ));
-                }
-            }
+            wave = next_wave;
         }
         *failure_origin = None;
         if supplied

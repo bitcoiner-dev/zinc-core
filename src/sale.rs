@@ -604,20 +604,51 @@ impl SaleReviewCapture {
         if height < self.context.height || height > self.context.height.saturating_add(2) {
             return Err(crate::review_facts::blocked("review_stale", None, false));
         }
+        use futures_util::{stream, StreamExt};
+        const SALE_FETCH_CONCURRENCY: usize = 8;
+
+        let unique_txids: BTreeSet<Txid> = self.roots.keys().map(|op| op.txid).collect();
+        let tx_fetches = stream::iter(unique_txids.into_iter().map(|txid| {
+            let chain = &chain;
+            async move {
+                let (tx_res, status_res) = futures_util::future::join(
+                    chain.get_tx(&txid),
+                    chain.get_tx_status(&txid),
+                )
+                .await;
+                (txid, tx_res, status_res)
+            }
+        }))
+        .buffer_unordered(SALE_FETCH_CONCURRENCY)
+        .collect::<Vec<_>>();
+
+        let root_ops: Vec<OutPoint> = self.roots.keys().copied().collect();
+        let use_batch_outspends =
+            crate::restore_batch::restore_batch_lookup_supported(chain.url());
+        let outspend_fetches =
+            crate::ancestry::fetch_outspends_wave(&chain, &root_ops, use_batch_outspends);
+
+        let (tx_results, fetched_outspends) =
+            futures_util::future::join(tx_fetches, outspend_fetches).await;
+
+        let mut fetched_txs: BTreeMap<Txid, (Result<Option<Transaction>, _>, Result<_, _>)> =
+            BTreeMap::new();
+        for (txid, tx_res, status_res) in tx_results {
+            fetched_txs.insert(txid, (tx_res, status_res));
+        }
+
         let mut transactions = BTreeMap::new();
         for (outpoint, expected) in &self.roots {
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 transactions.entry(outpoint.txid)
             {
-                let tx = chain
-                    .get_tx(&outpoint.txid)
-                    .await
+                let (tx_res, status_res) = fetched_txs
+                    .remove(&outpoint.txid)
+                    .ok_or("sale.backend_unavailable")?;
+                let tx = tx_res
                     .map_err(|_| "sale.backend_unavailable")?
                     .ok_or("sale.prevout_unverified")?;
-                let status = chain
-                    .get_tx_status(&outpoint.txid)
-                    .await
-                    .map_err(|_| "sale.backend_unavailable")?;
+                let status = status_res.map_err(|_| "sale.backend_unavailable")?;
                 if tx.compute_txid() != outpoint.txid
                     || !status.confirmed
                     || status
@@ -628,14 +659,17 @@ impl SaleReviewCapture {
                 }
                 slot.insert(tx);
             }
+            let spent_res = fetched_outspends
+                .get(outpoint)
+                .ok_or("sale.backend_unavailable")?;
             if transactions[&outpoint.txid]
                 .output
                 .get(outpoint.vout as usize)
                 != Some(expected)
-                || chain
-                    .get_output_status(&outpoint.txid, u64::from(outpoint.vout))
-                    .await
+                || spent_res
+                    .as_ref()
                     .map_err(|_| "sale.backend_unavailable")?
+                    .as_ref()
                     .is_none_or(|s| s.spent)
             {
                 return Err("sale.prevout_unverified".into());

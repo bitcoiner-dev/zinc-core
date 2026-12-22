@@ -1122,13 +1122,11 @@ impl PurchaseReviewCapture {
         }
         // Both explicit and generic reviews use the same network/tip anchors.
         let read_hash = |height| crate::ancestry::block_hash(&chain, height);
-        if read_hash(0)
-            .await
-            .map_err(|error| self.blocked(error.0, None))?
+        let (genesis_res, context_tip_res) =
+            futures_util::future::join(read_hash(0), read_hash(self.context.height)).await;
+        if genesis_res.map_err(|error| self.blocked(error.0, None))?
             != bitcoin::blockdata::constants::genesis_block(self.network).block_hash()
-            || read_hash(self.context.height)
-                .await
-                .map_err(|error| self.blocked(error.0, None))?
+            || context_tip_res.map_err(|error| self.blocked(error.0, None))?
                 != self.context.tip_hash
         {
             return Err(self.blocked("chain_mismatch", None));

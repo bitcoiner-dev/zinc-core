@@ -530,3 +530,209 @@ async fn limited_review_direct_statuses_distinguish_confirmed_pending_absent_and
         m.assert_async().await;
     }
 }
+
+#[tokio::test]
+#[ignore = "latency benchmark — run with --ignored --nocapture"]
+async fn psbt_review_latency_benchmark() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn run_case(
+        name: &str,
+        root_count: usize,
+        shared_blocks: usize,
+        rtt_ms: u64,
+        use_batch_outspends: bool,
+    ) {
+        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut targets = BTreeMap::new();
+
+        for h in 0..shared_blocks {
+            let height = 800_000 + h as u32;
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[0] = (h + 1) as u8;
+            let hash = bitcoin::BlockHash::from_byte_array(hash_bytes);
+            routes.insert(format!("/block-height/{height}"), hash.to_string().into_bytes());
+        }
+
+        for i in 0..root_count {
+            let mut seed = [0u8; 32];
+            seed[0] = (i & 0xff) as u8;
+            seed[1] = ((i >> 8) + 1) as u8;
+            let parent_tx = tx(vec![OutPoint::new(Txid::from_byte_array(seed), 0)], &[50_000 + i as u64]);
+            let id = parent_tx.compute_txid();
+            let block_idx = i % shared_blocks;
+            let height = 800_000 + block_idx as u32;
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[0] = (block_idx + 1) as u8;
+            let block_hash = bitcoin::BlockHash::from_byte_array(hash_bytes).to_string();
+
+            routes.insert(format!("/tx/{id}/raw"), bitcoin::consensus::serialize(&parent_tx));
+            routes.insert(
+                format!("/tx/{id}/status"),
+                serde_json::json!({
+                    "confirmed": true,
+                    "block_height": height,
+                    "block_hash": block_hash
+                })
+                .to_string()
+                .into_bytes(),
+            );
+            routes.insert(
+                format!("/tx/{id}/outspend/0"),
+                b"{\"spent\":false}".to_vec(),
+            );
+            targets.insert(OutPoint::new(id, 0), parent_tx.output[0].clone());
+        }
+
+        let routes = Arc::new(routes);
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes_srv = routes.clone();
+        let reqs_srv = reqs.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = routes_srv.clone();
+                let reqs = reqs_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        reqs.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(std::time::Duration::from_millis(rtt_ms)).await;
+                        let dynamic_body: Option<Vec<u8>> = if let Some(txids_q) =
+                            path.strip_prefix("/txs/outspends?txids=")
+                        {
+                            let count = txids_q.split(',').filter(|s| !s.is_empty()).count();
+                            let entries: Vec<&str> = vec!["[{\"spent\":false}]"; count];
+                            Some(format!("[{}]", entries.join(",")).into_bytes())
+                        } else {
+                            None
+                        };
+                        let (status, body) = if let Some(ref bytes) = dynamic_body {
+                            ("200 OK", bytes.as_slice())
+                        } else {
+                            match routes.get(path) {
+                                Some(bytes) => ("200 OK", bytes.as_slice()),
+                                None => ("404 Not Found", b"not found".as_slice()),
+                            }
+                        };
+                        let header = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(header.as_bytes()).await.is_err()
+                            || stream.write_all(body).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let chain = crate::builder::configured_esplora_client(&url).unwrap();
+        let supplied = SuppliedParents {
+            bodies: BTreeMap::new(),
+            required: BTreeSet::new(),
+        };
+        let mut origin = None;
+        let started = std::time::Instant::now();
+        let evidence = AncestryEvidence::resolve_inner(
+            &chain,
+            &targets,
+            800_100,
+            800_100,
+            &supplied,
+            &BTreeSet::new(),
+            use_batch_outspends,
+            &mut origin,
+        )
+        .await
+        .expect("ancestry resolve should succeed");
+        let elapsed_ms = started.elapsed().as_millis();
+        assert_eq!(evidence.roots.len(), root_count);
+        let total_reqs = reqs.load(Ordering::Relaxed);
+        let mode = if use_batch_outspends { "hosted-batch" } else { "custom      " };
+        println!(
+            "{name:<38} | {mode} | reqs={total_reqs:>3} | wall={elapsed_ms:>5} ms ({rtt_ms}ms RTT)"
+        );
+        server_task.abort();
+    }
+
+    println!("\n=== PSBT REVIEW (ANCESTRY) LATENCY BENCHMARK ===");
+    for rtt_ms in [25, 80] {
+        for use_batch in [false, true] {
+            run_case("1-input Purchase PSBT", 1, 1, rtt_ms, use_batch).await;
+            run_case("10-input Marketplace Sweep (3 blocks)", 10, 3, rtt_ms, use_batch).await;
+            run_case("25-input Heavy Batch PSBT (5 blocks)", 25, 5, rtt_ms, use_batch).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn fetch_outspends_wave_batches_when_enabled_and_falls_back_on_error() {
+    let mut server = mockito::Server::new_async().await;
+    let tx_a = Txid::from_byte_array([0xaa; 32]);
+    let tx_b = Txid::from_byte_array([0xbb; 32]);
+    let ops = [OutPoint::new(tx_a, 0), OutPoint::new(tx_b, 1)];
+
+    // 1. Batch success: 1 `/txs/outspends?txids=...` request covers both outpoints.
+    let batch_mock = server
+        .mock("GET", format!("/txs/outspends?txids={tx_a},{tx_b}").as_str())
+        .with_body(r#"[[{"spent":false}],[{"spent":true},{"spent":false}]]"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let chain = crate::builder::configured_esplora_client(&server.url()).unwrap();
+    let res = fetch_outspends_wave(&chain, &ops, true).await;
+    batch_mock.assert_async().await;
+    assert_eq!(res[&ops[0]].as_ref().unwrap().as_ref().unwrap().spent, false);
+    assert_eq!(res[&ops[1]].as_ref().unwrap().as_ref().unwrap().spent, false);
+
+    // 2. Batch error (e.g. 404 or >1 MiB): seamlessly falls back to per-outpoint reads.
+    let mut fallback_server = mockito::Server::new_async().await;
+    let fail_batch = fallback_server
+        .mock("GET", format!("/txs/outspends?txids={tx_a},{tx_b}").as_str())
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+    let single_a = fallback_server
+        .mock("GET", format!("/tx/{tx_a}/outspend/0").as_str())
+        .with_body(r#"{"spent":false}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let single_b = fallback_server
+        .mock("GET", format!("/tx/{tx_b}/outspend/1").as_str())
+        .with_body(r#"{"spent":true}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let fallback_chain = crate::builder::configured_esplora_client(&fallback_server.url()).unwrap();
+    let fallback_res = fetch_outspends_wave(&fallback_chain, &ops, true).await;
+    fail_batch.assert_async().await;
+    single_a.assert_async().await;
+    single_b.assert_async().await;
+    assert_eq!(fallback_res[&ops[0]].as_ref().unwrap().as_ref().unwrap().spent, false);
+    assert_eq!(fallback_res[&ops[1]].as_ref().unwrap().as_ref().unwrap().spent, true);
+}
