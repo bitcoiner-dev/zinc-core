@@ -1933,6 +1933,38 @@ async fn streaming_never_hides_invalid_transaction_evidence() {
     }
 }
 
+#[test]
+fn from_complete_read_validates_2000_outputs_linearly() {
+    let w = wallet();
+    let script = w.vault_wallet.peek_address(KeychainKind::External, 0).script_pubkey();
+    let mut tx_update = bdk_chain::TxUpdate::default();
+    let mut outputs = BTreeMap::new();
+    for i in 0u32..2_000 {
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::from_consensus(i),
+            input: vec![TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([1; 32]), i),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000 + u64::from(i)),
+                script_pubkey: script.clone(),
+            }],
+        };
+        let txid = tx.compute_txid();
+        outputs.insert(OutPoint::new(txid, 0), tx.output[0].clone());
+        tx_update.txs.push(std::sync::Arc::new(tx));
+    }
+    let update = bdk_wallet::Update {
+        tx_update,
+        ..Default::default()
+    };
+    let active_scripts = BTreeSet::from([script]);
+    let built = CurrentStateUpdate::from_complete_read(update, outputs, active_scripts).unwrap();
+    assert_eq!(built.outputs.len(), 2_000);
+}
+
 #[path = "reuse.rs"]
 mod reuse;
 

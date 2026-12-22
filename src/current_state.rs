@@ -333,12 +333,15 @@ impl CurrentStateUpdate {
         outputs: BTreeMap<OutPoint, TxOut>,
         active_scripts: BTreeSet<ScriptBuf>,
     ) -> Result<Self, String> {
+        let txs_by_id: std::collections::HashMap<bitcoin::Txid, &bitcoin::Transaction> = update
+            .tx_update
+            .txs
+            .iter()
+            .map(|tx| (tx.compute_txid(), tx.as_ref()))
+            .collect();
         for (op, output) in &outputs {
-            let tx = update
-                .tx_update
-                .txs
-                .iter()
-                .find(|tx| tx.compute_txid() == op.txid)
+            let tx = txs_by_id
+                .get(&op.txid)
                 .ok_or("Missing current-output funding transaction")?;
             if tx.output.get(op.vout as usize) != Some(output) {
                 return Err("Current-output funding transaction mismatch".into());
