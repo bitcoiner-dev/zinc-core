@@ -27,6 +27,7 @@ pub(super) const BULK_TXS_MIN_MISSING: usize = 16;
 /// At 25 txs/page, ratio <= 8 guarantees <= ~0.32x requests vs single reads.
 pub(super) const BULK_TXS_MAX_RATIO: usize = 8;
 const CHAIN_TXS_PAGE_SIZE: usize = 25;
+const CHAIN_TXS_PAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct ScriptFundingCandidate {
     pub script: ScriptBuf,
@@ -111,7 +112,14 @@ async fn prefetch_script_bodies(
             if remaining.is_empty() {
                 break;
             }
-            let page = match client.scripthash_txs_chain(&candidate.script, cursor).await {
+            let page = match client
+                .scripthash_txs_chain_bounded(
+                    &candidate.script,
+                    cursor,
+                    CHAIN_TXS_PAGE_MAX_BYTES,
+                )
+                .await
+            {
                 Ok(page) => page,
                 Err(esplora_client::Error::HttpResponse {
                     status: 404 | 405 | 501,
@@ -196,8 +204,10 @@ pub(super) async fn read_with_script_candidates(
     } else {
         client.clone()
     };
+    // `/scripthash/{h}/txs/chain` is mutable (new confirmed txs change page 1),
+    // so always read it through the original client rather than `for_funding_bodies()`.
     let mut prefetched =
-        prefetch_script_bodies(&body_client, script_candidates, &bodies, statuses).await?;
+        prefetch_script_bodies(client, script_candidates, &bodies, statuses).await?;
     // BTreeMap iteration keeps every transaction's wallet outputs together.
     let mut ids: Vec<_> = outputs.keys().map(|op| op.txid).collect();
     ids.dedup();

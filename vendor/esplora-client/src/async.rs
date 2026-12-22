@@ -806,6 +806,32 @@ impl<S: Sleeper> AsyncClient<S> {
         self.get_response_json(&path).await
     }
 
+    /// Like [`Self::scripthash_txs_chain`], bounding decoded response bytes to
+    /// prevent oversized pages from exhausting memory on native or WASM hosts.
+    pub async fn scripthash_txs_chain_bounded(
+        &self,
+        script: &Script,
+        last_seen: Option<Txid>,
+        max_bytes: usize,
+    ) -> Result<Vec<Tx>, Error> {
+        let script_hash = sha256::Hash::hash(script.as_bytes());
+        let path = match last_seen {
+            Some(last_seen) => format!("/scripthash/{script_hash:x}/txs/chain/{last_seen}"),
+            None => format!("/scripthash/{script_hash:x}/txs/chain"),
+        };
+        let response = self
+            .get_with_retry(&format!("{}{path}", self.url))
+            .await?;
+        if !response.status().is_success() {
+            return Err(Error::HttpResponse {
+                status: response.status().as_u16(),
+                message: "scripthash chain txs read failed".into(),
+            });
+        }
+        let bytes = Self::bounded_bytes(response, max_bytes).await?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
+    }
+
     /// Get statistics about the mempool.
     pub async fn get_mempool_stats(&self) -> Result<MempoolStats, Error> {
         self.get_response_json("/mempool").await
