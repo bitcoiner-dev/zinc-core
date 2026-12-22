@@ -558,6 +558,74 @@ pub async fn fetch_esplora_with_known_activity(
     .await
 }
 
+/// Sync both Taproot and optional Payment roles in one atomic tip-checked
+/// session, deduplicating `/blocks/tip/hash`, `/blocks`, and shared
+/// `/block-height/{h}` reads across roles.
+#[cfg(feature = "network")]
+pub async fn fetch_esplora_wallet(
+    client: &esplora_client::AsyncClient<SyncSleeper>,
+    requests: EsploraSyncRequest,
+    stop_gap: usize,
+    parallel_requests: usize,
+) -> Result<(CurrentStateUpdate, Option<CurrentStateUpdate>), CurrentStateError> {
+    let batches = client.url().trim_end_matches('/') == "https://esplora.zincwallet.app";
+    fetch_esplora_wallet_with_policy(client, requests, stop_gap, parallel_requests, batches).await
+}
+
+/// Sync both Taproot and optional Payment roles in one atomic tip-checked
+/// session with an explicit batch-outspends policy.
+#[cfg(feature = "network")]
+pub async fn fetch_esplora_wallet_with_policy(
+    client: &esplora_client::AsyncClient<SyncSleeper>,
+    requests: EsploraSyncRequest,
+    stop_gap: usize,
+    parallel_requests: usize,
+    batch_outspends: bool,
+) -> Result<(CurrentStateUpdate, Option<CurrentStateUpdate>), CurrentStateError> {
+    if stop_gap == 0 || parallel_requests == 0 {
+        return Err(CurrentStateError::Invalid("zero scan bound"));
+    }
+    let initial_timing =
+        crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::InitialTip);
+    let initial_tip = client.get_tip_hash().await?;
+    initial_timing.finish();
+    let mut shared = bdk_esplora::SharedChainReads::default();
+    let taproot = fetch_role_with_shared_chain(
+        client,
+        requests.taproot,
+        &requests.active_scripts,
+        stop_gap,
+        parallel_requests,
+        batch_outspends,
+        initial_tip,
+        &mut shared,
+    )
+    .await?;
+    let payment = match requests.payment {
+        Some(req) => Some(
+            fetch_role_with_shared_chain(
+                client,
+                req,
+                &requests.active_scripts,
+                stop_gap,
+                parallel_requests,
+                batch_outspends,
+                initial_tip,
+                &mut shared,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let final_timing =
+        crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::FinalTip);
+    if client.get_tip_hash().await? != initial_tip {
+        return Err(CurrentStateError::Invalid("chain changed during read"));
+    }
+    final_timing.finish();
+    Ok((taproot, payment))
+}
+
 /// Current-state read policy for an explicitly qualified batch provider.
 /// The flag changes transport only, never address coverage or signing authority.
 #[cfg(feature = "network")]
@@ -572,16 +640,49 @@ pub async fn fetch_esplora_with_policy(
     if stop_gap == 0 || parallel_requests == 0 {
         return Err(CurrentStateError::Invalid("zero scan bound"));
     }
-    let EsploraRequest {
-        request,
-        bodies,
-        previous,
-    } = request.into();
-    let parallel_requests = parallel_requests.min(8);
     let initial_timing =
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::InitialTip);
     let initial_tip = client.get_tip_hash().await?;
     initial_timing.finish();
+    let mut shared = bdk_esplora::SharedChainReads::default();
+    let update = fetch_role_with_shared_chain(
+        client,
+        request.into(),
+        known_active_scripts,
+        stop_gap,
+        parallel_requests,
+        batch_outspends,
+        initial_tip,
+        &mut shared,
+    )
+    .await?;
+    let final_timing =
+        crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::FinalTip);
+    if client.get_tip_hash().await? != initial_tip {
+        return Err(CurrentStateError::Invalid("chain changed during read"));
+    }
+    final_timing.finish();
+    Ok(update)
+}
+
+#[cfg(feature = "network")]
+#[allow(clippy::too_many_arguments)]
+async fn fetch_role_with_shared_chain(
+    client: &esplora_client::AsyncClient<SyncSleeper>,
+    request: EsploraRequest,
+    known_active_scripts: &BTreeSet<ScriptBuf>,
+    stop_gap: usize,
+    parallel_requests: usize,
+    batch_outspends: bool,
+    initial_tip: bitcoin::BlockHash,
+    shared: &mut bdk_esplora::SharedChainReads,
+) -> Result<CurrentStateUpdate, CurrentStateError> {
+    let EsploraRequest {
+        request,
+        bodies,
+        previous,
+    } = request;
+    let parallel_requests = parallel_requests.min(8);
     let (chain_tip, start_time) = match &request {
         SyncRequestType::Full(r) => (r.chain_tip(), r.start_time()),
         SyncRequestType::Incremental(r) => (r.chain_tip(), r.start_time()),
@@ -734,10 +835,15 @@ pub async fn fetch_esplora_with_policy(
         start_time,
     )
     .await?;
-    let response =
-        bdk_esplora::sync_with_funding(client, funding.build(), parallel_requests, update)
-            .await
-            .map_err(|error| CurrentStateError::Backend(*error))?;
+    let response = bdk_esplora::sync_with_funding_shared(
+        client,
+        funding.build(),
+        parallel_requests,
+        update,
+        shared,
+    )
+    .await
+    .map_err(|error| CurrentStateError::Backend(*error))?;
     funding_timing.finish();
     let validation_timing =
         crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::Validation);
@@ -781,12 +887,6 @@ pub async fn fetch_esplora_with_policy(
         }
     }
     validation_timing.finish();
-    let final_timing =
-        crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::FinalTip);
-    if client.get_tip_hash().await? != initial_tip {
-        return Err(CurrentStateError::Invalid("chain changed during read"));
-    }
-    final_timing.finish();
     let mut update: bdk_wallet::Update = response.into();
     update.last_active_indices = last_active_indices;
     Ok(CurrentStateUpdate {

@@ -476,33 +476,14 @@ impl ZincWallet {
         let stop_gap = self.scan_policy.account_gap_limit as usize;
         let parallel_requests = 5;
 
-        // 1. Sync Vault
-        let vault_update = crate::current_state::fetch_esplora_with_known_activity(
+        let (vault_update, payment_update) = crate::current_state::fetch_esplora_wallet(
             &client,
-            requests.taproot,
-            &requests.active_scripts,
+            requests,
             stop_gap,
             parallel_requests,
         )
         .await
         .map_err(|error| serialize_backend_failure(&error.backend_failure()))?;
-
-        // 2. Sync Payment (if exists)
-        let payment_update = if let Some(req) = requests.payment {
-            Some(
-                crate::current_state::fetch_esplora_with_known_activity(
-                    &client,
-                    req,
-                    &requests.active_scripts,
-                    stop_gap,
-                    parallel_requests,
-                )
-                .await
-                .map_err(|error| serialize_backend_failure(&error.backend_failure()))?,
-            )
-        } else {
-            None
-        };
 
         self.apply_current_state(vault_update, payment_update)
     }

@@ -132,15 +132,40 @@ where
     }
 }
 
+/// Operation-local chain snapshot shared across wallet roles within a single
+/// tip-checked Esplora sync. Never persisted or reused across independent syncs.
+#[derive(Debug, Default)]
+pub struct SharedChainReads {
+    latest_blocks: Option<BTreeMap<u32, BlockHash>>,
+    known_hashes: BTreeMap<u32, BlockHash>,
+}
+
 /// Finish a sync with a caller-validated, operation-local funding update.
 /// The caller must check spends for current outputs omitted from the request.
 /// Still refresh any other monitored transactions and reconcile the combined
 /// anchors against one chain tip, exactly as for an ordinary sync.
 pub async fn sync_with_funding<I: Send, S: Sleeper + Clone + Send + Sync>(
     client: &esplora_client::AsyncClient<S>,
+    request: SyncRequest<I>,
+    parallel_requests: usize,
+    tx_update: TxUpdate<ConfirmationBlockTime>,
+) -> Result<SyncResponse, Error>
+where
+    S::Sleep: Send,
+{
+    let mut shared = SharedChainReads::default();
+    sync_with_funding_shared(client, request, parallel_requests, tx_update, &mut shared).await
+}
+
+/// Like [`sync_with_funding`], sharing `/blocks` and verified `/block-height/{h}`
+/// reads across multiple roles (e.g. Taproot + Payment) within one atomic
+/// tip-checked sync operation.
+pub async fn sync_with_funding_shared<I: Send, S: Sleeper + Clone + Send + Sync>(
+    client: &esplora_client::AsyncClient<S>,
     mut request: SyncRequest<I>,
     parallel_requests: usize,
     mut tx_update: TxUpdate<ConfirmationBlockTime>,
+    shared: &mut SharedChainReads,
 ) -> Result<SyncResponse, Error>
 where
     S::Sleep: Send,
@@ -149,7 +174,10 @@ where
 
     let chain_tip = request.chain_tip();
     let latest_blocks = if chain_tip.is_some() {
-        Some(fetch_latest_blocks(client).await?)
+        if shared.latest_blocks.is_none() {
+            shared.latest_blocks = Some(fetch_latest_blocks(client).await?);
+        }
+        shared.latest_blocks.clone()
     } else {
         None
     };
@@ -192,9 +220,10 @@ where
 
     let chain_update = match (chain_tip, latest_blocks) {
         (Some(chain_tip), Some(latest_blocks)) => Some(
-            chain_update(
+            chain_update_with_cache(
                 client,
                 &latest_blocks,
+                &mut shared.known_hashes,
                 &chain_tip,
                 &tx_update.anchors,
                 parallel_requests,
@@ -268,14 +297,44 @@ async fn chain_update<S: Sleeper>(
     anchors: &BTreeSet<(ConfirmationBlockTime, Txid)>,
     parallel_requests: usize,
 ) -> Result<CheckPoint, Error> {
+    let mut known_hashes = BTreeMap::new();
+    chain_update_with_cache(
+        client,
+        latest_blocks,
+        &mut known_hashes,
+        local_tip,
+        anchors,
+        parallel_requests,
+    )
+    .await
+}
+
+async fn chain_update_with_cache<S: Sleeper>(
+    client: &esplora_client::AsyncClient<S>,
+    latest_blocks: &BTreeMap<u32, BlockHash>,
+    known_hashes: &mut BTreeMap<u32, BlockHash>,
+    local_tip: &CheckPoint,
+    anchors: &BTreeSet<(ConfirmationBlockTime, Txid)>,
+    parallel_requests: usize,
+) -> Result<CheckPoint, Error> {
     let mut point_of_agreement = None;
     let mut local_cp_hash = local_tip.hash();
     let mut conflicts = vec![];
 
     for local_cp in local_tip.iter() {
-        let remote_hash = match fetch_block(client, latest_blocks, local_cp.height()).await? {
-            Some(hash) => hash,
-            None => continue,
+        let height = local_cp.height();
+        let remote_hash = if let Some(&hash) = known_hashes.get(&height) {
+            hash
+        } else {
+            match fetch_block(client, latest_blocks, height).await? {
+                Some(hash) => {
+                    if !latest_blocks.contains_key(&height) {
+                        known_hashes.insert(height, hash);
+                    }
+                    hash
+                }
+                None => continue,
+            }
         };
         if remote_hash == local_cp.hash() {
             point_of_agreement = Some(local_cp);
@@ -286,7 +345,7 @@ async fn chain_update<S: Sleeper>(
         // first one) but it seems prudent to make sure the updated chain's heights are a
         // superset of the existing chain after update.
         conflicts.push(BlockId {
-            height: local_cp.height(),
+            height,
             hash: remote_hash,
         });
     }
@@ -306,11 +365,18 @@ async fn chain_update<S: Sleeper>(
 
     // Keep the agreement walk sequential. Once it is known, historical
     // anchor heights are independent. Recent blocks are inserted below.
-    let missing: BTreeSet<_> = anchors
-        .iter()
-        .map(|(anchor, _)| anchor.block_id.height)
-        .filter(|height| !latest_blocks.contains_key(height) && tip.get(*height).is_none())
-        .collect();
+    let mut missing = BTreeSet::new();
+    for (anchor, _) in anchors {
+        let height = anchor.block_id.height;
+        if latest_blocks.contains_key(&height) || tip.get(height).is_some() {
+            continue;
+        }
+        if let Some(&hash) = known_hashes.get(&height) {
+            tip = tip.insert(BlockId { height, hash });
+        } else {
+            missing.insert(height);
+        }
+    }
     let hashes = stream::iter(missing)
         .map(|height| async move {
             fetch_block(client, latest_blocks, height)
@@ -321,6 +387,7 @@ async fn chain_update<S: Sleeper>(
     futures::pin_mut!(hashes);
     while let Some((height, hash)) = hashes.try_next().await? {
         if let Some(hash) = hash {
+            known_hashes.insert(height, hash);
             tip = tip.insert(BlockId { height, hash });
         }
     }

@@ -10,7 +10,7 @@
 
 use crate::{
     builder::{configured_esplora_client, AddressScheme, Seed64, WalletBuilder},
-    current_state::fetch_esplora_with_policy,
+    current_state::fetch_esplora_wallet_with_policy,
     ordinals::OrdClient,
     ZincWallet,
 };
@@ -734,24 +734,10 @@ async fn run_esplora_and_ord_sync(
 ) {
     let client = configured_esplora_client(esplora_url).unwrap();
     let sync = wallet.prepare_esplora_requests(false);
-    let taproot_update = fetch_esplora_with_policy(
-        &client,
-        sync.taproot,
-        &sync.active_scripts,
-        20,
-        5,
-        true,
-    )
-    .await
-    .expect("taproot esplora sync");
-    let payment_update = match sync.payment {
-        Some(req) => Some(
-            fetch_esplora_with_policy(&client, req, &sync.active_scripts, 20, 5, true)
-                .await
-                .expect("payment esplora sync"),
-        ),
-        None => None,
-    };
+    let (taproot_update, payment_update) =
+        fetch_esplora_wallet_with_policy(&client, sync, 20, 5, true)
+            .await
+            .expect("dual wallet esplora sync");
     wallet
         .apply_current_state(taproot_update, payment_update)
         .expect("apply_current_state");

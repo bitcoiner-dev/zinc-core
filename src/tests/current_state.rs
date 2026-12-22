@@ -2231,6 +2231,136 @@ async fn bounded_scripthash_chain_prefetch_batches_eligible_and_skips_deep_histo
     }
 }
 
+#[tokio::test]
+async fn dual_wallet_esplora_sync_deduplicates_tip_blocks_and_shared_heights() {
+    use crate::builder::AddressScheme;
+    use bitcoin::hashes::sha256;
+    use serde_json::json;
+
+    let mut dual = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([77; 64]))
+        .with_scheme(AddressScheme::Dual)
+        .build()
+        .unwrap();
+    dual.set_primary_address_scope(true);
+    let tap_spk = dual.peek_taproot_address(0).script_pubkey();
+    let pay_spk = dual.peek_payment_address(0).unwrap().script_pubkey();
+    let tap_sh = sha256::Hash::hash(tap_spk.as_bytes()).to_string();
+    let pay_sh = sha256::Hash::hash(pay_spk.as_bytes()).to_string();
+
+    // Shared height 120 across both Taproot and Payment; Payment also has unique height 121.
+    let hash_for = |h: u8| format!("{h:02x}").repeat(32);
+    let tip_hash = hash_for(0x20);
+    let h120_hash = hash_for(0x10);
+    let h121_hash = hash_for(0x11);
+    let genesis_hash = bitcoin::constants::genesis_block(Network::Regtest)
+        .block_hash()
+        .to_string();
+
+    let make_tx = |vout_seed: u32, spk: &bitcoin::ScriptBuf| Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([9; 32]), vout_seed),
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_000),
+            script_pubkey: spk.clone(),
+        }],
+    };
+    let tap_tx = make_tx(1, &tap_spk);
+    let pay_tx_shared = make_tx(2, &pay_spk);
+    let pay_tx_unique = make_tx(3, &pay_spk);
+
+    let body_json = |tx: &Transaction, height: u32, bhash: &str| {
+        json!({
+            "txid": tx.compute_txid(),
+            "version": 2,
+            "locktime": 0,
+            "vin": [{
+                "txid": tx.input[0].previous_output.txid,
+                "vout": tx.input[0].previous_output.vout,
+                "prevout": {"scriptpubkey": "", "value": 51_000},
+                "scriptsig": "",
+                "sequence": u32::MAX,
+                "is_coinbase": false
+            }],
+            "vout": [{"scriptpubkey": tx.output[0].script_pubkey.to_hex_string(), "value": 50_000}],
+            "size": tx.total_size(),
+            "weight": tx.weight().to_wu(),
+            "fee": 1000,
+            "status": {"confirmed": true, "block_height": height, "block_hash": bhash, "block_time": 1000}
+        })
+        .to_string()
+    };
+
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+
+    // Key assertions: tip checked 2x (not 4x), /blocks 1x (not 2x), genesis 1x (not 2x),
+    // shared height 120 1x (not 2x), payment-only height 121 1x.
+    let tip = server.mock("GET", "/blocks/tip/hash").with_body(&tip_hash).expect(2).create_async().await;
+    let blocks = server
+        .mock("GET", "/blocks")
+        .with_body(json!([{
+            "height": 200, "id": tip_hash, "version": 1, "timestamp": 2000,
+            "tx_count": 1, "size": 100, "weight": 400, "merkle_root": "00".repeat(32),
+            "mediantime": 1990, "nonce": 0, "bits": 0, "difficulty": 1.0
+        }]).to_string())
+        .expect(1)
+        .create_async()
+        .await;
+    let gen = server.mock("GET", "/block-height/0").with_body(&genesis_hash).expect(1).create_async().await;
+    let b120 = server.mock("GET", "/block-height/120").with_body(&h120_hash).expect(1).create_async().await;
+    let b121 = server.mock("GET", "/block-height/121").with_body(&h121_hash).expect(1).create_async().await;
+
+    let tap_stats = server.mock("GET", format!("/scripthash/{tap_sh}").as_str()).with_body(json!({
+        "chain_stats": {"tx_count": 1, "funded_txo_count": 1, "funded_txo_sum": 50_000, "spent_txo_count": 0, "spent_txo_sum": 0},
+        "mempool_stats": {"tx_count": 0, "funded_txo_count": 0, "funded_txo_sum": 0, "spent_txo_count": 0, "spent_txo_sum": 0}
+    }).to_string()).expect(2).create_async().await;
+    let pay_stats = server.mock("GET", format!("/scripthash/{pay_sh}").as_str()).with_body(json!({
+        "chain_stats": {"tx_count": 2, "funded_txo_count": 2, "funded_txo_sum": 100_000, "spent_txo_count": 0, "spent_txo_sum": 0},
+        "mempool_stats": {"tx_count": 0, "funded_txo_count": 0, "funded_txo_sum": 0, "spent_txo_count": 0, "spent_txo_sum": 0}
+    }).to_string()).expect(2).create_async().await;
+    // Empty change scripts return zero stats.
+    let _empty_stats = server.mock("GET", mockito::Matcher::Regex("^/scripthash/[0-9a-f]{64}$".into())).with_body(json!({
+        "chain_stats": {"tx_count": 0, "funded_txo_count": 0, "funded_txo_sum": 0, "spent_txo_count": 0, "spent_txo_sum": 0},
+        "mempool_stats": {"tx_count": 0, "funded_txo_count": 0, "funded_txo_sum": 0, "spent_txo_count": 0, "spent_txo_sum": 0}
+    }).to_string()).expect_at_least(1).create_async().await;
+
+    let _tap_utxos = server.mock("GET", format!("/scripthash/{tap_sh}/utxo").as_str()).with_body(json!([{
+        "txid": tap_tx.compute_txid(), "vout": 0, "value": 50_000,
+        "status": {"confirmed": true, "block_height": 120, "block_hash": h120_hash, "block_time": 1000}
+    }]).to_string()).create_async().await;
+    let _pay_utxos = server.mock("GET", format!("/scripthash/{pay_sh}/utxo").as_str()).with_body(json!([
+        {"txid": pay_tx_shared.compute_txid(), "vout": 0, "value": 50_000,
+         "status": {"confirmed": true, "block_height": 120, "block_hash": h120_hash, "block_time": 1000}},
+        {"txid": pay_tx_unique.compute_txid(), "vout": 0, "value": 50_000,
+         "status": {"confirmed": true, "block_height": 121, "block_hash": h121_hash, "block_time": 1000}}
+    ]).to_string()).create_async().await;
+
+    let _tx1 = server.mock("GET", format!("/tx/{}", tap_tx.compute_txid()).as_str()).with_body(body_json(&tap_tx, 120, &h120_hash)).create_async().await;
+    let _tx2 = server.mock("GET", format!("/tx/{}", pay_tx_shared.compute_txid()).as_str()).with_body(body_json(&pay_tx_shared, 120, &h120_hash)).create_async().await;
+    let _tx3 = server.mock("GET", format!("/tx/{}", pay_tx_unique.compute_txid()).as_str()).with_body(body_json(&pay_tx_unique, 121, &h121_hash)).create_async().await;
+    let _out1 = server.mock("GET", "/txs/outspends").match_query(mockito::Matcher::UrlEncoded("txids".into(), tap_tx.compute_txid().to_string())).with_body(r#"[[{"spent":false}]]"#).create_async().await;
+    let mut pay_ids = vec![pay_tx_shared.compute_txid(), pay_tx_unique.compute_txid()];
+    pay_ids.sort();
+    let _out2 = server.mock("GET", "/txs/outspends").match_query(mockito::Matcher::UrlEncoded("txids".into(), format!("{},{}", pay_ids[0], pay_ids[1]))).with_body(r#"[[{"spent":false}],[{"spent":false}]]"#).create_async().await;
+
+    let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
+    let sync = dual.prepare_esplora_requests(false);
+    let (vault_update, payment_update) =
+        crate::current_state::fetch_esplora_wallet_with_policy(&client, sync, 20, 5, true)
+            .await
+            .unwrap();
+    dual.apply_current_state(vault_update, payment_update).unwrap();
+    assert_eq!(dual.list_utxos().len(), 3);
+    assert_eq!(dual.get_raw_balance().total().to_sat(), 150_000);
+    for m in [tip, blocks, gen, b120, b121, tap_stats, pay_stats] {
+        m.assert_async().await;
+    }
+}
+
 #[path = "reuse.rs"]
 mod reuse;
 
