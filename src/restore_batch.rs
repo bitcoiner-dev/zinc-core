@@ -1,10 +1,10 @@
-//! Restore-only group lookup: "has any address in this group been used?".
+//! Discovery group lookup: "has any address in this group been used?".
 //!
-//! This is separate from every other chain read. Current-state sync, balances,
-//! Activity, inscriptions and account discovery never call it. It reads no
-//! history, balance or count, so an address with a very long history costs the
-//! same as an unused one. A failed or malformed answer is always an error and
-//! never means "no activity".
+//! Used by restore search and hosted account discovery on reviewed backends.
+//! Current-state sync, balances, Activity, and inscriptions never call it. It
+//! reads no history, balance or count, so an address with a very long history
+//! costs the same as an unused one. A failed or malformed answer is always an
+//! error and never means "no activity".
 
 use crate::backend_error::{
     BackendDependencyV1, BackendFailureCategoryV1, BackendFailureV1, BackendOperationV1,

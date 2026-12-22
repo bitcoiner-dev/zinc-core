@@ -2793,10 +2793,10 @@ impl ZincWasmWallet {
                                 hit_deadline = true;
                                 break;
                             }
+                            #[allow(clippy::cast_sign_loss)]
+                            let timeout_ms_u64 = remaining_ms.ceil().max(1.0) as u64;
                             let timeout = zinc_core::restore_batch::RESTORE_BATCH_REQUEST_TIMEOUT
-                                .min(std::time::Duration::from_millis(
-                                    remaining_ms.ceil().max(1.0) as u64,
-                                ));
+                                .min(std::time::Duration::from_millis(timeout_ms_u64));
                             match zinc_core::restore_batch::restore_group_has_activity(
                                 &client,
                                 &esplora_url,
@@ -2830,56 +2830,55 @@ impl ZincWasmWallet {
                     }
                 }
 
-                let has_activity = match batched_activity {
-                    Some(res) => res,
-                    None => {
-                        let check_activity = |addr_str: String| {
-                            let client = client.clone();
-                            let url = format!("{}/address/{}", esplora_url, addr_str);
-                            async move {
-                                probe_esplora_address_activity(&client, url, deadline_ms).await
-                            }
-                        };
+                let has_activity = if let Some(res) = batched_activity {
+                    res
+                } else {
+                    let check_activity = |addr_str: String| {
+                        let client = client.clone();
+                        let url = format!("{esplora_url}/address/{addr_str}");
+                        async move {
+                            probe_esplora_address_activity(&client, url, deadline_ms).await
+                        }
+                    };
 
-                        // Scan each account's receive chain deeply enough to catch funds parked
-                        // on later derived addresses during recovery.
-                        account_is_active_from_receive_scan_strict(
-                            address_scan_depth,
-                            |address_index| {
-                                let vault_addr =
-                                    zwallet.peek_taproot_address(address_index).to_string();
+                    // Scan each account's receive chain deeply enough to catch funds parked
+                    // on later derived addresses during recovery.
+                    account_is_active_from_receive_scan_strict(
+                        address_scan_depth,
+                        |address_index| {
+                            let vault_addr =
+                                zwallet.peek_taproot_address(address_index).to_string();
 
-                                let payment_addr = if scheme == AddressScheme::Dual {
-                                    zwallet
-                                        .peek_payment_address(address_index)
-                                        .map(|addr| addr.to_string())
-                                } else {
-                                    None
-                                };
+                            let payment_addr = if scheme == AddressScheme::Dual {
+                                zwallet
+                                    .peek_payment_address(address_index)
+                                    .map(|addr| addr.to_string())
+                            } else {
+                                None
+                            };
 
-                                async {
-                                    if js_sys::Date::now() >= deadline_ms {
-                                        return Err(AccountDiscoveryProbeError::Deadline);
-                                    }
-                                    if let Some(payment_addr) = payment_addr {
-                                        let (v_res, p_res) = futures_util::future::join(
-                                            check_activity(vault_addr),
-                                            check_activity(payment_addr),
-                                        )
-                                        .await;
-                                        if matches!(v_res, Ok(true)) || matches!(p_res, Ok(true)) {
-                                            return Ok(true);
-                                        }
-                                        v_res?;
-                                        p_res
-                                    } else {
-                                        check_activity(vault_addr).await
-                                    }
+                            async {
+                                if js_sys::Date::now() >= deadline_ms {
+                                    return Err(AccountDiscoveryProbeError::Deadline);
                                 }
-                            },
-                        )
-                        .await
-                    }
+                                if let Some(payment_addr) = payment_addr {
+                                    let (v_res, p_res) = futures_util::future::join(
+                                        check_activity(vault_addr),
+                                        check_activity(payment_addr),
+                                    )
+                                    .await;
+                                    if matches!(v_res, Ok(true)) || matches!(p_res, Ok(true)) {
+                                        return Ok(true);
+                                    }
+                                    v_res?;
+                                    p_res
+                                } else {
+                                    check_activity(vault_addr).await
+                                }
+                            }
+                        },
+                    )
+                    .await
                 };
 
                 let has_activity = match has_activity {
@@ -3304,7 +3303,7 @@ impl ZincWasmWallet {
                     let results = futures_util::future::join_all(addresses.into_iter().map(
                         |address| {
                             let client = client.clone();
-                            let url = format!("{}/address/{}", esplora_url, address);
+                            let url = format!("{esplora_url}/address/{address}");
                             async move {
                                 probe_esplora_address_activity(&client, url, deadline_ms).await
                             }
