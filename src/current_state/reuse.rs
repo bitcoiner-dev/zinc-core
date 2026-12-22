@@ -154,13 +154,16 @@ fn capture(owner: &ZincWallet, role: &bdk_wallet::Wallet, state: &CurrentStateSn
 }
 
 impl KnownBody {
-    // A txid does not commit to witness data. This is not Ord or signing evidence.
-    pub(super) fn for_status(self, fresh: &TxStatus) -> Option<Body> {
+    pub(super) fn matches_status(&self, fresh: &TxStatus) -> bool {
         let a = self.anchor;
-        (fresh.confirmed
+        fresh.confirmed
             && fresh.block_height == Some(a.block_id.height)
             && fresh.block_hash == Some(a.block_id.hash)
-            && fresh.block_time == Some(a.confirmation_time))
-        .then_some(self.body)
+            && fresh.block_time == Some(a.confirmation_time)
+    }
+
+    // A txid does not commit to witness data. This is not Ord or signing evidence.
+    pub(super) fn for_status(self, fresh: &TxStatus) -> Option<Body> {
+        self.matches_status(fresh).then_some(self.body)
     }
 }

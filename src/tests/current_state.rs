@@ -2007,6 +2007,230 @@ fn from_complete_read_validates_2000_outputs_linearly() {
     assert!(err.contains("Current-output funding transaction mismatch"), "{err}");
 }
 
+#[tokio::test]
+async fn bounded_scripthash_chain_prefetch_batches_eligible_and_skips_deep_history() {
+    use crate::builder::SyncRequestType;
+    use bitcoin::hashes::sha256;
+    use serde_json::json;
+
+    let wallet = wallet();
+    let txs: Vec<Transaction> = (0..30u32)
+        .map(|i| {
+            let mut tx = funding(&wallet);
+            tx.input[0].previous_output.vout = i;
+            tx
+        })
+        .collect();
+    let script = txs[0].output[0].script_pubkey.clone();
+    let sh = sha256::Hash::hash(script.as_bytes()).to_string();
+    let path = format!("/scripthash/{sh}");
+    let block_hash = "07".repeat(32);
+    let tx_json = |tx: &Transaction, corrupt_version: bool| {
+        json!({
+            "txid": tx.compute_txid(),
+            "version": if corrupt_version { 3 } else { 2 },
+            "locktime": 0,
+            "vin": [{
+                "txid": tx.input[0].previous_output.txid,
+                "vout": tx.input[0].previous_output.vout,
+                "prevout": {"scriptpubkey": "", "value": 951_000},
+                "scriptsig": "",
+                "sequence": tx.input[0].sequence.to_consensus_u32(),
+                "is_coinbase": false
+            }],
+            "vout": tx.output.iter().map(|out| json!({
+                "scriptpubkey": out.script_pubkey.to_hex_string(),
+                "value": out.value.to_sat()
+            })).collect::<Vec<_>>(),
+            "size": tx.total_size(),
+            "weight": tx.weight().to_wu(),
+            "fee": 1000,
+            "status": {"confirmed": true, "block_height": 200, "block_hash": block_hash, "block_time": 1000}
+        })
+    };
+    let utxos_json = json!(txs
+        .iter()
+        .map(|tx| json!({
+            "txid": tx.compute_txid(),
+            "vout": 0,
+            "value": 50_000,
+            "status": {"confirmed": true, "block_height": 200, "block_hash": block_hash, "block_time": 1000}
+        }))
+        .collect::<Vec<_>>())
+    .to_string();
+    let blocks_json = json!([{
+        "height": 200, "id": block_hash, "version": 1, "timestamp": 1000,
+        "tx_count": 30, "size": 100, "weight": 400, "merkle_root": "00".repeat(32),
+        "mediantime": 990, "nonce": 0, "bits": 0, "difficulty": 1.0
+    }])
+    .to_string();
+    let genesis_hash = bitcoin::constants::genesis_block(Network::Regtest)
+        .block_hash()
+        .to_string();
+
+    // Case 1: Eligible (30 confirmed UTXOs, tx_count=30 <= 30*8) -> 2 /txs/chain pages, 0 GET /tx/{id}.
+    {
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+        let tip = server.mock("GET", "/blocks/tip/hash").with_body(&block_hash).expect(2).create_async().await;
+        let blocks = server.mock("GET", "/blocks").with_body(&blocks_json).expect(1).create_async().await;
+        let gen = server.mock("GET", "/block-height/0").with_body(&genesis_hash).expect(1).create_async().await;
+        let stats = server.mock("GET", path.as_str()).with_body(json!({
+            "chain_stats": {"tx_count": 30, "funded_txo_count": 60, "funded_txo_sum": 28_500_000, "spent_txo_count": 30, "spent_txo_sum": 27_000_000},
+            "mempool_stats": {"tx_count": 0, "funded_txo_count": 0, "funded_txo_sum": 0, "spent_txo_count": 0, "spent_txo_sum": 0}
+        }).to_string()).expect(2).create_async().await;
+        let utxos = server.mock("GET", format!("{path}/utxo").as_str()).with_body(&utxos_json).expect(1).create_async().await;
+        let page1 = server
+            .mock("GET", format!("{path}/txs/chain").as_str())
+            .with_body(json!(txs[..25].iter().map(|t| tx_json(t, false)).collect::<Vec<_>>()).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let page2 = server
+            .mock("GET", format!("{path}/txs/chain/{}", txs[24].compute_txid()).as_str())
+            .with_body(json!(txs[25..].iter().map(|t| tx_json(t, false)).collect::<Vec<_>>()).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let no_single_tx = server
+            .mock("GET", mockito::Matcher::Regex("^/tx/[0-9a-f]{64}$".into()))
+            .expect(0)
+            .create_async()
+            .await;
+        let outspends = server
+            .mock("GET", "/txs/outspends")
+            .match_query(mockito::Matcher::Any)
+            .with_body(json!(vec![json!([{"spent":false},{"spent":false}]); 30]).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
+        let req = bdk_chain::spk_client::SyncRequest::builder_at(1000)
+            .chain_tip(wallet.vault_wallet.latest_checkpoint())
+            .spks_with_indexes([((KeychainKind::External, 0), script.clone())])
+            .build();
+        let result = crate::current_state::fetch_esplora_with_policy(
+            &client,
+            SyncRequestType::Incremental(req),
+            &BTreeSet::new(),
+            5,
+            5,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.outputs.len(), 30);
+        assert_eq!(result.update.tx_update.txs.len(), 30);
+        for m in [tip, blocks, gen, stats, utxos, page1, page2, no_single_tx, outspends] {
+            m.assert_async().await;
+        }
+    }
+
+    // Case 2: Deep spent history (tx_count=10_000 > 30*8) -> 0 /txs/chain calls, uses GET /tx/{id}.
+    {
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+        let tip = server.mock("GET", "/blocks/tip/hash").with_body(&block_hash).expect(2).create_async().await;
+        let blocks = server.mock("GET", "/blocks").with_body(&blocks_json).expect(1).create_async().await;
+        let gen = server.mock("GET", "/block-height/0").with_body(&genesis_hash).expect(1).create_async().await;
+        let stats = server.mock("GET", path.as_str()).with_body(json!({
+            "chain_stats": {"tx_count": 10_000, "funded_txo_count": 20_000, "funded_txo_sum": 9_500_000_000u64, "spent_txo_count": 19_970, "spent_txo_sum": 9_498_500_000u64},
+            "mempool_stats": {"tx_count": 0, "funded_txo_count": 0, "funded_txo_sum": 0, "spent_txo_count": 0, "spent_txo_sum": 0}
+        }).to_string()).expect(2).create_async().await;
+        let utxos = server.mock("GET", format!("{path}/utxo").as_str()).with_body(&utxos_json).expect(1).create_async().await;
+        let no_history = server
+            .mock("GET", mockito::Matcher::Regex("/scripthash/.*/txs.*".into()))
+            .expect(0)
+            .create_async()
+            .await;
+        let mut tx_mocks = Vec::new();
+        for tx in &txs {
+            tx_mocks.push(
+                server
+                    .mock("GET", format!("/tx/{}", tx.compute_txid()).as_str())
+                    .with_body(tx_json(tx, false).to_string())
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+        }
+        let outspends = server
+            .mock("GET", "/txs/outspends")
+            .match_query(mockito::Matcher::Any)
+            .with_body(json!(vec![json!([{"spent":false},{"spent":false}]); 30]).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
+        let req = bdk_chain::spk_client::SyncRequest::builder_at(1000)
+            .chain_tip(wallet.vault_wallet.latest_checkpoint())
+            .spks_with_indexes([((KeychainKind::External, 0), script.clone())])
+            .build();
+        let result = crate::current_state::fetch_esplora_with_policy(
+            &client,
+            SyncRequestType::Incremental(req),
+            &BTreeSet::new(),
+            5,
+            5,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.outputs.len(), 30);
+        for m in [tip, blocks, gen, stats, utxos, no_history, outspends] {
+            m.assert_async().await;
+        }
+        for m in tx_mocks {
+            m.assert_async().await;
+        }
+    }
+
+    // Case 3: Tampered transaction bytes inside /txs/chain must fail closed.
+    {
+        let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+        let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+        let _tip = server.mock("GET", "/blocks/tip/hash").with_body(&block_hash).create_async().await;
+        let _stats = server.mock("GET", path.as_str()).with_body(json!({
+            "chain_stats": {"tx_count": 30, "funded_txo_count": 60, "funded_txo_sum": 28_500_000, "spent_txo_count": 30, "spent_txo_sum": 27_000_000},
+            "mempool_stats": {"tx_count": 0, "funded_txo_count": 0, "funded_txo_sum": 0, "spent_txo_count": 0, "spent_txo_sum": 0}
+        }).to_string()).create_async().await;
+        let _utxos = server.mock("GET", format!("{path}/utxo").as_str()).with_body(&utxos_json).create_async().await;
+        let _page1 = server
+            .mock("GET", format!("{path}/txs/chain").as_str())
+            .with_body(
+                json!(txs[..25]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| tx_json(t, i == 0))
+                    .collect::<Vec<_>>())
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
+        let req = bdk_chain::spk_client::SyncRequest::builder_at(1000)
+            .chain_tip(wallet.vault_wallet.latest_checkpoint())
+            .spks_with_indexes([((KeychainKind::External, 0), script.clone())])
+            .build();
+        let err = crate::current_state::fetch_esplora_with_policy(
+            &client,
+            SyncRequestType::Incremental(req),
+            &BTreeSet::new(),
+            5,
+            5,
+            true,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("funding transaction identity mismatch"), "{err}");
+    }
+}
+
 #[path = "reuse.rs"]
 mod reuse;
 

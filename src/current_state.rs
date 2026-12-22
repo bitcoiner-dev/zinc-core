@@ -388,6 +388,7 @@ impl CurrentStateError {
 struct ScriptRead {
     script: ScriptBuf,
     active: bool,
+    chain_tx_count: Option<u32>,
     outputs: Vec<esplora_client::Utxo>,
 }
 
@@ -417,11 +418,12 @@ async fn read_script(
     // For an unknown script, a fresh all-zero chain AND mempool summary proves
     // absence at this read without a redundant UTXO request. Nonzero summaries
     // are gap evidence only; their counts/sums never populate balances or BDK.
-    let active = if known_active {
-        true
+    let (active, chain_tx_count) = if known_active {
+        (true, None)
     } else {
         let stats = client.get_scripthash_stats_fresh(&script).await?;
-        has_activity(stats)?
+        let chain_tx_count = stats.chain_stats.tx_count;
+        (has_activity(stats)?, Some(chain_tx_count))
     };
     let outputs = if active {
         client.get_scripthash_utxos(&script).await?
@@ -431,6 +433,7 @@ async fn read_script(
     Ok(ScriptRead {
         script,
         active,
+        chain_tx_count,
         outputs,
     })
 }
@@ -654,11 +657,13 @@ pub async fn fetch_esplora_with_policy(
     let mut outputs = BTreeMap::new();
     let mut funding_statuses = HashMap::new();
     let mut active_scripts = BTreeSet::new();
+    let mut script_candidates = Vec::new();
     for read in reads {
         if read.active {
             active_scripts.insert(read.script.clone());
         }
         let mut script_outpoints = BTreeSet::new();
+        let mut confirmed_txids = std::collections::HashSet::new();
         for output in read.outputs {
             // Unlike transaction bytes, confirmation state is mutable. Capture
             // it from this operation's fresh UTXO read, never cached /tx JSON.
@@ -673,6 +678,9 @@ pub async fn fetch_esplora_with_policy(
                 || status.confirmed != status.block_time.is_some()
             {
                 return Err(CurrentStateError::Invalid("incomplete funding status"));
+            }
+            if status.confirmed {
+                confirmed_txids.insert(output.txid);
             }
             if let Some(previous) = funding_statuses.insert(output.txid, status.clone()) {
                 if previous != status {
@@ -693,6 +701,15 @@ pub async fn fetch_esplora_with_policy(
                 }
             }
         }
+        if let Some(chain_tx_count) = read.chain_tx_count {
+            if !confirmed_txids.is_empty() {
+                script_candidates.push(funding::ScriptFundingCandidate {
+                    script: read.script,
+                    chain_tx_count,
+                    confirmed_txids,
+                });
+            }
+        }
     }
 
     // Deliberately do NOT put scripts into this BDK request: doing so invokes
@@ -706,8 +723,9 @@ pub async fn fetch_esplora_with_policy(
     // Each funding outpoint already has a fresh positive spend check.
     // BDK still reads other monitored txids and reconciles the complete set
     // of anchors in one chain update. Nothing is applied on partial success.
-    let update = funding::read(
+    let update = funding::read_with_script_candidates(
         bodies,
+        &script_candidates,
         batch_outspends,
         client,
         &outputs,

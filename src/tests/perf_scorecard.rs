@@ -83,6 +83,8 @@ struct MockChain {
     txs: HashMap<Txid, (Transaction, Option<u32>)>,
     /// Script sha256 hex -> list of UTXOs currently unspent on that script
     utxos_by_scripthash: HashMap<String, Vec<MockUtxo>>,
+    /// Script sha256 hex -> confirmed txids in newest-first order (for `/txs/chain`)
+    confirmed_txs_by_scripthash: HashMap<String, Vec<Txid>>,
     /// Script sha256 hex -> (confirmed_tx_count, mempool_tx_count)
     script_tx_counts: HashMap<String, (u32, u32)>,
     /// OutPoint string -> MockUtxo
@@ -110,6 +112,7 @@ impl MockChain {
             blocks,
             txs: HashMap::new(),
             utxos_by_scripthash: HashMap::new(),
+            confirmed_txs_by_scripthash: HashMap::new(),
             script_tx_counts: HashMap::new(),
             utxos_by_outpoint: HashMap::new(),
             inscriptions_by_id: HashMap::new(),
@@ -195,9 +198,13 @@ impl MockChain {
             touched_scripts.insert(sh);
         }
         for sh in touched_scripts {
-            let entry = self.script_tx_counts.entry(sh).or_insert((0, 0));
+            let entry = self.script_tx_counts.entry(sh.clone()).or_insert((0, 0));
             if height.is_some() {
                 entry.0 += 1;
+                self.confirmed_txs_by_scripthash
+                    .entry(sh)
+                    .or_default()
+                    .push(txid);
             } else {
                 entry.1 += 1;
             }
@@ -377,6 +384,35 @@ fn handle_esplora(chain: &mut MockChain, method: &str, target: &str) -> (u16, &'
                 "application/json",
                 json!(list).to_string(),
             )
+        } else if let Some((sh, after_str)) = rest.split_once("/txs/chain") {
+            let after: Option<Txid> = after_str
+                .strip_prefix('/')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse().expect("valid cursor txid"));
+            // Newest-first (reverse of insertion order), matching mempool-electrs.
+            let ordered: Vec<Txid> = chain
+                .confirmed_txs_by_scripthash
+                .get(sh)
+                .map(|v| v.iter().copied().rev().collect())
+                .unwrap_or_default();
+            let start = match after {
+                None => 0,
+                Some(cursor) => ordered
+                    .iter()
+                    .position(|id| *id == cursor)
+                    .map_or(ordered.len(), |pos| pos + 1),
+            };
+            let page_ids = &ordered[start..(start + 25).min(ordered.len())];
+            let mut body = String::from("[");
+            for (idx, txid) in page_ids.iter().enumerate() {
+                if idx > 0 {
+                    body.push(',');
+                }
+                let (tx, height) = &chain.txs[txid];
+                body.push_str(&tx_body_json(chain, tx, *height));
+            }
+            body.push(']');
+            ("GET /scripthash/{h}/txs/chain", 200, "application/json", body)
         } else {
             let sh = rest;
             let (conf_txs, mem_txs) = chain.script_tx_counts.get(sh).copied().unwrap_or((0, 0));

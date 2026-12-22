@@ -204,6 +204,7 @@ mod tests {
         let mut read = ScriptRead {
             script: ScriptBuf::new(),
             active: true,
+            chain_tx_count: None,
             outputs: vec![row(0, 50_000, true), row(1, 30_000, false)],
         };
         assert!(validate(&read, stats).is_ok());
