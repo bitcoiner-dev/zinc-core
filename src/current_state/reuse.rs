@@ -76,7 +76,7 @@ pub(super) struct KnownBody {
 // The transaction is shared with BDK. Charge only the new prevout storage
 // against the original 8 MiB preparation budget, never unrelated outputs.
 // A missing hint means one network read. It cannot invalidate other hits.
-const MAX_HINTS: usize = 512;
+const MAX_HINTS: usize = 16_384;
 const PREVOUT_BUDGET: usize = 8 * 1024 * 1024;
 fn capture(owner: &ZincWallet, role: &bdk_wallet::Wallet, state: &CurrentStateSnapshot) -> Bodies {
     let mut bodies = Bodies::new();

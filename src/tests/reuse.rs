@@ -680,3 +680,71 @@ async fn only_a_displaced_anchor_can_erase_confirmed_history_on_a_new_tip() {
         }
     }
 }
+
+#[test]
+fn captures_more_than_512_confirmed_funding_hints_within_prevout_budget() {
+    let mut w = wallet();
+    let script = w
+        .vault_wallet
+        .peek_address(bdk_wallet::KeychainKind::External, 0)
+        .script_pubkey();
+    let mut tx_update = bdk_chain::TxUpdate::default();
+    let mut outputs = std::collections::BTreeMap::new();
+    let block = bdk_chain::BlockId {
+        height: 200,
+        hash: bitcoin::BlockHash::from_byte_array([7; 32]),
+    };
+    let anchor = bdk_chain::ConfirmationBlockTime {
+        block_id: block,
+        confirmation_time: 1000,
+    };
+    let chain = bdk_chain::CheckPoint::from_block_ids([
+        bdk_chain::BlockId {
+            height: 0,
+            hash: bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash(),
+        },
+        block,
+    ])
+    .unwrap();
+
+    for i in 0u32..1_000 {
+        let prev_out = OutPoint::new(bitcoin::Txid::from_byte_array([9; 32]), i);
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::from_consensus(i),
+            input: vec![bitcoin::TxIn {
+                previous_output: prev_out,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000 + u64::from(i)),
+                script_pubkey: script.clone(),
+            }],
+        };
+        let txid = tx.compute_txid();
+        outputs.insert(OutPoint::new(txid, 0), tx.output[0].clone());
+        tx_update.txs.push(std::sync::Arc::new(tx));
+        tx_update.anchors.insert((anchor, txid));
+        tx_update.txouts.insert(
+            prev_out,
+            TxOut {
+                value: Amount::from_sat(11_000 + u64::from(i)),
+                script_pubkey: ScriptBuf::new(),
+            },
+        );
+    }
+    let update = crate::current_state::CurrentStateUpdate::from_complete_read(
+        bdk_wallet::Update {
+            tx_update,
+            chain: Some(chain),
+            ..Default::default()
+        },
+        outputs,
+        std::collections::BTreeSet::from([script]),
+    )
+    .unwrap();
+    w.apply_current_state(update, None).unwrap();
+
+    let prepared = w.prepare_esplora_requests(false);
+    assert_eq!(prepared.taproot.bodies.len(), 1_000);
+}
