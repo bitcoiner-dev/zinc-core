@@ -2785,8 +2785,8 @@ impl ZincWasmWallet {
                         let mut any_active = false;
                         let mut chunk_failed = false;
                         let mut hit_deadline = false;
-                        for chunk in
-                            group_addrs.chunks(zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES)
+                        for chunk in group_addrs
+                            .chunks(zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES)
                         {
                             let remaining_ms = deadline_ms - js_sys::Date::now();
                             if remaining_ms <= 0.0 {
@@ -2836,9 +2836,7 @@ impl ZincWasmWallet {
                     let check_activity = |addr_str: String| {
                         let client = client.clone();
                         let url = format!("{esplora_url}/address/{addr_str}");
-                        async move {
-                            probe_esplora_address_activity(&client, url, deadline_ms).await
-                        }
+                        async move { probe_esplora_address_activity(&client, url, deadline_ms).await }
                     };
 
                     // Scan each account's receive chain deeply enough to catch funds parked
@@ -3300,16 +3298,15 @@ impl ZincWasmWallet {
                 let client = client.clone();
                 let esplora_url = esplora_url.clone();
                 async move {
-                    let results = futures_util::future::join_all(addresses.into_iter().map(
-                        |address| {
+                    let results =
+                        futures_util::future::join_all(addresses.into_iter().map(|address| {
                             let client = client.clone();
                             let url = format!("{esplora_url}/address/{address}");
                             async move {
                                 probe_esplora_address_activity(&client, url, deadline_ms).await
                             }
-                        },
-                    ))
-                    .await;
+                        }))
+                        .await;
                     let mut failure = None;
                     for res in results {
                         match res {

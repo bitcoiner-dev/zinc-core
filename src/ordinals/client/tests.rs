@@ -52,9 +52,7 @@ async fn bulk_inscriptions_chunks_and_preserves_explicit_selection_across_clones
                 .unwrap()
                 .as_str(),
         )
-        .with_body(
-            serde_json::to_string(&vec![bulk_detail(INSCRIPTIONS_BATCH as u32)]).unwrap(),
-        )
+        .with_body(serde_json::to_string(&vec![bulk_detail(INSCRIPTIONS_BATCH as u32)]).unwrap())
         .expect(2)
         .create_async()
         .await;

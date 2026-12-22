@@ -1,10 +1,10 @@
 # Zinc Esplora client
 
-This is the Zinc-maintained `zinc-esplora-client` package, version 0.1.1. Upstream documentation is retained below for API context. Install
+This is the Zinc-maintained `zinc-esplora-client` package, version 0.1.2. Upstream documentation is retained below for API context. Install
 this package explicitly to use it with Zinc Core 0.13+:
 
 ```toml
-esplora-client = { package = "zinc-esplora-client", version = "=0.1.1" }
+esplora-client = { package = "zinc-esplora-client", version = "=0.1.2" }
 ```
 
 This package is async-only: upstream's blocking client, its `blocking*`

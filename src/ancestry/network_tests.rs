@@ -554,14 +554,20 @@ async fn psbt_review_latency_benchmark() {
             let mut hash_bytes = [0u8; 32];
             hash_bytes[0] = (h + 1) as u8;
             let hash = bitcoin::BlockHash::from_byte_array(hash_bytes);
-            routes.insert(format!("/block-height/{height}"), hash.to_string().into_bytes());
+            routes.insert(
+                format!("/block-height/{height}"),
+                hash.to_string().into_bytes(),
+            );
         }
 
         for i in 0..root_count {
             let mut seed = [0u8; 32];
             seed[0] = (i & 0xff) as u8;
             seed[1] = ((i >> 8) + 1) as u8;
-            let parent_tx = tx(vec![OutPoint::new(Txid::from_byte_array(seed), 0)], &[50_000 + i as u64]);
+            let parent_tx = tx(
+                vec![OutPoint::new(Txid::from_byte_array(seed), 0)],
+                &[50_000 + i as u64],
+            );
             let id = parent_tx.compute_txid();
             let block_idx = i % shared_blocks;
             let height = 800_000 + block_idx as u32;
@@ -569,7 +575,10 @@ async fn psbt_review_latency_benchmark() {
             hash_bytes[0] = (block_idx + 1) as u8;
             let block_hash = bitcoin::BlockHash::from_byte_array(hash_bytes).to_string();
 
-            routes.insert(format!("/tx/{id}/raw"), bitcoin::consensus::serialize(&parent_tx));
+            routes.insert(
+                format!("/tx/{id}/raw"),
+                bitcoin::consensus::serialize(&parent_tx),
+            );
             routes.insert(
                 format!("/tx/{id}/status"),
                 serde_json::json!({
@@ -617,15 +626,14 @@ async fn psbt_review_latency_benchmark() {
                             .unwrap_or("/");
                         reqs.fetch_add(1, Ordering::Relaxed);
                         tokio::time::sleep(std::time::Duration::from_millis(rtt_ms)).await;
-                        let dynamic_body: Option<Vec<u8>> = if let Some(txids_q) =
-                            path.strip_prefix("/txs/outspends?txids=")
-                        {
-                            let count = txids_q.split(',').filter(|s| !s.is_empty()).count();
-                            let entries: Vec<&str> = vec!["[{\"spent\":false}]"; count];
-                            Some(format!("[{}]", entries.join(",")).into_bytes())
-                        } else {
-                            None
-                        };
+                        let dynamic_body: Option<Vec<u8>> =
+                            if let Some(txids_q) = path.strip_prefix("/txs/outspends?txids=") {
+                                let count = txids_q.split(',').filter(|s| !s.is_empty()).count();
+                                let entries: Vec<&str> = vec!["[{\"spent\":false}]"; count];
+                                Some(format!("[{}]", entries.join(",")).into_bytes())
+                            } else {
+                                None
+                            };
                         let (status, body) = if let Some(ref bytes) = dynamic_body {
                             ("200 OK", bytes.as_slice())
                         } else {
@@ -671,7 +679,11 @@ async fn psbt_review_latency_benchmark() {
         let elapsed_ms = started.elapsed().as_millis();
         assert_eq!(evidence.roots.len(), root_count);
         let total_reqs = reqs.load(Ordering::Relaxed);
-        let mode = if use_batch_outspends { "hosted-batch" } else { "custom      " };
+        let mode = if use_batch_outspends {
+            "hosted-batch"
+        } else {
+            "custom      "
+        };
         println!(
             "{name:<38} | {mode} | reqs={total_reqs:>3} | wall={elapsed_ms:>5} ms ({rtt_ms}ms RTT)"
         );
@@ -682,8 +694,22 @@ async fn psbt_review_latency_benchmark() {
     for rtt_ms in [25, 80] {
         for use_batch in [false, true] {
             run_case("1-input Purchase PSBT", 1, 1, rtt_ms, use_batch).await;
-            run_case("10-input Marketplace Sweep (3 blocks)", 10, 3, rtt_ms, use_batch).await;
-            run_case("25-input Heavy Batch PSBT (5 blocks)", 25, 5, rtt_ms, use_batch).await;
+            run_case(
+                "10-input Marketplace Sweep (3 blocks)",
+                10,
+                3,
+                rtt_ms,
+                use_batch,
+            )
+            .await;
+            run_case(
+                "25-input Heavy Batch PSBT (5 blocks)",
+                25,
+                5,
+                rtt_ms,
+                use_batch,
+            )
+            .await;
         }
     }
 }
@@ -697,7 +723,10 @@ async fn fetch_outspends_wave_batches_when_enabled_and_falls_back_on_error() {
 
     // 1. Batch success: 1 `/txs/outspends?txids=...` request covers both outpoints.
     let batch_mock = server
-        .mock("GET", format!("/txs/outspends?txids={tx_a},{tx_b}").as_str())
+        .mock(
+            "GET",
+            format!("/txs/outspends?txids={tx_a},{tx_b}").as_str(),
+        )
         .with_body(r#"[[{"spent":false}],[{"spent":true},{"spent":false}]]"#)
         .expect(1)
         .create_async()
@@ -705,13 +734,16 @@ async fn fetch_outspends_wave_batches_when_enabled_and_falls_back_on_error() {
     let chain = crate::builder::configured_esplora_client(&server.url()).unwrap();
     let res = fetch_outspends_wave(&chain, &ops, true).await;
     batch_mock.assert_async().await;
-    assert_eq!(res[&ops[0]].as_ref().unwrap().as_ref().unwrap().spent, false);
-    assert_eq!(res[&ops[1]].as_ref().unwrap().as_ref().unwrap().spent, false);
+    assert!(!res[&ops[0]].as_ref().unwrap().as_ref().unwrap().spent);
+    assert!(!res[&ops[1]].as_ref().unwrap().as_ref().unwrap().spent);
 
     // 2. Batch error (e.g. 404 or >1 MiB): seamlessly falls back to per-outpoint reads.
     let mut fallback_server = mockito::Server::new_async().await;
     let fail_batch = fallback_server
-        .mock("GET", format!("/txs/outspends?txids={tx_a},{tx_b}").as_str())
+        .mock(
+            "GET",
+            format!("/txs/outspends?txids={tx_a},{tx_b}").as_str(),
+        )
         .with_status(404)
         .expect(1)
         .create_async()
@@ -733,6 +765,20 @@ async fn fetch_outspends_wave_batches_when_enabled_and_falls_back_on_error() {
     fail_batch.assert_async().await;
     single_a.assert_async().await;
     single_b.assert_async().await;
-    assert_eq!(fallback_res[&ops[0]].as_ref().unwrap().as_ref().unwrap().spent, false);
-    assert_eq!(fallback_res[&ops[1]].as_ref().unwrap().as_ref().unwrap().spent, true);
+    assert!(
+        !fallback_res[&ops[0]]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .spent
+    );
+    assert!(
+        fallback_res[&ops[1]]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .spent
+    );
 }

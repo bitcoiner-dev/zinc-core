@@ -256,7 +256,7 @@ async fn probe(wallet: &mut ZincWallet, server: &mut mockito::Server, bad: &str)
                 } else {
                     body.to_string()
                 })
-                .expect_at_most(if bad == "new-tip" { 0 } else { 1 })
+                .expect_at_most(usize::from(bad != "new-tip"))
                 .create_async()
                 .await,
         );

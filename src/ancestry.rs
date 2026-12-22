@@ -586,8 +586,7 @@ impl AncestryEvidence {
         exempt_required: &BTreeSet<Txid>,
     ) -> std::result::Result<Self, ResolveFailure> {
         let mut origin = None;
-        let use_batch_outspends =
-            crate::restore_batch::restore_batch_lookup_supported(chain.url());
+        let use_batch_outspends = crate::restore_batch::restore_batch_lookup_supported(chain.url());
         Self::resolve_inner(
             chain,
             targets,
@@ -673,8 +672,11 @@ impl AncestryEvidence {
             // Only fetch `/tx/{id}/raw` eagerly alongside `/status` when this wave cannot
             // exceed the `MAX_ANCESTORS` unconfirmed ceiling, preserving the guarantee that
             // ancestor 26 is refused before fetching its raw body.
-            let can_eager_fetch_raw =
-                evidence.unconfirmed.len().saturating_add(txids_to_fetch.len()) <= MAX_ANCESTORS;
+            let can_eager_fetch_raw = evidence
+                .unconfirmed
+                .len()
+                .saturating_add(txids_to_fetch.len())
+                <= MAX_ANCESTORS;
             let wave_remaining = MAX_BYTES.saturating_sub(total_bytes);
             let raw_cap = MAX_BODY.min(wave_remaining);
             let wave_bytes = AtomicUsize::new(total_bytes);
@@ -705,12 +707,14 @@ impl AncestryEvidence {
             let mut wave_statuses: HashMap<Txid, Result<Option<esplora_client::TxStatus>>> =
                 HashMap::new();
             let mut wave_raws: HashMap<Txid, Result<Option<Vec<u8>>>> = HashMap::new();
-            let mut wave_outspends: HashMap<OutPoint, Result<Option<esplora_client::OutputStatus>>> =
-                HashMap::new();
+            let mut wave_outspends: HashMap<
+                OutPoint,
+                Result<Option<esplora_client::OutputStatus>>,
+            > = HashMap::new();
 
             if can_eager_fetch_raw {
-                let tx_fetches = stream::iter(txids_to_fetch.iter().copied().map(|txid| {
-                    async move {
+                let tx_fetches =
+                    stream::iter(txids_to_fetch.iter().copied().map(|txid| async move {
                         let (status, raw) = futures_util::future::join(
                             json_optional::<esplora_client::TxStatus>(
                                 chain,
@@ -720,10 +724,9 @@ impl AncestryEvidence {
                         )
                         .await;
                         (txid, status, raw)
-                    }
-                }))
-                .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
-                .collect::<Vec<_>>();
+                    }))
+                    .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
+                    .collect::<Vec<_>>();
 
                 let outspend_fetches =
                     fetch_outspends_wave(chain, &ops_to_fetch, use_batch_outspends);
@@ -740,19 +743,18 @@ impl AncestryEvidence {
             } else {
                 // Boundary path: check status first so an excess unconfirmed ancestor never
                 // fetches its raw transaction body.
-                let status_results = stream::iter(txids_to_fetch.iter().copied().map(|txid| {
-                    async move {
+                let status_results =
+                    stream::iter(txids_to_fetch.iter().copied().map(|txid| async move {
                         let status = json_optional::<esplora_client::TxStatus>(
                             chain,
                             &format!("/tx/{txid}/status"),
                         )
                         .await;
                         (txid, status)
-                    }
-                }))
-                .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
-                .collect::<Vec<_>>()
-                .await;
+                    }))
+                    .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
+                    .collect::<Vec<_>>()
+                    .await;
                 for (txid, status) in status_results {
                     wave_statuses.insert(txid, status);
                 }
@@ -820,9 +822,11 @@ impl AncestryEvidence {
             }
             let mut wave_block_errors: HashMap<u32, Failure> = HashMap::new();
             if !heights_to_fetch.is_empty() {
-                let hash_results = stream::iter(heights_to_fetch.into_iter().map(|h| async move {
-                    (h, block_hash(chain, h).await)
-                }))
+                let hash_results = stream::iter(
+                    heights_to_fetch
+                        .into_iter()
+                        .map(|h| async move { (h, block_hash(chain, h).await) }),
+                )
                 .buffer_unordered(ANCESTRY_FETCH_CONCURRENCY)
                 .collect::<Vec<_>>()
                 .await;

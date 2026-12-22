@@ -80,7 +80,13 @@ async fn read(wallet: &ZincWallet, server: &Server) -> Result<ReconciledOrdHoldi
 
 async fn prime(wallet: &mut ZincWallet, tx: &Transaction, server: &mut Server) {
     let a = insc_id(0);
-    prepare(server, 200, Some(7), entries(tx, &[a.clone()], &[])).await;
+    prepare(
+        server,
+        200,
+        Some(7),
+        entries(tx, std::slice::from_ref(&a), &[]),
+    )
+    .await;
     let first = server
         .mock("POST", "/inscriptions")
         .match_body(json!([a]).to_string().as_str())
@@ -112,7 +118,7 @@ async fn warm_inscription_cache_reuses_unchanged_and_fetches_only_new_or_moved()
         &mut server,
         200,
         Some(7),
-        entries(&tx, &[a.clone()], &[b.clone()]),
+        entries(&tx, std::slice::from_ref(&a), std::slice::from_ref(&b)),
     )
     .await;
     let fetch_b = server
@@ -126,7 +132,11 @@ async fn warm_inscription_cache_reuses_unchanged_and_fetches_only_new_or_moved()
     wallet.apply_reconciled_ord_holdings(result).unwrap();
     fetch_b.assert_async().await;
     assert_eq!(
-        wallet.inscriptions.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        wallet
+            .inscriptions
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
         vec![a.as_str(), b.as_str()]
     );
 
@@ -135,7 +145,7 @@ async fn warm_inscription_cache_reuses_unchanged_and_fetches_only_new_or_moved()
         &mut server,
         200,
         Some(7),
-        entries(&tx, &[a.clone()], &[b.clone()]),
+        entries(&tx, std::slice::from_ref(&a), std::slice::from_ref(&b)),
     )
     .await;
     let zero_fetch = server
@@ -167,7 +177,11 @@ async fn warm_inscription_cache_reuses_unchanged_and_fetches_only_new_or_moved()
     wallet.apply_reconciled_ord_holdings(result).unwrap();
     fetch_a.assert_async().await;
     assert_eq!(
-        wallet.inscriptions.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        wallet
+            .inscriptions
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
         vec![b.as_str(), a.as_str()]
     );
     assert_eq!(wallet.inscriptions[1].satpoint.outpoint.vout, 1);
@@ -217,7 +231,13 @@ async fn chain_extension_reuses_but_reorg_and_provider_switch_refetch() {
                 None::<bdk_wallet::Update>,
             )
             .unwrap();
-        prepare(&mut server, 201, Some(byte), entries(&tx, &[a.clone()], &[])).await;
+        prepare(
+            &mut server,
+            201,
+            Some(byte),
+            entries(&tx, std::slice::from_ref(&a), &[]),
+        )
+        .await;
         let call = server
             .mock("POST", "/inscriptions")
             .with_body(json!([insc_detail(&a, number, &tx, 0, 0)]).to_string())
@@ -233,7 +253,13 @@ async fn chain_extension_reuses_but_reorg_and_provider_switch_refetch() {
     // Provider switch always forces a live fetch.
     let mut other = Server::new_with_opts_async(Default::default()).await;
     let _scope2 = crate::backend_pacing::test_scope::isolate(&other.url());
-    prepare(&mut other, 201, Some(9), entries(&tx, &[a.clone()], &[])).await;
+    prepare(
+        &mut other,
+        201,
+        Some(9),
+        entries(&tx, std::slice::from_ref(&a), &[]),
+    )
+    .await;
     let call = other
         .mock("POST", "/inscriptions")
         .with_body(json!([insc_detail(&a, 15, &tx, 0, 0)]).to_string())
@@ -256,7 +282,13 @@ async fn missing_checkpoint_proof_and_lagging_indexer_fail_closed_or_bypass() {
 
     // 1. Missing or mismatched /blockhash/200 MUST reject a cache hit (never silently downgrade).
     for (status, body) in [(404, String::new()), (200, "08".repeat(32))] {
-        prepare(&mut server, 200, None, entries(&tx, &[a.clone()], &[])).await;
+        prepare(
+            &mut server,
+            200,
+            None,
+            entries(&tx, std::slice::from_ref(&a), &[]),
+        )
+        .await;
         let proof = server
             .mock("GET", "/blockhash/200")
             .with_status(status)
@@ -289,7 +321,13 @@ async fn missing_checkpoint_proof_and_lagging_indexer_fail_closed_or_bypass() {
             None::<bdk_wallet::Update>,
         )
         .unwrap();
-    prepare(&mut server, 200, None, entries(&tx, &[a.clone()], &[])).await;
+    prepare(
+        &mut server,
+        200,
+        None,
+        entries(&tx, std::slice::from_ref(&a), &[]),
+    )
+    .await;
     let live = server
         .mock("POST", "/inscriptions")
         .with_body(json!([insc_detail(&a, 10, &tx, 0, 0)]).to_string())
@@ -319,7 +357,13 @@ async fn export_changeset_and_unverified_reset_never_persist_or_retain_inscripti
     assert!(wallet.verified_inscriptions.is_none());
 
     // Unapplied stale reconciliation cannot seed verified_inscriptions.
-    prepare(&mut server, 200, Some(7), entries(&tx, &[a.clone()], &[])).await;
+    prepare(
+        &mut server,
+        200,
+        Some(7),
+        entries(&tx, std::slice::from_ref(&a), &[]),
+    )
+    .await;
     let call = server
         .mock("POST", "/inscriptions")
         .with_body(json!([insc_detail(&a, 10, &tx, 0, 0)]).to_string())

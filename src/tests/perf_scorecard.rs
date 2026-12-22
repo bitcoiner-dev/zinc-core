@@ -85,9 +85,9 @@ struct MockChain {
     utxos_by_scripthash: HashMap<String, Vec<MockUtxo>>,
     /// Script sha256 hex -> confirmed txids in newest-first order (for `/txs/chain`)
     confirmed_txs_by_scripthash: HashMap<String, Vec<Txid>>,
-    /// Script sha256 hex -> (confirmed_tx_count, mempool_tx_count)
+    /// Script sha256 hex -> (`confirmed_tx_count`, `mempool_tx_count`)
     script_tx_counts: HashMap<String, (u32, u32)>,
-    /// OutPoint string -> MockUtxo
+    /// `OutPoint` string -> `MockUtxo`
     utxos_by_outpoint: HashMap<String, MockUtxo>,
     /// Inscription ID -> JSON Value
     inscriptions_by_id: HashMap<String, Value>,
@@ -140,6 +140,7 @@ impl MockChain {
         )
     }
 
+    #[allow(clippy::type_complexity)]
     fn add_funding_tx(
         &mut self,
         tx: Transaction,
@@ -220,7 +221,7 @@ impl MockChain {
                 "spaced_rune": spaced,
                 "divisibility": 2,
                 "symbol": "R",
-                "terms": { "amount": 1000, "cap": 100000 }
+                "terms": { "amount": 1000, "cap": 100_000 }
             },
             "mintable": false,
             "parent": null
@@ -309,7 +310,11 @@ fn tx_body_json(chain: &MockChain, tx: &Transaction, height: Option<u32>) -> Str
     .to_string()
 }
 
-fn handle_esplora(chain: &mut MockChain, method: &str, target: &str) -> (u16, &'static str, String) {
+fn handle_esplora(
+    chain: &mut MockChain,
+    method: &str,
+    target: &str,
+) -> (u16, &'static str, String) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (bucket, status, content_type, body) = if method == "GET" && path == "/blocks/tip/hash" {
         (
@@ -353,12 +358,7 @@ fn handle_esplora(chain: &mut MockChain, method: &str, target: &str) -> (u16, &'
             .get(&h)
             .copied()
             .unwrap_or_else(|| block_hash_for(h));
-        (
-            "GET /block-height/{h}",
-            200,
-            "text/plain",
-            hash.to_string(),
-        )
+        ("GET /block-height/{h}", 200, "text/plain", hash.to_string())
     } else if let Some(rest) = path.strip_prefix("/scripthash/") {
         if let Some(sh) = rest.strip_suffix("/utxo") {
             let list = chain
@@ -412,14 +412,19 @@ fn handle_esplora(chain: &mut MockChain, method: &str, target: &str) -> (u16, &'
                 body.push_str(&tx_body_json(chain, tx, *height));
             }
             body.push(']');
-            ("GET /scripthash/{h}/txs/chain", 200, "application/json", body)
+            (
+                "GET /scripthash/{h}/txs/chain",
+                200,
+                "application/json",
+                body,
+            )
         } else {
             let sh = rest;
             let (conf_txs, mem_txs) = chain.script_tx_counts.get(sh).copied().unwrap_or((0, 0));
             let (conf_count, conf_sum, mem_count, mem_sum) = chain
                 .utxos_by_scripthash
                 .get(sh)
-                .map(|utxos| {
+                .map_or((0, 0, 0, 0), |utxos| {
                     let mut cc = 0u32;
                     let mut cs = 0u64;
                     let mut mc = 0u32;
@@ -434,8 +439,7 @@ fn handle_esplora(chain: &mut MockChain, method: &str, target: &str) -> (u16, &'
                         }
                     }
                     (cc, cs, mc, ms)
-                })
-                .unwrap_or((0, 0, 0, 0));
+                });
             let body = json!({
                 "chain_stats": {
                     "tx_count": conf_txs,
@@ -465,11 +469,7 @@ fn handle_esplora(chain: &mut MockChain, method: &str, target: &str) -> (u16, &'
             .filter(|s| !s.is_empty())
             .map(|id_str| {
                 let txid: Txid = id_str.parse().expect("valid txid");
-                let width = chain
-                    .txs
-                    .get(&txid)
-                    .map(|(tx, _)| tx.output.len())
-                    .unwrap_or(1);
+                let width = chain.txs.get(&txid).map_or(1, |(tx, _)| tx.output.len());
                 Value::Array(vec![json!({"spent": false}); width])
             })
             .collect();
@@ -555,7 +555,11 @@ fn handle_ord(
                         }),
                     );
                 }
-                let insc_ids: Vec<&str> = u.inscriptions.iter().map(|(id, _, _)| id.as_str()).collect();
+                let insc_ids: Vec<&str> = u
+                    .inscriptions
+                    .iter()
+                    .map(|(id, _, _)| id.as_str())
+                    .collect();
                 json!({
                     "indexed": true,
                     "address": u.address,
@@ -578,7 +582,13 @@ fn handle_ord(
         let ids: Vec<String> = serde_json::from_slice(req_body).expect("inscription ids json");
         let entries: Vec<Value> = ids
             .iter()
-            .map(|id| chain.inscriptions_by_id.get(id).expect("known inscription").clone())
+            .map(|id| {
+                chain
+                    .inscriptions_by_id
+                    .get(id)
+                    .expect("known inscription")
+                    .clone()
+            })
             .collect();
         (
             "POST /inscriptions",
@@ -614,10 +624,9 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(val) = u8::from_str_radix(
-                std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
-                16,
-            ) {
+            if let Ok(val) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
                 out.push(val);
                 i += 3;
                 continue;
@@ -629,11 +638,7 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
 }
 
-async fn serve_connection(
-    mut stream: TcpStream,
-    chain: Arc<Mutex<MockChain>>,
-    is_ord: bool,
-) {
+async fn serve_connection(mut stream: TcpStream, chain: Arc<Mutex<MockChain>>, is_ord: bool) {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     loop {
@@ -716,8 +721,9 @@ async fn spawn_server(
 }
 
 fn new_dual_wallet(seed_byte: u8, primary_scope: bool, persistence: Option<&str>) -> ZincWallet {
-    let mut builder = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([seed_byte; 64]))
-        .with_scheme(AddressScheme::Dual);
+    let mut builder =
+        WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([seed_byte; 64]))
+            .with_scheme(AddressScheme::Dual);
     if let Some(json) = persistence {
         builder = builder.with_persistence(json).expect("valid persistence");
     }
@@ -768,7 +774,7 @@ struct PersonaSpec {
     rune_utxos: usize,
     distinct_runes: usize,
     distinct_heights: u32,
-    rotating_addresses: usize, // 0 => primary address only
+    rotating_addresses: usize,  // 0 => primary address only
     high_fanout_outputs: usize, // >2048 triggers single-outspend fallback
     pending_btc_utxos: usize,
     pending_rune_utxos: usize,
@@ -926,11 +932,7 @@ fn populate_persona(spec: &PersonaSpec, probe_wallet: &ZincWallet) -> MockChain 
         tx_seed += 1;
         let ranges = make_ranges(sat_cursor, val, 1);
         sat_cursor += val + 50_000;
-        chain.add_funding_tx(
-            tx,
-            None,
-            vec![(0, addr.clone(), vec![], vec![], ranges)],
-        );
+        chain.add_funding_tx(tx, None, vec![(0, addr.clone(), vec![], vec![], ranges)]);
     }
     for i in 0..spec.pending_rune_utxos {
         let (addr, spk) = &taproot_addrs[0];
@@ -969,7 +971,9 @@ fn format_op(
     let e_reqs = esplora.total_requests();
     let o_reqs = ord.total_requests();
     let total_reqs = e_reqs + o_reqs;
+    #[allow(clippy::cast_precision_loss)]
     let kb = (esplora.bytes + ord.bytes) as f64 / 1024.0;
+    #[allow(clippy::cast_precision_loss)]
     let paced_s = (paced_floor_ms(e_reqs) + paced_floor_ms(o_reqs)) as f64 / 1000.0;
     let _ = writeln!(
         out,
@@ -995,8 +999,13 @@ async fn run_persona(spec: PersonaSpec) -> String {
 
     let mut wallet = new_dual_wallet(spec.seed, spec.primary_scope, None);
     let t0 = Instant::now();
-    run_esplora_and_ord_sync(&mut wallet, &esplora_url_a, &ord_url_a, spec.bulk_inscriptions)
-        .await;
+    run_esplora_and_ord_sync(
+        &mut wallet,
+        &esplora_url_a,
+        &ord_url_a,
+        spec.bulk_inscriptions,
+    )
+    .await;
     let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let (e_m, o_m) = chain.lock().unwrap().take_metrics();
     format_op(
@@ -1029,7 +1038,13 @@ async fn run_persona(spec: PersonaSpec) -> String {
     let (ord_url, o_handle, _o_guard) = spawn_server(chain.clone(), true).await;
 
     let t_ref = Instant::now();
-    run_esplora_and_ord_sync(&mut reopened, &esplora_url, &ord_url, spec.bulk_inscriptions).await;
+    run_esplora_and_ord_sync(
+        &mut reopened,
+        &esplora_url,
+        &ord_url,
+        spec.bulk_inscriptions,
+    )
+    .await;
     let ref_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
     let (e_m, o_m) = chain.lock().unwrap().take_metrics();
     format_op(
@@ -1041,7 +1056,12 @@ async fn run_persona(spec: PersonaSpec) -> String {
         ref_ms,
         &format!(
             "snap={:.1}KB exp={:.1}ms hyd={:.1}ms",
-            changeset_json.len() as f64 / 1024.0,
+            {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    changeset_json.len() as f64 / 1024.0
+                }
+            },
             exp_ms,
             hyd_ms
         ),
@@ -1072,7 +1092,13 @@ async fn run_persona(spec: PersonaSpec) -> String {
         );
     }
     let t_nb = Instant::now();
-    run_esplora_and_ord_sync(&mut reopened, &esplora_url, &ord_url, spec.bulk_inscriptions).await;
+    run_esplora_and_ord_sync(
+        &mut reopened,
+        &esplora_url,
+        &ord_url,
+        spec.bulk_inscriptions,
+    )
+    .await;
     let nb_ms = t_nb.elapsed().as_secs_f64() * 1000.0;
     let (e_m, o_m) = chain.lock().unwrap().take_metrics();
     format_op(

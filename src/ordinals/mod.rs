@@ -9,11 +9,11 @@ pub mod client;
 mod envelope;
 /// Error types used by ordinals integrations.
 pub mod error;
+#[cfg(feature = "network")]
+pub(crate) mod inscription_cache;
 /// Sealed current-chain classification reconciliation shared by all hosts.
 #[cfg(feature = "network")]
 pub mod reconciliation;
-#[cfg(feature = "network")]
-pub(crate) mod inscription_cache;
 #[cfg(feature = "network")]
 pub(crate) mod rune_cache;
 /// Runes protocol decoding and flow simulation.

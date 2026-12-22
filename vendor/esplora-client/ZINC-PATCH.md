@@ -24,11 +24,17 @@ individual outspend responses at 16 KiB. Individual checks use the same
 fresh-read policy as batches and ignore any preloaded snapshot.
 Removing the path patch without equivalent APIs fails package compilation.
 
-This fork is packaged as `zinc-esplora-client` 0.1.1. The Rust library name is
+This fork is packaged as `zinc-esplora-client` 0.1.2. The Rust library name is
 still `esplora_client`; Cargo dependency aliases keep existing source imports
 working. Core and `zinc-bdk-esplora` depend explicitly on this package. Consumers
 do not need a `[patch]` table. It is a Zinc-maintained fork, not an official
 Esplora Client release.
+
+Version 0.1.2 raises `MAX_OUTSPENDS_BATCH_IDS` from 8 to 50 (matching upstream
+`mempool/electrs`), adds bounded `/scripthash/{h}/txs/chain` page fetches
+(16 MiB cap), and supports request-scoped shared chain reads (`SharedChainReads`)
+so dual-wallet roles share tip, recent blocks, and block-height lookups within
+a single sync.
 
 Upstream authors and the MIT notice are retained. Core's mock-server contracts
 exercise Zinc's extensions without Bitcoin or Electrs daemons. No production implementation was changed to introduce the new package.

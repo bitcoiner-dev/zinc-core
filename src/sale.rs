@@ -611,11 +611,9 @@ impl SaleReviewCapture {
         let tx_fetches = stream::iter(unique_txids.into_iter().map(|txid| {
             let chain = &chain;
             async move {
-                let (tx_res, status_res) = futures_util::future::join(
-                    chain.get_tx(&txid),
-                    chain.get_tx_status(&txid),
-                )
-                .await;
+                let (tx_res, status_res) =
+                    futures_util::future::join(chain.get_tx(&txid), chain.get_tx_status(&txid))
+                        .await;
                 (txid, tx_res, status_res)
             }
         }))
@@ -623,8 +621,7 @@ impl SaleReviewCapture {
         .collect::<Vec<_>>();
 
         let root_ops: Vec<OutPoint> = self.roots.keys().copied().collect();
-        let use_batch_outspends =
-            crate::restore_batch::restore_batch_lookup_supported(chain.url());
+        let use_batch_outspends = crate::restore_batch::restore_batch_lookup_supported(chain.url());
         let outspend_fetches =
             crate::ancestry::fetch_outspends_wave(&chain, &root_ops, use_batch_outspends);
 

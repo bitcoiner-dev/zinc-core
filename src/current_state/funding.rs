@@ -113,11 +113,7 @@ async fn prefetch_script_bodies(
                 break;
             }
             let page = match client
-                .scripthash_txs_chain_bounded(
-                    &candidate.script,
-                    cursor,
-                    CHAIN_TXS_PAGE_MAX_BYTES,
-                )
+                .scripthash_txs_chain_bounded(&candidate.script, cursor, CHAIN_TXS_PAGE_MAX_BYTES)
                 .await
             {
                 Ok(page) => page,

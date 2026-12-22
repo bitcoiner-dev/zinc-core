@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.6] - 2026-12-22
+
+### Changed
+- Core now uses `zinc-esplora-client` and `zinc-bdk-esplora` 0.1.2.
+- Indexed `from_complete_read` transactions by txid (`O(U+T)` instead of `O(U*T)`), raised confirmed funding hint reuse from 512 to 16,384 (keeping the byte budget), and aborted `idle_refresh` probes immediately on tip change.
+- Raised Esplora `/txs/outspends` batching from 8 to 50 txids per request, prefetched confirmed funding bodies via bounded `/scripthash/{h}/txs/chain` pages (16 MiB cap), and shared tip/block-height reads across dual-wallet roles (`SharedChainReads`) on native and WASM.
+- Raised bulk Ord `POST /inscriptions` batch size from 32 to 100 and added a checkpoint-verified in-memory `InscriptionCache` for unchanged refreshes.
+- Parallelized PSBT ancestry, purchase anchor, and sale root verification with operation-local block-hash deduplication and hosted `/txs/outspends` batching while preserving all signing, ancestor, and byte-budget invariants.
+- Exposed bounded Argon2id key derivation (`derive_argon2id_key`) in `zinc-core-wasm` with zeroized key buffers.
+- Batched hosted mainnet WASM `discover_accounts` lookups via `restore_group_has_activity` (with per-address fallback), removed the legacy 250 ms inter-batch sleep, and parallelized dual-role discovery probes.
+
 ## [0.16.5] - 2026-12-21
 
 ### Fixed

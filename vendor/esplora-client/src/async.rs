@@ -819,9 +819,7 @@ impl<S: Sleeper> AsyncClient<S> {
             Some(last_seen) => format!("/scripthash/{script_hash:x}/txs/chain/{last_seen}"),
             None => format!("/scripthash/{script_hash:x}/txs/chain"),
         };
-        let response = self
-            .get_with_retry(&format!("{}{path}", self.url))
-            .await?;
+        let response = self.get_with_retry(&format!("{}{path}", self.url)).await?;
         if !response.status().is_success() {
             return Err(Error::HttpResponse {
                 status: response.status().as_u16(),
