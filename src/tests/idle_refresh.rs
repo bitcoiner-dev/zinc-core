@@ -213,7 +213,11 @@ async fn probe(wallet: &mut ZincWallet, server: &mut mockito::Server, bad: &str)
             }
         })
         .expect(
-            if bad == "malformed-tip" || bad == "ord-ahead" || bad == "ord-behind" {
+            if bad == "malformed-tip"
+                || bad == "new-tip"
+                || bad == "ord-ahead"
+                || bad == "ord-behind"
+            {
                 1
             } else {
                 2
@@ -231,7 +235,7 @@ async fn probe(wallet: &mut ZincWallet, server: &mut mockito::Server, bad: &str)
                 tip().to_string()
             },
         )
-        .expect(usize::from(bad != "malformed-tip"))
+        .expect(usize::from(bad != "malformed-tip" && bad != "new-tip"))
         .create_async()
         .await;
     let mut reads = Vec::new();
@@ -252,7 +256,7 @@ async fn probe(wallet: &mut ZincWallet, server: &mut mockito::Server, bad: &str)
                 } else {
                     body.to_string()
                 })
-                .expect_at_most(1)
+                .expect_at_most(if bad == "new-tip" { 0 } else { 1 })
                 .create_async()
                 .await,
         );
@@ -260,7 +264,7 @@ async fn probe(wallet: &mut ZincWallet, server: &mut mockito::Server, bad: &str)
     let observed = capture.fetch().await;
     // A failure may stop before the final tip read, so only successful paths
     // assert the exact request budget (all scripts plus tip twice plus Ord hash).
-    if bad.is_empty() {
+    if bad.is_empty() || bad == "new-tip" {
         tip_read.assert_async().await;
         ord_read.assert_async().await;
         for read in &reads {

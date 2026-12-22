@@ -418,7 +418,9 @@ async fn fingerprint(context: &Context) -> Result<Fingerprint, ()> {
     let chain = configured_esplora_client(&context.binding.esplora).map_err(|_| ())?;
     let ord = configured_esplora_client(&context.binding.ord).map_err(|_| ())?;
     let before = read_hash(&chain, "/blocks/tip/hash").await?;
-    if read_hash(&ord, "/blockhash").await? != before {
+    // Both baseline verification and candidate completion require tip == context.tip.
+    // Abort immediately on a new block instead of reading every script just to discard it.
+    if before != context.tip || read_hash(&ord, "/blockhash").await? != before {
         return Err(());
     }
     let confirmed = stream::iter(context.binding.scripts.iter().cloned())
