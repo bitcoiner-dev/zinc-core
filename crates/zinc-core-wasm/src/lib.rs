@@ -584,6 +584,16 @@ where
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+fn combine_strict_role_probe_results(
+    vault_res: Result<bool, AccountDiscoveryProbeError>,
+    payment_res: Result<bool, AccountDiscoveryProbeError>,
+) -> Result<bool, AccountDiscoveryProbeError> {
+    let vault_active = vault_res?;
+    let payment_active = payment_res?;
+    Ok(vault_active || payment_active)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Debug, Default)]
 struct AccountDiscoveryTracker {
     max_active_index: Option<u32>,
@@ -2865,11 +2875,7 @@ impl ZincWasmWallet {
                                         check_activity(payment_addr),
                                     )
                                     .await;
-                                    if matches!(v_res, Ok(true)) || matches!(p_res, Ok(true)) {
-                                        return Ok(true);
-                                    }
-                                    v_res?;
-                                    p_res
+                                    combine_strict_role_probe_results(v_res, p_res)
                                 } else {
                                     check_activity(vault_addr).await
                                 }
@@ -3307,15 +3313,13 @@ impl ZincWasmWallet {
                             }
                         }))
                         .await;
-                    let mut failure = None;
+                    let mut found = false;
                     for res in results {
-                        match res {
-                            Ok(true) => return Ok(true),
-                            Ok(false) => {}
-                            Err(error) => failure = Some(error),
+                        if res? {
+                            found = true;
                         }
                     }
-                    failure.map_or(Ok(false), Err)
+                    Ok(found)
                 }
             })
             .await;

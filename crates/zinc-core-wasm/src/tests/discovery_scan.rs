@@ -152,4 +152,30 @@ mod tests {
         assert!(tracker.gap_reached(2));
         assert_eq!(tracker.discovered_count(), 1);
     }
+
+    #[test]
+    fn strict_dual_role_probe_fails_closed_when_either_role_errors() {
+        assert_eq!(
+            crate::combine_strict_role_probe_results(
+                Err(crate::AccountDiscoveryProbeError::Backend),
+                Ok(true),
+            ),
+            Err(crate::AccountDiscoveryProbeError::Backend),
+        );
+        assert_eq!(
+            crate::combine_strict_role_probe_results(
+                Ok(true),
+                Err(crate::AccountDiscoveryProbeError::Deadline),
+            ),
+            Err(crate::AccountDiscoveryProbeError::Deadline),
+        );
+        assert_eq!(
+            crate::combine_strict_role_probe_results(Ok(false), Ok(true)),
+            Ok(true),
+        );
+        assert_eq!(
+            crate::combine_strict_role_probe_results(Ok(false), Ok(false)),
+            Ok(false),
+        );
+    }
 }

@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.7] - 2026-12-22
+
+### Fixed
+- Propagate backend and deadline errors from concurrent dual-role probes in WASM `discover_accounts` and `probe_change_activity` instead of swallowing a failed vault/role probe when the peer role returns activity.
+
 ## [0.16.6] - 2026-12-22
 
 ### Changed
