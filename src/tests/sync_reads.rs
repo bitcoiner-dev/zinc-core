@@ -71,6 +71,8 @@ async fn accept(tcp: &TcpListener) -> (TcpStream, String, Vec<u8>) {
 
 #[tokio::test]
 async fn parallel_outspends_bind_each_reply_to_its_own_ids() {
+    use crate::current_state::funding::BATCH_IDS;
+    let total = BATCH_IDS + 1;
     for broken in [false, true] {
         let (tcp, url, _scope) = listener().await;
         let client = configured_esplora_client(&url).unwrap();
@@ -78,7 +80,7 @@ async fn parallel_outspends_bind_each_reply_to_its_own_ids() {
         let mut first = funding(&w);
         first.input[0].previous_output.vout = 0;
         let mut u = update(&w, &first, &[0]);
-        for n in 0..9 {
+        for n in 0..total as u32 {
             let mut tx = first.clone();
             tx.input[0].previous_output.vout = n;
             let id = tx.compute_txid();
@@ -99,7 +101,7 @@ async fn parallel_outspends_bind_each_reply_to_its_own_ids() {
         let outputs = u.outputs.clone();
         w.apply_current_state(u, None).unwrap();
         let bodies = w.prepare_esplora_requests(false).taproot.bodies;
-        assert_eq!(bodies.len(), 9);
+        assert_eq!(bodies.len(), total);
         let statuses = outputs
             .keys()
             .map(|op| {
@@ -143,7 +145,7 @@ async fn parallel_outspends_bind_each_reply_to_its_own_ids() {
                 pending.push((stream, json!(rows).to_string()));
             }
             sizes.sort_unstable();
-            assert_eq!(sizes, [1, 8]);
+            assert_eq!(sizes, [1, BATCH_IDS]);
             assert_eq!(ids, outputs.keys().map(|op| op.txid).collect());
             for (mut stream, body) in pending.into_iter().rev() {
                 reply(&mut stream, &body, false).await;
@@ -156,7 +158,7 @@ async fn parallel_outspends_bind_each_reply_to_its_own_ids() {
         if broken {
             assert!(result.is_err());
         } else {
-            assert_eq!(result.unwrap().txs.len(), 9);
+            assert_eq!(result.unwrap().txs.len(), total);
         }
     }
 }

@@ -1301,11 +1301,14 @@ async fn outspend_batches_bound_chunks_and_do_not_reuse_mutable_evidence_across_
     use crate::builder::{SyncRequestType, SyncSleeper};
     use bitcoin::hashes::sha256;
     use serde_json::json;
+    use crate::current_state::funding::BATCH_IDS;
+    let count = BATCH_IDS + 1;
     let mut wallet = wallet();
-    let mut transactions = (0..9)
+    let mut transactions = (0..count)
         .map(|index| {
             let mut tx = funding(&wallet);
-            tx.input[0].previous_output.txid = bitcoin::Txid::from_byte_array([index + 1; 32]);
+            tx.input[0].previous_output.txid =
+                bitcoin::Txid::from_byte_array([(index + 1) as u8; 32]);
             tx
         })
         .collect::<Vec<_>>();
@@ -1313,10 +1316,17 @@ async fn outspend_batches_bound_chunks_and_do_not_reuse_mutable_evidence_across_
     let script = transactions[0].output[0].script_pubkey.clone();
     let path = format!("/scripthash/{}", sha256::Hash::hash(script.as_bytes()));
     let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
     let mut mocks = vec![
         server.mock("GET", "/blocks/tip/hash").with_body("07".repeat(32)).expect(4).create_async().await,
         server.mock("GET", path.as_str()).with_body(json!({
-            "chain_stats":{"tx_count":9,"funded_txo_count":18,"funded_txo_sum":8_550_000,"spent_txo_count":9,"spent_txo_sum":8_100_000},
+            "chain_stats":{
+                "tx_count": count,
+                "funded_txo_count": count * 2,
+                "funded_txo_sum": count * 950_000,
+                "spent_txo_count": count,
+                "spent_txo_sum": count * 900_000
+            },
             "mempool_stats":{"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,"spent_txo_count":0,"spent_txo_sum":0}
         }).to_string()).expect(2).create_async().await,
         server.mock("GET", format!("{path}/utxo").as_str()).with_body(json!(transactions.iter().map(|tx|
@@ -1333,7 +1343,7 @@ async fn outspend_batches_bound_chunks_and_do_not_reuse_mutable_evidence_across_
             "size":tx.total_size(),"weight":tx.weight().to_wu(),"fee":1000,"status":{"confirmed":false}
         }).to_string()).expect(2).create_async().await);
     }
-    for group in transactions.chunks(8) {
+    for group in transactions.chunks(crate::current_state::funding::BATCH_IDS) {
         let ids = group
             .iter()
             .map(|tx| tx.compute_txid().to_string())
@@ -1374,9 +1384,9 @@ async fn outspend_batches_bound_chunks_and_do_not_reuse_mutable_evidence_across_
         )
         .await
         .unwrap();
-        assert_eq!(result.outputs.len(), 9);
+        assert_eq!(result.outputs.len(), count);
         wallet.apply_current_state(result, None).unwrap();
-        assert_eq!(wallet.get_raw_balance().total().to_sat(), 450_000);
+        assert_eq!(wallet.get_raw_balance().total().to_sat(), (count as u64) * 50_000);
         assert!(!wallet.asset_state_is_current());
     }
     for mock in mocks {
@@ -1385,9 +1395,11 @@ async fn outspend_batches_bound_chunks_and_do_not_reuse_mutable_evidence_across_
     // Invalid requests make no network dispatch, even with the generic client's
     // default retry allowance. No malformed "capability probe" is sent.
     let id = transactions[0].compute_txid();
+    let distinct_over_cap: Vec<_> = transactions.iter().map(Transaction::compute_txid).collect();
+    assert_eq!(distinct_over_cap.len(), BATCH_IDS + 1);
     assert!(client.get_outspends_batch(&[]).await.is_err());
     assert!(client.get_outspends_batch(&[id, id]).await.is_err());
-    assert!(client.get_outspends_batch(&vec![id; 9]).await.is_err());
+    assert!(client.get_outspends_batch(&distinct_over_cap).await.is_err());
 }
 
 #[tokio::test]
@@ -1823,7 +1835,7 @@ async fn funding_collection(count: usize, batch_enabled: bool) -> CurrentStateUp
                 .await,
         );
     }
-    for group in transactions.chunks(8) {
+    for group in transactions.chunks(crate::current_state::funding::BATCH_IDS) {
         let ids = group
             .iter()
             .map(|tx| tx.compute_txid().to_string())

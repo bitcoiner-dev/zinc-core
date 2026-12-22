@@ -61,7 +61,7 @@ pub mod r#async;
 
 pub use api::*;
 #[cfg(feature = "async")]
-pub use r#async::AsyncClient;
+pub use r#async::{AsyncClient, MAX_OUTSPENDS_BATCH_IDS};
 
 /// Response status codes for which the request may be retried.
 pub const RETRYABLE_ERROR_CODES: [u16; 3] = [

@@ -37,6 +37,10 @@ use crate::{
 
 type ReadSnapshot = (HashMap<Txid, Tx>, HashMap<(Txid, u64), OutputStatus>);
 
+/// Maximum number of transaction IDs accepted by mempool/Electrs
+/// `GET /txs/outspends?txids=...` in a single request.
+pub const MAX_OUTSPENDS_BATCH_IDS: usize = 50;
+
 /// An async client for interacting with an Esplora API server.
 #[derive(Debug, Clone)]
 pub struct AsyncClient<S = DefaultSleeper> {
@@ -455,7 +459,7 @@ impl<S: Sleeper> AsyncClient<S> {
     ) -> Result<Vec<Vec<OutputStatus>>, Error> {
         const LIMIT: usize = 1024 * 1024;
         if txids.is_empty()
-            || txids.len() > 8
+            || txids.len() > MAX_OUTSPENDS_BATCH_IDS
             || txids.iter().collect::<HashSet<_>>().len() != txids.len()
         {
             return Err(Error::InvalidResponse);

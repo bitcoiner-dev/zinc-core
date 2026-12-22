@@ -11,7 +11,10 @@ use std::{
 };
 
 type Client = AsyncClient<SyncSleeper>;
-const BATCH_IDS: usize = 8;
+// Upstream mempool-electrs accepts up to 50 txids per `/txs/outspends` query;
+// `BATCH_OUTPUTS` independently caps total outputs per batch under the 1 MiB
+// client wire limit.
+pub(super) const BATCH_IDS: usize = esplora_client::MAX_OUTSPENDS_BATCH_IDS;
 // A spent entry includes a transaction ID and confirmation data. Allow 512
 // bytes per output under the client's independent 1 MiB decoded wire limit.
 // Decide before dispatch. Never retry a failed or malformed batch as singles.
