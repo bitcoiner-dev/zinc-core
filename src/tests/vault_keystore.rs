@@ -111,6 +111,25 @@ fn password_verifier_authenticates_without_encrypting_material() {
     assert!(!verify_password(&verifier, "wrong battery").unwrap());
 }
 
+#[test]
+fn derive_argon2id_key_matches_noble_vector_and_enforces_bounds() {
+    let password = b"test-wallet-password-123";
+    let salt = [7u8; 16];
+    let derived = crate::vault::derive_argon2id_key(password, &salt, 19_456, 2, 1, 32).unwrap();
+    assert_eq!(
+        hex::encode(derived.as_slice()),
+        "0df774bcd65dd5e8ba0f8fe957eee1dd5ac81a041065bb74a1e5cbd37e783319"
+    );
+
+    // Reject out-of-bounds parameters cleanly rather than allocating unbounded memory.
+    assert!(crate::vault::derive_argon2id_key(b"", &salt, 19_456, 2, 1, 32).is_err());
+    assert!(crate::vault::derive_argon2id_key(password, &[1u8; 4], 19_456, 2, 1, 32).is_err());
+    assert!(crate::vault::derive_argon2id_key(password, &salt, 512_000, 2, 1, 32).is_err());
+    assert!(crate::vault::derive_argon2id_key(password, &salt, 19_456, 0, 1, 32).is_err());
+    assert!(crate::vault::derive_argon2id_key(password, &salt, 19_456, 2, 8, 32).is_err());
+    assert!(crate::vault::derive_argon2id_key(password, &salt, 19_456, 2, 1, 8).is_err());
+}
+
 mod passphrase {
     use super::TEST_MNEMONIC;
     use crate::{

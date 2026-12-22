@@ -808,6 +808,54 @@ pub fn generate_vault_key() -> zeroize::Zeroizing<String> {
     zinc_core::vault::generate_vault_key_hex()
 }
 
+/// Derive a raw key using Argon2id v0x13 in compiled WebAssembly.
+///
+/// Copies the derived bytes directly into a JS-owned `Uint8Array` while the
+/// Rust buffers (`password`, `salt`, and derived key) remain wrapped in
+/// `Zeroizing` and are wiped on drop.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn derive_argon2id_key(
+    password: Vec<u8>,
+    salt: Vec<u8>,
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    output_len: usize,
+) -> Result<js_sys::Uint8Array, JsValue> {
+    let password = zeroize::Zeroizing::new(password);
+    let salt = zeroize::Zeroizing::new(salt);
+    let derived = zinc_core::vault::derive_argon2id_key(
+        &password,
+        &salt,
+        memory_kib,
+        iterations,
+        parallelism,
+        output_len,
+    )
+    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(js_sys::Uint8Array::from(derived.as_slice()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn derive_argon2id_key(
+    password: &[u8],
+    salt: &[u8],
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    output_len: usize,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, ZincError> {
+    zinc_core::vault::derive_argon2id_key(
+        password,
+        salt,
+        memory_kib,
+        iterations,
+        parallelism,
+        output_len,
+    )
+}
+
 /// Encrypt a mnemonic under a hardware-keystore vault key (hex), producing a version-3 vault.
 #[wasm_bindgen]
 pub fn encrypt_wallet_with_key(mnemonic: &str, key_hex: &str) -> Result<String, JsValue> {

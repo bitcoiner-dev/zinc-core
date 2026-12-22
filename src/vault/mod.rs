@@ -209,6 +209,49 @@ pub fn decrypt_secret_with_key(
     decrypted_utf8(crypto::decrypt_with_key(&encrypted, &key)?)
 }
 
+/// Derive a raw key using Argon2id (version 0x13) with explicit parameters.
+///
+/// Parameter bounds prevent malformed callers from triggering unbounded memory
+/// allocation. The returned buffer is zeroized on drop.
+pub fn derive_argon2id_key(
+    password: &[u8],
+    salt: &[u8],
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    output_len: usize,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, ZincError> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+
+    if password.is_empty() || password.len() > 1024 {
+        return Err(ZincError::EncryptionError(
+            "argon2id password length out of bounds".to_string(),
+        ));
+    }
+    if salt.len() < 8 || salt.len() > 64 {
+        return Err(ZincError::EncryptionError(
+            "argon2id salt length out of bounds".to_string(),
+        ));
+    }
+    if !(8..=262_144).contains(&memory_kib)
+        || !(1..=20).contains(&iterations)
+        || !(1..=4).contains(&parallelism)
+        || !(16..=64).contains(&output_len)
+    {
+        return Err(ZincError::EncryptionError(
+            "argon2id parameters out of bounds".to_string(),
+        ));
+    }
+
+    let params = Params::new(memory_kib, iterations, parallelism, Some(output_len))
+        .map_err(|e| ZincError::EncryptionError(e.to_string()))?;
+    let mut output = zeroize::Zeroizing::new(vec![0u8; output_len]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password, salt, output.as_mut())
+        .map_err(|e| ZincError::EncryptionError(e.to_string()))?;
+    Ok(output)
+}
+
 /// Create an Argon2id verifier for an app password. This authenticates a local UI gate only; it
 /// never encrypts wallet or profile material and is not a vault key.
 pub fn create_password_verifier(password: &str) -> Result<String, ZincError> {
