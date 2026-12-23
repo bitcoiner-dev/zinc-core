@@ -700,4 +700,36 @@ impl ZincWallet {
         };
         find(&self.vault_wallet).or_else(|| self.payment_wallet.as_ref().and_then(find))
     }
+
+    /// Build a single-pass `OutPoint -> TxOut` index across both keychains so
+    /// multi-UTXO coin-control builders run in `O(U + K)` instead of `O(K * (T + U))`.
+    pub(crate) fn owned_txouts_map(
+        &self,
+    ) -> std::collections::HashMap<bitcoin::OutPoint, bitcoin::TxOut> {
+        let mut map = std::collections::HashMap::new();
+        for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.as_ref()) {
+            for unspent in self.current_unspent(wallet) {
+                map.insert(unspent.outpoint, unspent.txout);
+            }
+        }
+        map
+    }
+
+    /// Build a single-pass `OutPoint -> sorted inscription offsets` index so
+    /// multi-UTXO salvage/send builders avoid `O(K * I)` inscription rescans.
+    pub(crate) fn inscription_offsets_by_outpoint(
+        &self,
+    ) -> std::collections::HashMap<bitcoin::OutPoint, Vec<u64>> {
+        let mut map: std::collections::HashMap<bitcoin::OutPoint, Vec<u64>> =
+            std::collections::HashMap::new();
+        for ins in &self.inscriptions {
+            map.entry(ins.satpoint.outpoint)
+                .or_default()
+                .push(ins.satpoint.offset);
+        }
+        for offsets in map.values_mut() {
+            offsets.sort_unstable();
+        }
+        map
+    }
 }

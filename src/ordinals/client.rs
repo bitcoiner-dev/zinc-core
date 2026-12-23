@@ -279,8 +279,7 @@ impl OutputResponse {
             || self
                 .sat_ranges
                 .as_deref()
-                .and_then(classify_rare_sats)
-                .is_some()
+                .is_some_and(has_any_rare_sat_or_invalid)
     }
 
     fn into_output_details(self, requested_outpoint: &str) -> Result<OutputDetails, OrdError> {
@@ -316,10 +315,51 @@ fn first_multiple_at_or_after(value: u64, period: u64) -> Option<u64> {
     checked_ceil_div(value, period)?.checked_mul(period)
 }
 
+/// Hard cap on materialized rare-sat locations per single output.
+/// Real Bitcoin outputs carry at most a few thousand block-first sats; late-epoch
+/// ranges (e.g. Epoch 32 where subsidy == 1 sat) from a malformed or adversarial
+/// Ord response would otherwise materialize 210k+ entries and OOM WASM/mobile.
+pub(crate) const MAX_RARE_SAT_LOCATIONS_PER_OUTPUT: u64 = 10_000;
+
+/// O(ranges * 33) allocation-free check for whether any range contains a
+/// non-common sat. Fails safe (`true`, treating the output as protected) if an
+/// arithmetic overflow occurs on malformed input.
+fn has_any_rare_sat_or_invalid(ranges: &[(u64, u64)]) -> bool {
+    for &(range_start, range_end) in ranges {
+        if range_start >= range_end {
+            continue;
+        }
+        for epoch_number in 0..33u32 {
+            let epoch = Epoch(epoch_number);
+            let epoch_start = epoch.starting_sat().n();
+            let epoch_end = Epoch(epoch_number + 1).starting_sat().n();
+            let start = range_start.max(epoch_start);
+            let end = range_end.min(epoch_end);
+            if start >= end {
+                continue;
+            }
+            let subsidy = epoch.subsidy();
+            if subsidy == 0 {
+                continue;
+            }
+            let Some(first_index) = checked_ceil_div(start - epoch_start, subsidy) else {
+                return true;
+            };
+            let last_index = (end - 1 - epoch_start) / subsidy;
+            if first_index <= last_index {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Classify non-common sats without iterating over every sat in an output.
 /// A non-common sat is the first sat of a block, so each epoch can be reduced
 /// to a closed interval of block heights and checked arithmetically.
-fn classify_rare_sats(ranges: &[(u64, u64)]) -> Option<RareSatSummary> {
+/// Fails closed if the rare-sat count exceeds [`MAX_RARE_SAT_LOCATIONS_PER_OUTPUT`]
+/// before materializing locations, preventing OOM/DoS on late-epoch ranges.
+fn classify_rare_sats_bounded(ranges: &[(u64, u64)]) -> Result<Option<RareSatSummary>, &'static str> {
     let mut count = 0u64;
     let mut highest = Rarity::Common;
     let mut sats = Vec::new();
@@ -340,22 +380,38 @@ fn classify_rare_sats(ranges: &[(u64, u64)]) -> Option<RareSatSummary> {
             if subsidy == 0 {
                 continue;
             }
-            let first_index = checked_ceil_div(start - epoch_start, subsidy)?;
+            let first_index = checked_ceil_div(start - epoch_start, subsidy)
+                .ok_or("rare-sat-classification-overflow")?;
             let last_index = (end - 1 - epoch_start) / subsidy;
             if first_index > last_index {
                 continue;
             }
-            count = count.checked_add(last_index - first_index + 1)?;
+            let epoch_hits = last_index - first_index + 1;
+            count = count
+                .checked_add(epoch_hits)
+                .ok_or("rare-sat-classification-overflow")?;
+            if count > MAX_RARE_SAT_LOCATIONS_PER_OUTPUT {
+                return Err("rare-sat-count-exceeds-limit");
+            }
 
             let first_height = u64::from(epoch.starting_height().n()) + first_index;
             let last_height = u64::from(epoch.starting_height().n()) + last_index;
             let candidate_rarity = if first_height == 0 {
                 Rarity::Mythic
-            } else if first_multiple_at_or_after(first_height, 1_260_000)? <= last_height {
+            } else if first_multiple_at_or_after(first_height, 1_260_000)
+                .ok_or("rare-sat-classification-overflow")?
+                <= last_height
+            {
                 Rarity::Legendary
-            } else if first_multiple_at_or_after(first_height, 210_000)? <= last_height {
+            } else if first_multiple_at_or_after(first_height, 210_000)
+                .ok_or("rare-sat-classification-overflow")?
+                <= last_height
+            {
                 Rarity::Epic
-            } else if first_multiple_at_or_after(first_height, 2_016)? <= last_height {
+            } else if first_multiple_at_or_after(first_height, 2_016)
+                .ok_or("rare-sat-classification-overflow")?
+                <= last_height
+            {
                 Rarity::Rare
             } else {
                 Rarity::Uncommon
@@ -364,9 +420,22 @@ fn classify_rare_sats(ranges: &[(u64, u64)]) -> Option<RareSatSummary> {
                 highest = candidate_rarity;
             }
 
+            sats.reserve(epoch_hits as usize);
             for index in first_index..=last_index {
-                let number = epoch_start.checked_add(index.checked_mul(subsidy)?)?;
-                let offset = range_base_offset.checked_add(number.checked_sub(range_start)?)?;
+                let number = epoch_start
+                    .checked_add(
+                        index
+                            .checked_mul(subsidy)
+                            .ok_or("rare-sat-classification-overflow")?,
+                    )
+                    .ok_or("rare-sat-classification-overflow")?;
+                let offset = range_base_offset
+                    .checked_add(
+                        number
+                            .checked_sub(range_start)
+                            .ok_or("rare-sat-classification-overflow")?,
+                    )
+                    .ok_or("rare-sat-classification-overflow")?;
                 let rarity = Sat(number).rarity();
                 sats.push(RareSatLocation {
                     number,
@@ -375,14 +444,25 @@ fn classify_rare_sats(ranges: &[(u64, u64)]) -> Option<RareSatSummary> {
                 });
             }
         }
-        range_base_offset = range_base_offset.checked_add(range_end.checked_sub(range_start)?)?;
+        range_base_offset = range_base_offset
+            .checked_add(
+                range_end
+                    .checked_sub(range_start)
+                    .ok_or("rare-sat-classification-overflow")?,
+            )
+            .ok_or("rare-sat-classification-overflow")?;
     }
 
-    (count > 0).then(|| RareSatSummary {
+    Ok((count > 0).then(|| RareSatSummary {
         count,
         highest_rarity: highest.to_string(),
         sats,
-    })
+    }))
+}
+
+#[cfg(test)]
+fn classify_rare_sats(ranges: &[(u64, u64)]) -> Option<RareSatSummary> {
+    classify_rare_sats_bounded(ranges).ok().flatten()
 }
 
 pub(crate) fn validate_sat_ranges(
@@ -442,7 +522,9 @@ pub(crate) fn validate_sat_ranges(
     // `sat_ranges` are ordered by their position in the output's sat stream.
     // The sorted copy above is only for overlap validation; classification
     // must retain the source order so every reported offset stays exact.
-    Ok(classify_rare_sats(ranges).unwrap_or(RareSatSummary {
+    let classified = classify_rare_sats_bounded(ranges)
+        .map_err(|reason| OrdError::RareSatProtectionUnverified { reason })?;
+    Ok(classified.unwrap_or(RareSatSummary {
         count: 0,
         highest_rarity: Rarity::Common.to_string(),
         sats: Vec::new(),

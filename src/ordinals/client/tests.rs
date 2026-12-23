@@ -750,6 +750,49 @@ fn output_response_accepts_null_asset_fields() {
 }
 
 #[test]
+fn validate_sat_ranges_fails_closed_without_oom_on_epoch_32_range() {
+    // Epoch 32 has subsidy == 1 sat/block (210,000 non-common sats in a single
+    // 210,000-sat range). Must fail closed immediately without materializing 210k entries.
+    let epoch32_start = ordinals::Epoch(32).starting_sat().n();
+    let epoch32_end = ordinals::Epoch(33).starting_sat().n();
+    let value = epoch32_end - epoch32_start;
+    assert_eq!(value, 210_000);
+
+    let started = std::time::Instant::now();
+    let err = validate_sat_ranges(
+        "00:0",
+        Some(&[(epoch32_start, epoch32_end)]),
+        Some(value),
+        value,
+    )
+    .expect_err("Epoch 32 giant range must fail closed instead of allocating 210k entries");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(50),
+        "OOM guard must reject in O(1), took {:?}",
+        started.elapsed()
+    );
+    match err {
+        OrdError::RareSatProtectionUnverified { reason } => {
+            assert_eq!(reason, "rare-sat-count-exceeds-limit");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // OutputResponse::has_protected_assets stays allocation-free and returns true.
+    let output = OutputResponse {
+        indexed: Some(true),
+        address: None,
+        outpoint: None,
+        transaction: None,
+        value: Some(value),
+        sat_ranges: Some(vec![(epoch32_start, epoch32_end)]),
+        inscriptions: Vec::new(),
+        runes: serde_json::Value::Null,
+    };
+    assert!(output.has_protected_assets());
+}
+
+#[test]
 fn output_response_treats_non_empty_runes_array_as_protected() {
     let output: OutputResponse =
         serde_json::from_str(r#"{"inscriptions":[],"runes":["abc"]}"#).unwrap();

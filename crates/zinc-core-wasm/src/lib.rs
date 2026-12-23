@@ -583,6 +583,125 @@ where
     Ok(None)
 }
 
+/// Plan how many consecutive accounts can be probed together in one
+/// `restore_batch` group without ever crossing `account_gap_limit`,
+/// `max_accounts`, or `max_group_addrs` (300). Account 0 is probed solo so the
+/// common single-account wallet skips binary splitting on `[0..gap]`.
+#[cfg(any(target_arch = "wasm32", test))]
+fn plan_restore_account_batch_len(
+    account_index: u32,
+    max_accounts: u32,
+    current_gap: u32,
+    account_gap_limit: u32,
+    addrs_per_account: usize,
+    max_group_addrs: usize,
+) -> u32 {
+    let remaining_accounts = max_accounts.saturating_sub(account_index);
+    let gap_needed = account_gap_limit.saturating_sub(current_gap);
+    if remaining_accounts == 0 || gap_needed == 0 {
+        return 0;
+    }
+    if account_index == 0 {
+        return 1;
+    }
+    let max_by_addrs = (max_group_addrs / addrs_per_account.max(1)).max(1) as u32;
+    gap_needed.min(remaining_accounts).min(max_by_addrs)
+}
+
+/// Find the lowest active index across `batches` using group probes (up to
+/// `max_group_addrs` addresses per call) and binary search on the first active
+/// chunk. Empty ranges resolve in `ceil(total_addrs / max_group_addrs)` calls;
+/// an active chunk pinpoints its exact minimum active index in `ceil(log2(len))`
+/// calls. Every backend error fails closed immediately.
+#[cfg(any(target_arch = "wasm32", test))]
+async fn find_first_active_index_batched<G, GFut>(
+    batches: &[Vec<String>],
+    max_group_addrs: usize,
+    mut check_group: G,
+) -> Result<Option<u32>, AccountDiscoveryProbeError>
+where
+    G: FnMut(Vec<String>) -> GFut,
+    GFut: Future<Output = Result<bool, AccountDiscoveryProbeError>>,
+{
+    let cap = max_group_addrs.max(1);
+    let mut chunk_start = 0usize;
+    while chunk_start < batches.len() {
+        let mut chunk_end = chunk_start;
+        let mut count = 0usize;
+        while chunk_end < batches.len() {
+            let next_len = batches[chunk_end].len();
+            if chunk_end > chunk_start && count + next_len > cap {
+                break;
+            }
+            count += next_len;
+            chunk_end += 1;
+        }
+        let flat: Vec<String> = batches[chunk_start..chunk_end]
+            .iter()
+            .flat_map(|addrs| addrs.iter().cloned())
+            .collect();
+        if !flat.is_empty() && check_group(flat).await? {
+            let mut left = chunk_start;
+            let mut right = chunk_end;
+            while left + 1 < right {
+                let mid = left + (right - left) / 2;
+                let left_flat: Vec<String> = batches[left..mid]
+                    .iter()
+                    .flat_map(|addrs| addrs.iter().cloned())
+                    .collect();
+                if !left_flat.is_empty() && check_group(left_flat).await? {
+                    right = mid;
+                } else {
+                    left = mid;
+                }
+            }
+            return Ok(Some(left as u32));
+        }
+        chunk_start = chunk_end;
+    }
+    Ok(None)
+}
+
+/// Determine the exact active flag for every account in `account_batches`
+/// (whose combined address count fits in one `restore_batch` group) via
+/// recursive binary splitting. Empty batches finish in 1 call; empty sub-ranges
+/// are pruned in 1 call. Any error fails closed immediately.
+#[cfg(any(target_arch = "wasm32", test))]
+async fn find_active_accounts_in_batch<G, GFut>(
+    account_batches: &[Vec<String>],
+    mut check_group: G,
+) -> Result<Vec<bool>, AccountDiscoveryProbeError>
+where
+    G: FnMut(Vec<String>) -> GFut,
+    GFut: Future<Output = Result<bool, AccountDiscoveryProbeError>>,
+{
+    let mut active = vec![false; account_batches.len()];
+    if account_batches.is_empty() {
+        return Ok(active);
+    }
+    let mut stack = vec![(0usize, account_batches.len())];
+    while let Some((lo, hi)) = stack.pop() {
+        let flat: Vec<String> = account_batches[lo..hi]
+            .iter()
+            .flat_map(|addrs| addrs.iter().cloned())
+            .collect();
+        if flat.is_empty() {
+            continue;
+        }
+        if !check_group(flat).await? {
+            continue;
+        }
+        if hi - lo == 1 {
+            active[lo] = true;
+        } else {
+            let mid = lo + (hi - lo) / 2;
+            stack.push((mid, hi));
+            stack.push((lo, mid));
+        }
+    }
+    Ok(active)
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 fn combine_strict_role_probe_results(
     vault_res: Result<bool, AccountDiscoveryProbeError>,
@@ -3061,6 +3180,69 @@ impl ZincWasmWallet {
                 }
                 Ok(())
             };
+            let use_restore_batch =
+                zinc_core::restore_batch::restore_batch_lookup_supported(&esplora_url);
+            let scan_depth = if derivation_mode == DerivationMode::Index {
+                1
+            } else {
+                address_scan_depth
+            };
+            let addrs_per_account = scan_depth as usize
+                * if matches!(branch, ImportDiscoveryBranch::Both)
+                    && scheme == AddressScheme::Dual
+                {
+                    2
+                } else {
+                    1
+                };
+            let batch_group_check = |group: Vec<String>| {
+                let client = client.clone();
+                let esplora_url = esplora_url.clone();
+                let inner = inner.clone();
+                async move {
+                    let current = inner
+                        .try_borrow()
+                        .ok()
+                        .is_some_and(|wallet| wallet.account_generation() == generation);
+                    if !current {
+                        return Err(AccountDiscoveryProbeError::RetiredScope);
+                    }
+                    let remaining_ms = deadline_ms - js_sys::Date::now();
+                    if remaining_ms <= 0.0 {
+                        return Err(AccountDiscoveryProbeError::Deadline);
+                    }
+                    let timeout = zinc_core::restore_batch::RESTORE_BATCH_REQUEST_TIMEOUT
+                        .min(web_time::Duration::from_millis(remaining_ms.ceil() as u64));
+                    let active = zinc_core::restore_batch::restore_group_has_activity(
+                        &client,
+                        &esplora_url,
+                        &group,
+                        zinc_core::restore_batch::RestoreActivityScope::ConfirmedAndUnconfirmed,
+                        timeout,
+                    )
+                    .await
+                    .map_err(|failure| {
+                        if matches!(
+                            failure.category,
+                            zinc_core::BackendFailureCategoryV1::Timeout
+                        ) && js_sys::Date::now() >= deadline_ms
+                        {
+                            AccountDiscoveryProbeError::Deadline
+                        } else {
+                            AccountDiscoveryProbeError::BackendFailure(failure)
+                        }
+                    })?;
+                    let current_after = inner
+                        .try_borrow()
+                        .ok()
+                        .is_some_and(|wallet| wallet.account_generation() == generation);
+                    if !current_after {
+                        return Err(AccountDiscoveryProbeError::RetiredScope);
+                    }
+                    Ok(active)
+                }
+            };
+
             while account_index < MAX_IMPORT_ACCOUNTS {
                 if inner
                     .try_borrow()
@@ -3084,6 +3266,180 @@ impl ZincWasmWallet {
                 if current_gap >= account_gap_limit {
                     stop_reason = ImportPathDiscoveryStopReasonV1::GapLimit;
                     break;
+                }
+
+                if use_restore_batch
+                    && addrs_per_account
+                        <= zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES
+                {
+                    let batch_len = plan_restore_account_batch_len(
+                        account_index,
+                        MAX_IMPORT_ACCOUNTS,
+                        current_gap,
+                        account_gap_limit,
+                        addrs_per_account,
+                        zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES,
+                    );
+                    let mut batch_identities = Vec::with_capacity(batch_len as usize);
+                    let mut batch_per_index_addrs: Vec<Vec<Vec<String>>> =
+                        Vec::with_capacity(batch_len as usize);
+                    let mut batch_flat_addrs: Vec<Vec<String>> =
+                        Vec::with_capacity(batch_len as usize);
+                    for offset in 0..batch_len {
+                        let idx = account_index + offset;
+                        let zwallet = WalletBuilder::from_seed(network, seed.clone())
+                            .with_scheme(scheme)
+                            .with_derivation_mode(derivation_mode)
+                            .with_payment_address_type(payment_address_type)
+                            .with_account_index(idx)
+                            .build()
+                            .map_err(|e| JsValue::from_str(&e))?;
+                        let ordinals_address = zwallet.peek_taproot_address(0).to_string();
+                        let payment_address = zwallet
+                            .peek_payment_address(0)
+                            .map(|address| address.to_string())
+                            .unwrap_or_else(|| ordinals_address.clone());
+                        batch_identities.push((idx, payment_address, ordinals_address));
+                        let mut per_index = Vec::with_capacity(scan_depth as usize);
+                        let mut flat = Vec::with_capacity(addrs_per_account);
+                        for address_index in 0..scan_depth {
+                            let mut pair = Vec::new();
+                            if matches!(
+                                branch,
+                                ImportDiscoveryBranch::Taproot | ImportDiscoveryBranch::Both
+                            ) {
+                                let addr = zwallet.peek_taproot_address(address_index).to_string();
+                                flat.push(addr.clone());
+                                pair.push(addr);
+                            }
+                            if matches!(
+                                branch,
+                                ImportDiscoveryBranch::Payment | ImportDiscoveryBranch::Both
+                            ) && scheme == AddressScheme::Dual
+                            {
+                                if let Some(address) = zwallet.peek_payment_address(address_index) {
+                                    let addr = address.to_string();
+                                    flat.push(addr.clone());
+                                    pair.push(addr);
+                                }
+                            }
+                            per_index.push(pair);
+                        }
+                        batch_per_index_addrs.push(per_index);
+                        batch_flat_addrs.push(flat);
+                    }
+
+                    let batch_active = match find_active_accounts_in_batch(
+                        &batch_flat_addrs,
+                        &batch_group_check,
+                    )
+                    .await
+                    {
+                        Ok(flags) => flags,
+                        Err(AccountDiscoveryProbeError::Deadline) => {
+                            zinc_log_warn!(
+                                target: LOG_TARGET_WASM,
+                                "discover_import_path stopped at deadline (account_index={})",
+                                account_index
+                            );
+                            stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
+                            break;
+                        }
+                        #[cfg(all(test, not(target_arch = "wasm32")))]
+                        Err(AccountDiscoveryProbeError::Backend) => {
+                            return Err(JsValue::from_str(
+                                "Import discovery backend request failed",
+                            ));
+                        }
+                        Err(AccountDiscoveryProbeError::RetiredScope) => {
+                            return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                        }
+                        Err(AccountDiscoveryProbeError::BackendFailure(failure)) => {
+                            return Err(backend_failure_to_js(&failure));
+                        }
+                    };
+
+                    let mut hit_deadline = false;
+                    for (((idx, payment_address, ordinals_address), is_active), (per_index, flat)) in
+                        batch_identities
+                            .into_iter()
+                            .zip(batch_active)
+                            .zip(batch_per_index_addrs.into_iter().zip(batch_flat_addrs))
+                    {
+                        publish(serde_json::json!({
+                            "version": 1, "kind": "identity", "index": idx,
+                            "paymentAddress": payment_address, "ordinalsAddress": ordinals_address,
+                        }))?;
+                        let first_active_address_index = if !is_active {
+                            if let Some(memo) = &memo {
+                                let now = web_time::Instant::now();
+                                for addr in flat {
+                                    memo.borrow_mut()
+                                        .record(&context, &esplora_url, addr, false, now)
+                                        .map_err(|_| JsValue::from_str(SYNC_STALE_ERROR))?;
+                                }
+                            }
+                            None
+                        } else if scan_depth <= 1 {
+                            Some(0)
+                        } else {
+                            match find_first_active_index_batched(
+                                &per_index,
+                                zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES,
+                                &batch_group_check,
+                            )
+                            .await
+                            {
+                                Ok(found_idx) => found_idx,
+                                Err(AccountDiscoveryProbeError::Deadline) => {
+                                    zinc_log_warn!(
+                                        target: LOG_TARGET_WASM,
+                                        "discover_import_path stopped at deadline (account_index={})",
+                                        idx
+                                    );
+                                    stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
+                                    hit_deadline = true;
+                                    break;
+                                }
+                                #[cfg(all(test, not(target_arch = "wasm32")))]
+                                Err(AccountDiscoveryProbeError::Backend) => {
+                                    return Err(JsValue::from_str(
+                                        "Import discovery backend request failed",
+                                    ));
+                                }
+                                Err(AccountDiscoveryProbeError::RetiredScope) => {
+                                    return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                                }
+                                Err(AccountDiscoveryProbeError::BackendFailure(failure)) => {
+                                    return Err(backend_failure_to_js(&failure));
+                                }
+                            }
+                        };
+
+                        if let Some(first_active_address_index) = first_active_address_index {
+                            active_accounts.push(ImportPathAccountHit {
+                                index: idx,
+                                first_active_address_index,
+                            });
+                            current_gap = 0;
+                        } else {
+                            current_gap += 1;
+                        }
+                        publish(serde_json::json!({
+                            "version": 1, "kind": "coverage", "scannedThrough": idx,
+                            "trailingInactive": current_gap, "requiredGap": account_gap_limit,
+                            "complete": current_gap >= account_gap_limit,
+                            "firstActiveAddressIndex": first_active_address_index,
+                        }))?;
+                        scanned_accounts = scanned_accounts.saturating_add(1);
+                        account_index = idx
+                            .checked_add(1)
+                            .ok_or_else(|| JsValue::from_str("Import discovery index overflow"))?;
+                    }
+                    if hit_deadline {
+                        break;
+                    }
+                    continue;
                 }
 
                 let mut builder = WalletBuilder::from_seed(network, seed.clone());
@@ -3149,11 +3505,6 @@ impl ZincWasmWallet {
                     }
                 };
 
-                let scan_depth = if derivation_mode == DerivationMode::Index {
-                    1
-                } else {
-                    address_scan_depth
-                };
                 let first_active_address_index =
                     first_active_receive_index_from_scan_strict(scan_depth, |address_index| {
                         let mut addresses = Vec::new();
@@ -3299,30 +3650,69 @@ impl ZincWasmWallet {
 
         Ok(wasm_bindgen_futures::future_to_promise(async move {
             let client = reqwest::Client::new();
-            let found = first_active_receive_index_from_scan_strict(scan_depth, |index| {
-                let addresses = batches[index as usize].clone();
-                let client = client.clone();
-                let esplora_url = esplora_url.clone();
-                async move {
-                    let results =
-                        futures_util::future::join_all(addresses.into_iter().map(|address| {
-                            let client = client.clone();
-                            let url = format!("{esplora_url}/address/{address}");
-                            async move {
-                                probe_esplora_address_activity(&client, url, deadline_ms).await
+            let found = if zinc_core::restore_batch::restore_batch_lookup_supported(&esplora_url) {
+                find_first_active_index_batched(
+                    &batches,
+                    zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES,
+                    |group| {
+                        let client = client.clone();
+                        let esplora_url = esplora_url.clone();
+                        async move {
+                            let remaining_ms = deadline_ms - js_sys::Date::now();
+                            if remaining_ms <= 0.0 {
+                                return Err(AccountDiscoveryProbeError::Deadline);
                             }
-                        }))
-                        .await;
-                    let mut found = false;
-                    for res in results {
-                        if res? {
-                            found = true;
+                            let timeout = zinc_core::restore_batch::RESTORE_BATCH_REQUEST_TIMEOUT
+                                .min(web_time::Duration::from_millis(remaining_ms.ceil() as u64));
+                            zinc_core::restore_batch::restore_group_has_activity(
+                                &client,
+                                &esplora_url,
+                                &group,
+                                zinc_core::restore_batch::RestoreActivityScope::ConfirmedAndUnconfirmed,
+                                timeout,
+                            )
+                            .await
+                            .map_err(|failure| {
+                                if matches!(
+                                    failure.category,
+                                    zinc_core::BackendFailureCategoryV1::Timeout
+                                ) && js_sys::Date::now() >= deadline_ms
+                                {
+                                    AccountDiscoveryProbeError::Deadline
+                                } else {
+                                    AccountDiscoveryProbeError::BackendFailure(failure)
+                                }
+                            })
                         }
+                    },
+                )
+                .await
+            } else {
+                first_active_receive_index_from_scan_strict(scan_depth, |index| {
+                    let addresses = batches[index as usize].clone();
+                    let client = client.clone();
+                    let esplora_url = esplora_url.clone();
+                    async move {
+                        let results =
+                            futures_util::future::join_all(addresses.into_iter().map(|address| {
+                                let client = client.clone();
+                                let url = format!("{esplora_url}/address/{address}");
+                                async move {
+                                    probe_esplora_address_activity(&client, url, deadline_ms).await
+                                }
+                            }))
+                            .await;
+                        let mut found = false;
+                        for res in results {
+                            if res? {
+                                found = true;
+                            }
+                        }
+                        Ok(found)
                     }
-                    Ok(found)
-                }
-            })
-            .await;
+                })
+                .await
+            };
             let first_active_change_index = match found {
                 Ok(index) => index,
                 Err(AccountDiscoveryProbeError::Deadline) => {
@@ -3420,78 +3810,144 @@ impl ZincWasmWallet {
                 }
                 Ok(())
             };
+            let addrs_per_account = scan_depth as usize
+                * if matches!(branch, ImportDiscoveryBranch::Both)
+                    && wallet_scheme == AddressScheme::Dual
+                {
+                    2
+                } else {
+                    1
+                };
             while account_index < MAX_ACCOUNTS {
                 if current_gap >= account_gap_limit {
                     stop_reason = ImportPathDiscoveryStopReasonV1::GapLimit;
                     break;
                 }
-                let remaining_ms = deadline_ms - js_sys::Date::now();
-                if remaining_ms <= 0.0 {
+                if deadline_ms - js_sys::Date::now() <= 0.0 {
                     stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
                     break;
                 }
-                let wallet = WalletBuilder::from_seed(network, seed.clone())
-                    .with_scheme(wallet_scheme)
-                    .with_derivation_mode(derivation_mode)
-                    .with_payment_address_type(payment_address_type)
-                    .with_account_index(account_index)
-                    .build()
-                    .map_err(|e| JsValue::from_str(&e))?;
-                let ordinals_address = wallet.peek_taproot_address(0).to_string();
-                let payment_address = wallet
-                    .peek_payment_address(0)
-                    .map(|address| address.to_string())
-                    .unwrap_or_else(|| ordinals_address.clone());
-                publish(serde_json::json!({
-                    "version": 1, "kind": "identity", "index": account_index,
-                    "paymentAddress": payment_address, "ordinalsAddress": ordinals_address,
-                }))?;
-                let mut addresses = Vec::new();
-                for address_index in 0..scan_depth {
-                    if matches!(
-                        branch,
-                        ImportDiscoveryBranch::Taproot | ImportDiscoveryBranch::Both
-                    ) {
-                        addresses.push(wallet.peek_taproot_address(address_index).to_string());
-                    }
-                    if matches!(
-                        branch,
-                        ImportDiscoveryBranch::Payment | ImportDiscoveryBranch::Both
-                    ) && wallet_scheme == AddressScheme::Dual
-                    {
-                        if let Some(address) = wallet.peek_payment_address(address_index) {
-                            addresses.push(address.to_string());
+                let batch_len = plan_restore_account_batch_len(
+                    account_index,
+                    MAX_ACCOUNTS,
+                    current_gap,
+                    account_gap_limit,
+                    addrs_per_account,
+                    zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES,
+                );
+                let mut batch_identities = Vec::with_capacity(batch_len as usize);
+                let mut batch_addresses = Vec::with_capacity(batch_len as usize);
+                for offset in 0..batch_len {
+                    let idx = account_index + offset;
+                    let wallet = WalletBuilder::from_seed(network, seed.clone())
+                        .with_scheme(wallet_scheme)
+                        .with_derivation_mode(derivation_mode)
+                        .with_payment_address_type(payment_address_type)
+                        .with_account_index(idx)
+                        .build()
+                        .map_err(|e| JsValue::from_str(&e))?;
+                    let ordinals_address = wallet.peek_taproot_address(0).to_string();
+                    let payment_address = wallet
+                        .peek_payment_address(0)
+                        .map(|address| address.to_string())
+                        .unwrap_or_else(|| ordinals_address.clone());
+                    batch_identities.push((idx, payment_address, ordinals_address));
+                    let mut addresses = Vec::with_capacity(addrs_per_account);
+                    for address_index in 0..scan_depth {
+                        if matches!(
+                            branch,
+                            ImportDiscoveryBranch::Taproot | ImportDiscoveryBranch::Both
+                        ) {
+                            addresses.push(wallet.peek_taproot_address(address_index).to_string());
+                        }
+                        if matches!(
+                            branch,
+                            ImportDiscoveryBranch::Payment | ImportDiscoveryBranch::Both
+                        ) && wallet_scheme == AddressScheme::Dual
+                        {
+                            if let Some(address) = wallet.peek_payment_address(address_index) {
+                                addresses.push(address.to_string());
+                            }
                         }
                     }
+                    batch_addresses.push(addresses);
                 }
-                let timeout = zinc_core::restore_batch::RESTORE_BATCH_REQUEST_TIMEOUT
-                    .min(web_time::Duration::from_millis(remaining_ms.ceil() as u64));
-                let active = zinc_core::restore_batch::restore_group_has_activity(
-                    &client,
-                    &esplora_url,
-                    &addresses,
-                    scope,
-                    timeout,
-                )
+
+                let batch_active = match find_active_accounts_in_batch(&batch_addresses, |group| {
+                    let client = client.clone();
+                    let esplora_url = esplora_url.clone();
+                    async move {
+                        let remaining_ms = deadline_ms - js_sys::Date::now();
+                        if remaining_ms <= 0.0 {
+                            return Err(AccountDiscoveryProbeError::Deadline);
+                        }
+                        let timeout = zinc_core::restore_batch::RESTORE_BATCH_REQUEST_TIMEOUT
+                            .min(web_time::Duration::from_millis(remaining_ms.ceil() as u64));
+                        zinc_core::restore_batch::restore_group_has_activity(
+                            &client,
+                            &esplora_url,
+                            &group,
+                            scope,
+                            timeout,
+                        )
+                        .await
+                        .map_err(|failure| {
+                            if matches!(
+                                failure.category,
+                                zinc_core::BackendFailureCategoryV1::Timeout
+                            ) && js_sys::Date::now() >= deadline_ms
+                            {
+                                AccountDiscoveryProbeError::Deadline
+                            } else {
+                                AccountDiscoveryProbeError::BackendFailure(failure)
+                            }
+                        })
+                    }
+                })
                 .await
-                .map_err(|failure| backend_failure_to_js(&failure))?;
-                if active {
-                    // A group answer does not identify the address, and the
-                    // search only needs to know that the account was used.
-                    active_accounts.push(ImportPathAccountHit {
-                        index: account_index,
-                        first_active_address_index: 0,
-                    });
-                    current_gap = 0;
-                } else {
-                    current_gap += 1;
+                {
+                    Ok(flags) => flags,
+                    Err(AccountDiscoveryProbeError::Deadline) => {
+                        stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
+                        break;
+                    }
+                    Err(AccountDiscoveryProbeError::RetiredScope) => {
+                        return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                    }
+                    Err(AccountDiscoveryProbeError::BackendFailure(failure)) => {
+                        return Err(backend_failure_to_js(&failure));
+                    }
+                    #[cfg(all(test, not(target_arch = "wasm32")))]
+                    Err(AccountDiscoveryProbeError::Backend) => {
+                        return Err(JsValue::from_str("Restore discovery backend request failed"));
+                    }
+                };
+
+                for ((idx, payment_address, ordinals_address), active) in
+                    batch_identities.into_iter().zip(batch_active)
+                {
+                    publish(serde_json::json!({
+                        "version": 1, "kind": "identity", "index": idx,
+                        "paymentAddress": payment_address, "ordinalsAddress": ordinals_address,
+                    }))?;
+                    if active {
+                        // A group answer does not identify the address, and the
+                        // search only needs to know that the account was used.
+                        active_accounts.push(ImportPathAccountHit {
+                            index: idx,
+                            first_active_address_index: 0,
+                        });
+                        current_gap = 0;
+                    } else {
+                        current_gap += 1;
+                    }
+                    publish(serde_json::json!({
+                        "version": 1, "kind": "coverage", "scannedThrough": idx,
+                        "trailingInactive": current_gap, "requiredGap": account_gap_limit,
+                        "complete": current_gap >= account_gap_limit,
+                    }))?;
+                    account_index = idx + 1;
                 }
-                publish(serde_json::json!({
-                    "version": 1, "kind": "coverage", "scannedThrough": account_index,
-                    "trailingInactive": current_gap, "requiredGap": account_gap_limit,
-                    "complete": current_gap >= account_gap_limit,
-                }))?;
-                account_index += 1;
             }
             if current_gap >= account_gap_limit {
                 stop_reason = ImportPathDiscoveryStopReasonV1::GapLimit;

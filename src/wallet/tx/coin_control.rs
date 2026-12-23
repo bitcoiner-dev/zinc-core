@@ -43,29 +43,29 @@ impl ZincWallet {
         // Dust floor: 546 sats clears every standard output type and matches our postage target.
         let dust = target_postage.max(546);
 
-        // Resolve each selected UTXO together with the offset of its (single) inscription.
+        // Resolve each selected UTXO together with the offset of its (single) inscription
+        // in O(T + U + I + K) via single-pass lookup tables.
+        let owned_txouts = self.owned_txouts_map();
+        let inscription_offsets = self.inscription_offsets_by_outpoint();
         struct SalvageInput {
             op: bitcoin::OutPoint,
             txo: TxOut,
             offset: u64,
         }
-        let mut metas: Vec<SalvageInput> = Vec::new();
+        let mut metas: Vec<SalvageInput> = Vec::with_capacity(outpoints.len());
         for op in outpoints {
             if self.rare_sat_outpoints.contains_key(op) {
                 return Err(ZincError::WalletError(
                     "Rare sats are protected and cannot be used by salvage".to_string(),
                 ));
             }
-            let txo = self
-                .resolve_owned_txout(op)
+            let txo = owned_txouts
+                .get(op)
+                .cloned()
                 .ok_or_else(|| ZincError::WalletError(format!("UTXO not found in wallet: {op}")))?;
-            let mut offsets: Vec<u64> = self
-                .inscriptions
-                .iter()
-                .filter(|ins| ins.satpoint.outpoint == *op)
-                .map(|ins| ins.satpoint.offset)
-                .collect();
-            offsets.sort_unstable();
+            let offsets = inscription_offsets
+                .get(op)
+                .map_or(&[][..], Vec::as_slice);
             // Multiple inscriptions in one UTXO can't each be padded without modelling every sat
             // boundary; refuse here (the user can salvage it alone) rather than risk moving one.
             if offsets.len() > 1 {
@@ -244,15 +244,17 @@ impl ZincWallet {
             ));
         }
 
-        let mut resolved: Vec<(bitcoin::OutPoint, TxOut)> = Vec::new();
+        let owned_txouts = self.owned_txouts_map();
+        let mut resolved: Vec<(bitcoin::OutPoint, TxOut)> = Vec::with_capacity(outpoints.len());
         for op in outpoints {
             if self.inscribed_utxos.contains(op) {
                 return Err(ZincError::WalletError(format!(
                     "Refusing to consolidate a protected (inscription/rune) UTXO: {op}"
                 )));
             }
-            let txo = self
-                .resolve_owned_txout(op)
+            let txo = owned_txouts
+                .get(op)
+                .cloned()
                 .ok_or_else(|| ZincError::WalletError(format!("UTXO not found in wallet: {op}")))?;
             resolved.push((*op, txo));
         }
@@ -383,7 +385,10 @@ impl ZincWallet {
             ));
         }
 
-        // Resolve every input together with the offset of its inscription (clean inputs carry none).
+        // Resolve every input together with the offset of its inscription (clean inputs carry none)
+        // in O(T + U + I + K) via single-pass lookup tables.
+        let owned_txouts = self.owned_txouts_map();
+        let inscription_offsets = self.inscription_offsets_by_outpoint();
         let dust = target_postage.max(546);
         struct SendInput {
             op: bitcoin::OutPoint,
@@ -398,17 +403,14 @@ impl ZincWallet {
                     "Rare sats are protected and cannot be used by send-with-salvage".to_string(),
                 ));
             }
-            let txo = self
-                .resolve_owned_txout(op)
+            let txo = owned_txouts
+                .get(op)
+                .cloned()
                 .ok_or_else(|| ZincError::WalletError(format!("UTXO not found in wallet: {op}")))?;
             if self.inscribed_utxos.contains(op) {
-                let mut offsets: Vec<u64> = self
-                    .inscriptions
-                    .iter()
-                    .filter(|ins| ins.satpoint.outpoint == *op)
-                    .map(|ins| ins.satpoint.offset)
-                    .collect();
-                offsets.sort_unstable();
+                let offsets = inscription_offsets
+                    .get(op)
+                    .map_or(&[][..], Vec::as_slice);
                 if offsets.len() > 1 {
                     return Err(ZincError::WalletError(format!(
                         "UTXO {op} holds multiple inscriptions; salvage it on its own first"

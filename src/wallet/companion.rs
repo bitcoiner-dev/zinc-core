@@ -615,14 +615,19 @@ impl ZincWallet {
         let mut seen_ids = std::collections::HashSet::new();
         let mut inscriptions = Vec::with_capacity(inscription_ids.len());
         let mut selected_outpoints = std::collections::HashSet::new();
+        let owned_txouts = self.owned_txouts_map();
+        let inscriptions_by_id: std::collections::HashMap<&str, &crate::ordinals::types::Inscription> =
+            self.inscriptions
+                .iter()
+                .map(|ins| (ins.id.as_str(), ins))
+                .collect();
         for inscription_id in inscription_ids {
             if !seen_ids.insert(inscription_id.as_str()) {
                 return Err("Inscription transfer IDs must be unique".to_string());
             }
-            let inscription = self
-                .inscriptions
-                .iter()
-                .find(|candidate| candidate.id == *inscription_id)
+            let inscription = inscriptions_by_id
+                .get(inscription_id.as_str())
+                .copied()
                 .ok_or_else(|| {
                     format!("Inscription is not in the verified wallet state: {inscription_id}")
                 })?;
@@ -632,7 +637,7 @@ impl ZincWallet {
                     "Inscription outpoint is not protected by the verified wallet state: {outpoint}"
                 ));
             }
-            let txout = self.resolve_owned_txout(&outpoint).ok_or_else(|| {
+            let txout = owned_txouts.get(&outpoint).cloned().ok_or_else(|| {
                 format!("Inscription output is no longer unspent by this wallet: {outpoint}")
             })?;
             if inscription

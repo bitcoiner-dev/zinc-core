@@ -15,9 +15,9 @@ mod tests {
     use bdk_wallet::chain::{BlockId, ConfirmationBlockTime, TxGraph};
     use bdk_wallet::KeychainKind;
 
-    fn dummy_tx(value: u64, script_pubkey: ScriptBuf, uid: u8) -> Transaction {
+    fn dummy_tx(value: u64, script_pubkey: ScriptBuf, uid: u32) -> Transaction {
         let mut hash_bytes = [0u8; 32];
-        hash_bytes[31] = uid;
+        hash_bytes[28..32].copy_from_slice(&uid.to_be_bytes());
         let txid = Txid::from_byte_array(hash_bytes);
         let input = bdk_wallet::bitcoin::TxIn {
             previous_output: OutPoint::new(txid, 0),
@@ -53,7 +53,7 @@ mod tests {
         let hash = BlockHash::all_zeros();
         let mut ops = Vec::new();
         for (i, &v) in values.iter().enumerate() {
-            let tx = dummy_tx(v, spk.clone(), u8::try_from(i).unwrap() + 1);
+            let tx = dummy_tx(v, spk.clone(), u32::try_from(i).unwrap() + 1);
             let _ = graph.insert_tx(tx.clone());
             let _ = graph.insert_anchor(
                 tx.compute_txid(),
@@ -330,5 +330,55 @@ mod tests {
         let psbt = bdk_wallet::bitcoin::Psbt::deserialize(&raw).expect("valid psbt");
         assert_eq!(psbt.unsigned_tx.output.len(), 1);
         assert_eq!(psbt.inputs.len(), 2);
+    }
+
+    #[test]
+    fn coin_control_builders_scale_linearly_on_500_utxos() {
+        let values = vec![100_000u64; 500];
+        let (mut w, addr, ops) = funded_wallet(&values);
+        w.ordinals_verified = true;
+
+        let started = std::time::Instant::now();
+        let psbt = w
+            .plan_consolidate_tx(&ops, fee1(), &addr)
+            .expect("consolidate 500 UTXOs");
+        let consolidate_elapsed = started.elapsed();
+        assert_eq!(psbt.inputs.len(), 500);
+        assert_eq!(psbt.unsigned_tx.output.len(), 1);
+        assert!(
+            consolidate_elapsed < std::time::Duration::from_secs(2),
+            "500-UTXO consolidation took {consolidate_elapsed:?}"
+        );
+
+        // Salvage 500 inscribed UTXOs (single-pass outpoint + inscription lookup).
+        for (idx, op) in ops.iter().enumerate() {
+            w.inscribed_utxos.insert(*op);
+            w.inscriptions.push(crate::ordinals::types::Inscription {
+                id: format!("{:064x}i0", idx + 1),
+                number: i64::try_from(idx).unwrap(),
+                satpoint: crate::ordinals::types::Satpoint {
+                    outpoint: *op,
+                    offset: 0,
+                },
+                content_type: Some("text/plain".to_string()),
+                value: Some(100_000),
+                content_length: Some(4),
+                timestamp: None,
+            });
+        }
+        let salvage_started = std::time::Instant::now();
+        let salvage_psbt = w
+            .plan_salvage_tx(&ops, fee1(), 546, &addr, &addr)
+            .expect("salvage 500 inscribed UTXOs");
+        let salvage_elapsed = salvage_started.elapsed();
+        eprintln!(
+            "[perf] 500-UTXO consolidate={consolidate_elapsed:?}, salvage={salvage_elapsed:?}"
+        );
+        assert_eq!(salvage_psbt.inputs.len(), 500);
+        assert_eq!(salvage_psbt.unsigned_tx.output.len(), 1000);
+        assert!(
+            salvage_elapsed < std::time::Duration::from_secs(2),
+            "500-UTXO salvage took {salvage_elapsed:?}"
+        );
     }
 }

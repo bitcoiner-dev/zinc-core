@@ -178,4 +178,112 @@ mod tests {
             Ok(false),
         );
     }
+
+    #[test]
+    fn batched_first_active_index_scan_resolves_200_empty_dual_change_addresses_in_two_calls() {
+        let batches: Vec<Vec<String>> = (0..200)
+            .map(|i| vec![format!("tr-{i}"), format!("pay-{i}")])
+            .collect();
+        let mut calls = 0usize;
+        let result = run_async(crate::find_first_active_index_batched(
+            &batches,
+            300,
+            |group| {
+                assert!(group.len() <= 300);
+                calls += 1;
+                async move { Ok(false) }
+            },
+        ));
+        assert_eq!(result, Ok(None));
+        assert_eq!(
+            calls, 2,
+            "400 empty change addresses must resolve in 2 batched POSTs instead of 400 GETs"
+        );
+    }
+
+    #[test]
+    fn batched_first_active_index_scan_bisects_exact_lowest_active_index_and_fails_closed() {
+        let batches: Vec<Vec<String>> = (0..200)
+            .map(|i| vec![format!("tr-{i}"), format!("pay-{i}")])
+            .collect();
+        let mut calls = 0usize;
+        let result = run_async(crate::find_first_active_index_batched(
+            &batches,
+            300,
+            |group| {
+                calls += 1;
+                let active = group.iter().any(|a| a == "pay-173" || a == "tr-190");
+                async move { Ok(active) }
+            },
+        ));
+        assert_eq!(result, Ok(Some(173)));
+        assert!(
+            calls <= 10,
+            "bisecting index 173 across 200 indices should take <=10 calls, got {calls}"
+        );
+
+        let err = run_async(crate::find_first_active_index_batched(
+            &batches,
+            300,
+            |_group| async move { Err(crate::AccountDiscoveryProbeError::Backend) },
+        ));
+        assert_eq!(err, Err(crate::AccountDiscoveryProbeError::Backend));
+    }
+
+    #[test]
+    fn multi_account_batch_packing_cuts_index_and_account_restore_scans_without_crossing_gap() {
+        // Index mode (2 addrs/account), Account 0 active + 20-account gap -> 2 calls total!
+        assert_eq!(
+            crate::plan_restore_account_batch_len(0, 100, 0, 20, 2, 300),
+            1
+        );
+        assert_eq!(
+            crate::plan_restore_account_batch_len(1, 100, 0, 20, 2, 300),
+            20
+        );
+        // Account mode Dual (40 addrs/account), gap 20 -> 7 + 7 + 6 = 3 calls instead of 20!
+        assert_eq!(
+            crate::plan_restore_account_batch_len(1, 100, 0, 20, 40, 300),
+            7
+        );
+        assert_eq!(
+            crate::plan_restore_account_batch_len(8, 100, 7, 20, 40, 300),
+            7
+        );
+        assert_eq!(
+            crate::plan_restore_account_batch_len(15, 100, 14, 20, 40, 300),
+            6
+        );
+        // Never probes past remaining gap!
+        assert_eq!(
+            crate::plan_restore_account_batch_len(5, 100, 19, 20, 2, 300),
+            1
+        );
+
+        // Verify find_active_accounts_in_batch resolves 20 empty accounts in 1 call
+        // and splits accurately when multiple accounts are active.
+        let empty_20: Vec<Vec<String>> = (1..=20)
+            .map(|acct| vec![format!("a{acct}-tr"), format!("a{acct}-pay")])
+            .collect();
+        let mut calls = 0usize;
+        let flags = run_async(crate::find_active_accounts_in_batch(&empty_20, |group| {
+            assert_eq!(group.len(), 40);
+            calls += 1;
+            async move { Ok(false) }
+        }))
+        .unwrap();
+        assert_eq!(flags, vec![false; 20]);
+        assert_eq!(calls, 1);
+
+        let mut split_calls = 0usize;
+        let flags = run_async(crate::find_active_accounts_in_batch(&empty_20, |group| {
+            split_calls += 1;
+            let hit = group.iter().any(|a| a == "a3-pay" || a == "a18-tr");
+            async move { Ok(hit) }
+        }))
+        .unwrap();
+        let expected: Vec<bool> = (1..=20).map(|a| a == 3 || a == 18).collect();
+        assert_eq!(flags, expected);
+        assert!(split_calls < 20, "binary split should beat linear scan");
+    }
 }
