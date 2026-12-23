@@ -616,11 +616,14 @@ impl ZincWallet {
         let mut inscriptions = Vec::with_capacity(inscription_ids.len());
         let mut selected_outpoints = std::collections::HashSet::new();
         let owned_txouts = self.owned_txouts_map();
-        let inscriptions_by_id: std::collections::HashMap<&str, &crate::ordinals::types::Inscription> =
-            self.inscriptions
-                .iter()
-                .map(|ins| (ins.id.as_str(), ins))
-                .collect();
+        let inscriptions_by_id: std::collections::HashMap<
+            &str,
+            &crate::ordinals::types::Inscription,
+        > = self
+            .inscriptions
+            .iter()
+            .map(|ins| (ins.id.as_str(), ins))
+            .collect();
         for inscription_id in inscription_ids {
             if !seen_ids.insert(inscription_id.as_str()) {
                 return Err("Inscription transfer IDs must be unique".to_string());

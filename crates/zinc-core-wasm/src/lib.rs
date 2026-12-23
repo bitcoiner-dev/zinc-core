@@ -3188,8 +3188,7 @@ impl ZincWasmWallet {
                 address_scan_depth
             };
             let addrs_per_account = scan_depth as usize
-                * if matches!(branch, ImportDiscoveryBranch::Both)
-                    && scheme == AddressScheme::Dual
+                * if matches!(branch, ImportDiscoveryBranch::Both) && scheme == AddressScheme::Dual
                 {
                     2
                 } else {
@@ -3269,8 +3268,7 @@ impl ZincWasmWallet {
                 }
 
                 if use_restore_batch
-                    && addrs_per_account
-                        <= zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES
+                    && addrs_per_account <= zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES
                 {
                     let batch_len = plan_restore_account_batch_len(
                         account_index,
@@ -3329,42 +3327,42 @@ impl ZincWasmWallet {
                         batch_flat_addrs.push(flat);
                     }
 
-                    let batch_active = match find_active_accounts_in_batch(
-                        &batch_flat_addrs,
-                        &batch_group_check,
-                    )
-                    .await
-                    {
-                        Ok(flags) => flags,
-                        Err(AccountDiscoveryProbeError::Deadline) => {
-                            zinc_log_warn!(
-                                target: LOG_TARGET_WASM,
-                                "discover_import_path stopped at deadline (account_index={})",
-                                account_index
-                            );
-                            stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
-                            break;
-                        }
-                        #[cfg(all(test, not(target_arch = "wasm32")))]
-                        Err(AccountDiscoveryProbeError::Backend) => {
-                            return Err(JsValue::from_str(
-                                "Import discovery backend request failed",
-                            ));
-                        }
-                        Err(AccountDiscoveryProbeError::RetiredScope) => {
-                            return Err(JsValue::from_str(SYNC_STALE_ERROR));
-                        }
-                        Err(AccountDiscoveryProbeError::BackendFailure(failure)) => {
-                            return Err(backend_failure_to_js(&failure));
-                        }
-                    };
+                    let batch_active =
+                        match find_active_accounts_in_batch(&batch_flat_addrs, &batch_group_check)
+                            .await
+                        {
+                            Ok(flags) => flags,
+                            Err(AccountDiscoveryProbeError::Deadline) => {
+                                zinc_log_warn!(
+                                    target: LOG_TARGET_WASM,
+                                    "discover_import_path stopped at deadline (account_index={})",
+                                    account_index
+                                );
+                                stop_reason = ImportPathDiscoveryStopReasonV1::Deadline;
+                                break;
+                            }
+                            #[cfg(all(test, not(target_arch = "wasm32")))]
+                            Err(AccountDiscoveryProbeError::Backend) => {
+                                return Err(JsValue::from_str(
+                                    "Import discovery backend request failed",
+                                ));
+                            }
+                            Err(AccountDiscoveryProbeError::RetiredScope) => {
+                                return Err(JsValue::from_str(SYNC_STALE_ERROR));
+                            }
+                            Err(AccountDiscoveryProbeError::BackendFailure(failure)) => {
+                                return Err(backend_failure_to_js(&failure));
+                            }
+                        };
 
                     let mut hit_deadline = false;
-                    for (((idx, payment_address, ordinals_address), is_active), (per_index, flat)) in
-                        batch_identities
-                            .into_iter()
-                            .zip(batch_active)
-                            .zip(batch_per_index_addrs.into_iter().zip(batch_flat_addrs))
+                    for (
+                        ((idx, payment_address, ordinals_address), is_active),
+                        (per_index, flat),
+                    ) in batch_identities
+                        .into_iter()
+                        .zip(batch_active)
+                        .zip(batch_per_index_addrs.into_iter().zip(batch_flat_addrs))
                     {
                         publish(serde_json::json!({
                             "version": 1, "kind": "identity", "index": idx,
@@ -3919,7 +3917,9 @@ impl ZincWasmWallet {
                     }
                     #[cfg(all(test, not(target_arch = "wasm32")))]
                     Err(AccountDiscoveryProbeError::Backend) => {
-                        return Err(JsValue::from_str("Restore discovery backend request failed"));
+                        return Err(JsValue::from_str(
+                            "Restore discovery backend request failed",
+                        ));
                     }
                 };
 

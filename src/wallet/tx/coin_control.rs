@@ -63,9 +63,7 @@ impl ZincWallet {
                 .get(op)
                 .cloned()
                 .ok_or_else(|| ZincError::WalletError(format!("UTXO not found in wallet: {op}")))?;
-            let offsets = inscription_offsets
-                .get(op)
-                .map_or(&[][..], Vec::as_slice);
+            let offsets = inscription_offsets.get(op).map_or(&[][..], Vec::as_slice);
             // Multiple inscriptions in one UTXO can't each be padded without modelling every sat
             // boundary; refuse here (the user can salvage it alone) rather than risk moving one.
             if offsets.len() > 1 {
@@ -408,9 +406,7 @@ impl ZincWallet {
                 .cloned()
                 .ok_or_else(|| ZincError::WalletError(format!("UTXO not found in wallet: {op}")))?;
             if self.inscribed_utxos.contains(op) {
-                let offsets = inscription_offsets
-                    .get(op)
-                    .map_or(&[][..], Vec::as_slice);
+                let offsets = inscription_offsets.get(op).map_or(&[][..], Vec::as_slice);
                 if offsets.len() > 1 {
                     return Err(ZincError::WalletError(format!(
                         "UTXO {op} holds multiple inscriptions; salvage it on its own first"

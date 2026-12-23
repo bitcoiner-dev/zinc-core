@@ -359,7 +359,9 @@ fn has_any_rare_sat_or_invalid(ranges: &[(u64, u64)]) -> bool {
 /// to a closed interval of block heights and checked arithmetically.
 /// Fails closed if the rare-sat count exceeds [`MAX_RARE_SAT_LOCATIONS_PER_OUTPUT`]
 /// before materializing locations, preventing OOM/DoS on late-epoch ranges.
-fn classify_rare_sats_bounded(ranges: &[(u64, u64)]) -> Result<Option<RareSatSummary>, &'static str> {
+fn classify_rare_sats_bounded(
+    ranges: &[(u64, u64)],
+) -> Result<Option<RareSatSummary>, &'static str> {
     let mut count = 0u64;
     let mut highest = Rarity::Common;
     let mut sats = Vec::new();
