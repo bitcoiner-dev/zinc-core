@@ -285,5 +285,28 @@ mod tests {
         let expected: Vec<bool> = (1..=20).map(|a| a == 3 || a == 18).collect();
         assert_eq!(flags, expected);
         assert!(split_calls < 20, "binary split should beat linear scan");
+
+        // Known-active bisect skips the redundant top-level group check:
+        // 20 indices take ceil(log2(20)) = 5 calls (not 6).
+        let per_index: Vec<Vec<String>> = (0..20)
+            .map(|i| vec![format!("tr-{i}"), format!("pay-{i}")])
+            .collect();
+        let mut bisect_calls = 0usize;
+        let idx = run_async(crate::bisect_first_active_index(
+            &per_index,
+            0,
+            per_index.len(),
+            |group| {
+                bisect_calls += 1;
+                let hit = group.iter().any(|a| a == "pay-11");
+                async move { Ok(hit) }
+            },
+        ))
+        .unwrap();
+        assert_eq!(idx, 11);
+        assert!(
+            bisect_calls <= 5,
+            "known-active bisect over 20 indices should take <=5 calls, got {bisect_calls}"
+        );
     }
 }

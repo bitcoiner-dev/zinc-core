@@ -608,6 +608,37 @@ fn plan_restore_account_batch_len(
     gap_needed.min(remaining_accounts).min(max_by_addrs)
 }
 
+/// Binary-search the lowest active index within `batches[start..end)` when the
+/// caller has already established that at least one address in `batches[start..end)`
+/// is active. Skips the redundant top-level group check (~ceil(log2(len)) calls).
+#[cfg(any(target_arch = "wasm32", test))]
+async fn bisect_first_active_index<G, GFut>(
+    batches: &[Vec<String>],
+    start: usize,
+    end: usize,
+    mut check_group: G,
+) -> Result<u32, AccountDiscoveryProbeError>
+where
+    G: FnMut(Vec<String>) -> GFut,
+    GFut: Future<Output = Result<bool, AccountDiscoveryProbeError>>,
+{
+    let mut left = start;
+    let mut right = end;
+    while left + 1 < right {
+        let mid = left + (right - left) / 2;
+        let left_flat: Vec<String> = batches[left..mid]
+            .iter()
+            .flat_map(|addrs| addrs.iter().cloned())
+            .collect();
+        if !left_flat.is_empty() && check_group(left_flat).await? {
+            right = mid;
+        } else {
+            left = mid;
+        }
+    }
+    Ok(left as u32)
+}
+
 /// Find the lowest active index across `batches` using group probes (up to
 /// `max_group_addrs` addresses per call) and binary search on the first active
 /// chunk. Empty ranges resolve in `ceil(total_addrs / max_group_addrs)` calls;
@@ -641,21 +672,9 @@ where
             .flat_map(|addrs| addrs.iter().cloned())
             .collect();
         if !flat.is_empty() && check_group(flat).await? {
-            let mut left = chunk_start;
-            let mut right = chunk_end;
-            while left + 1 < right {
-                let mid = left + (right - left) / 2;
-                let left_flat: Vec<String> = batches[left..mid]
-                    .iter()
-                    .flat_map(|addrs| addrs.iter().cloned())
-                    .collect();
-                if !left_flat.is_empty() && check_group(left_flat).await? {
-                    right = mid;
-                } else {
-                    left = mid;
-                }
-            }
-            return Ok(Some(left as u32));
+            let idx = bisect_first_active_index(batches, chunk_start, chunk_end, &mut check_group)
+                .await?;
+            return Ok(Some(idx));
         }
         chunk_start = chunk_end;
     }
@@ -3381,14 +3400,17 @@ impl ZincWasmWallet {
                         } else if scan_depth <= 1 {
                             Some(0)
                         } else {
-                            match find_first_active_index_batched(
+                            // `find_active_accounts_in_batch` already proved this account active,
+                            // so bisect directly without a redundant top-level group check.
+                            match bisect_first_active_index(
                                 &per_index,
-                                zinc_core::restore_batch::RESTORE_BATCH_MAX_ADDRESSES,
+                                0,
+                                per_index.len(),
                                 &batch_group_check,
                             )
                             .await
                             {
-                                Ok(found_idx) => found_idx,
+                                Ok(found_idx) => Some(found_idx),
                                 Err(AccountDiscoveryProbeError::Deadline) => {
                                     zinc_log_warn!(
                                         target: LOG_TARGET_WASM,
