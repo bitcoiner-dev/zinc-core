@@ -29,15 +29,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-/// Exact client-side admission delay floor from `src/backend_pacing.rs`:
-/// 4 immediate requests, next 188 at 34 ms (~29/s), remainder at 67 ms (~15/s).
-fn paced_floor_ms(requests: usize) -> u64 {
-    let after_immediate = requests.saturating_sub(4);
-    let startup_spaced = after_immediate.min(188);
-    let steady_spaced = after_immediate.saturating_sub(188);
-    (startup_spaced as u64) * 34 + (steady_spaced as u64) * 67
-}
-
 #[derive(Default, Clone)]
 struct EndpointCounts {
     counts: BTreeMap<String, usize>,
@@ -740,9 +731,16 @@ async fn serve_connection(mut stream: TcpStream, chain: Arc<Mutex<MockChain>>, i
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Server {
+    Esplora,
+    HostedEsplora,
+    Ord,
+}
+
 async fn spawn_server(
     chain: Arc<Mutex<MockChain>>,
-    is_ord: bool,
+    server: Server,
 ) -> (
     String,
     tokio::task::JoinHandle<()>,
@@ -750,7 +748,12 @@ async fn spawn_server(
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let guard = crate::backend_pacing::test_scope::isolate(&url);
+    let is_ord = server == Server::Ord;
+    let guard = if server == Server::HostedEsplora {
+        crate::backend_pacing::test_scope::isolate_hosted_esplora(&url)
+    } else {
+        crate::backend_pacing::test_scope::isolate(&url)
+    };
     let handle = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -807,6 +810,7 @@ async fn run_esplora_and_ord_sync(
     assert!(wallet.ordinals_verified());
 }
 
+#[derive(Clone)]
 struct PersonaSpec {
     id: &'static str,
     name: &'static str,
@@ -1005,6 +1009,7 @@ fn populate_persona(spec: &PersonaSpec, probe_wallet: &ZincWallet) -> MockChain 
 fn format_op(
     out: &mut String,
     persona: &str,
+    esplora_policy: Server,
     op: &str,
     esplora: &EndpointCounts,
     ord: &EndpointCounts,
@@ -1017,8 +1022,11 @@ fn format_op(
     let total_reqs = e_reqs + o_reqs;
     #[allow(clippy::cast_precision_loss)]
     let kb = (esplora.bytes + ord.bytes) as f64 / 1024.0;
-    #[allow(clippy::cast_precision_loss)]
-    let paced_s = (paced_floor_ms(e_reqs) + paced_floor_ms(o_reqs)) as f64 / 1000.0;
+    let paced_s = (crate::backend_pacing::test_scope::fresh_delay(
+        e_reqs,
+        esplora_policy == Server::HostedEsplora,
+    ) + crate::backend_pacing::test_scope::fresh_delay(o_reqs, false))
+    .as_secs_f64();
     let _ = writeln!(
         out,
         "| {persona:<28} | {op:<22} | {e_reqs:>5} | {o_reqs:>5} | {total_reqs:>5} | {kb:>7.1} KiB | {paced_s:>6.2}s | {wall_ms:>7.1}ms | {extra} post_bytes={} output_items={}",
@@ -1032,15 +1040,15 @@ fn format_op(
     }
 }
 
-async fn run_persona(spec: PersonaSpec) -> String {
+async fn run_persona(spec: PersonaSpec, esplora: Server) -> String {
     let mut out = String::new();
     let label = format!("{} {}", spec.id, spec.name);
     let probe_wallet = new_dual_wallet(spec.seed, spec.primary_scope, None);
     let chain = Arc::new(Mutex::new(populate_persona(&spec, &probe_wallet)));
 
     // Op A: First sync / restore from empty wallet (fresh process pacer)
-    let (esplora_url_a, e_handle_a, _e_guard_a) = spawn_server(chain.clone(), false).await;
-    let (ord_url_a, o_handle_a, _o_guard_a) = spawn_server(chain.clone(), true).await;
+    let (esplora_url_a, e_handle_a, _e_guard_a) = spawn_server(chain.clone(), esplora).await;
+    let (ord_url_a, o_handle_a, _o_guard_a) = spawn_server(chain.clone(), Server::Ord).await;
 
     let mut wallet = new_dual_wallet(spec.seed, spec.primary_scope, None);
     let t0 = Instant::now();
@@ -1057,6 +1065,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
     format_op(
         &mut out,
         &label,
+        esplora,
         "A. First sync",
         &e_m,
         &o_m,
@@ -1080,8 +1089,8 @@ async fn run_persona(spec: PersonaSpec) -> String {
     let mut reopened = new_dual_wallet(spec.seed, spec.primary_scope, Some(&changeset_json));
     let hyd_ms = t_hyd.elapsed().as_secs_f64() * 1000.0;
 
-    let (esplora_url, e_handle, _e_guard) = spawn_server(chain.clone(), false).await;
-    let (ord_url, o_handle, _o_guard) = spawn_server(chain.clone(), true).await;
+    let (esplora_url, e_handle, _e_guard) = spawn_server(chain.clone(), esplora).await;
+    let (ord_url, o_handle, _o_guard) = spawn_server(chain.clone(), Server::Ord).await;
 
     let t_ref = Instant::now();
     run_esplora_and_ord_sync(
@@ -1097,6 +1106,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
     format_op(
         &mut out,
         &label,
+        esplora,
         "B. Cold reopen+refresh",
         &e_m,
         &o_m,
@@ -1173,6 +1183,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
     format_op(
         &mut out,
         &label,
+        esplora,
         "C. Warm +1blk (+1 UTXO)",
         &e_m,
         &o_m,
@@ -1212,6 +1223,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
         format_op(
             &mut out,
             &label,
+            esplora,
             "D0. Probe + sync",
             &e,
             &o,
@@ -1231,6 +1243,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
         format_op(
             &mut out,
             &label,
+            esplora,
             "D1. Idle probe (same)",
             &e_m,
             &o_m,
@@ -1251,6 +1264,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
         format_op(
             &mut out,
             &label,
+            esplora,
             "D2. Idle probe (+1blk)",
             &e_m,
             &o_m,
@@ -1393,7 +1407,22 @@ async fn zinc_core_performance_scorecard() {
         "", "", "", "", "", "", "", "", ""
     );
 
-    let reports = futures_util::future::join_all(personas.into_iter().map(run_persona)).await;
+    // Keep every original row on the generic policy. The paired hosted
+    // fixture has the same scripts, wallet seed and responses as P3.
+    let mut hosted = personas
+        .iter()
+        .find(|spec| spec.id == "P3")
+        .unwrap()
+        .clone();
+    hosted.id = "P3h";
+    hosted.name = "Rotating hosted Esplora";
+    let reports = futures_util::future::join_all(
+        personas
+            .into_iter()
+            .map(|spec| run_persona(spec, Server::Esplora))
+            .chain(std::iter::once(run_persona(hosted, Server::HostedEsplora))),
+    )
+    .await;
     for report in reports {
         print!("{report}");
     }
@@ -1404,12 +1433,20 @@ async fn zinc_core_performance_scorecard() {
 #[tokio::test]
 #[ignore = "Manual scaling scorecard; loopback HTTP with real client pacing"]
 async fn scaling_perf_scorecard() {
-    for (label, scripts, retired, witness_bytes, batch) in [
-        ("S1 control", 1, 0, 64, true),
-        ("S2 custom Esplora", 1, 0, 64, false),
-        ("S3 reused address", 1, 320, 64, true),
-        ("S4 large witnesses", 1, 0, 131_072, true),
-        ("S5 rotating", 128, 0, 64, true),
+    for (label, scripts, retired, witness_bytes, batch, esplora) in [
+        ("S1 control", 1, 0, 64, true, Server::Esplora),
+        ("S2 custom Esplora", 1, 0, 64, false, Server::Esplora),
+        ("S3 reused address", 1, 320, 64, true, Server::Esplora),
+        ("S4 large witnesses", 1, 0, 131_072, true, Server::Esplora),
+        ("S5 rotating", 128, 0, 64, true, Server::Esplora),
+        (
+            "S5h rotating hosted",
+            128,
+            0,
+            64,
+            true,
+            Server::HostedEsplora,
+        ),
     ] {
         let mut wallet = new_dual_wallet(77, scripts == 1, None);
         let live = 64usize.max(scripts);
@@ -1443,8 +1480,8 @@ async fn scaling_perf_scorecard() {
         }
         assert_eq!(fixture.utxos_by_scripthash.len(), scripts);
         let chain = Arc::new(Mutex::new(fixture));
-        let (base, bh, _bg) = spawn_server(chain.clone(), false).await;
-        let (ord, oh, _og) = spawn_server(chain.clone(), true).await;
+        let (base, bh, _bg) = spawn_server(chain.clone(), esplora).await;
+        let (ord, oh, _og) = spawn_server(chain.clone(), Server::Ord).await;
         println!("\n{label} scripts={scripts} live={live} retired={retired} witness_bytes_each={witness_bytes} batch_outspends={batch}");
         for phase in ["first", "tip_only", "retire_48"] {
             if phase == "retire_48" && witness_bytes == 64 {
@@ -1531,6 +1568,51 @@ async fn scaling_perf_scorecard() {
                     scripts,
                     e.summary(),
                     o.summary()
+                );
+                let hosted = esplora == Server::HostedEsplora;
+                if hosted {
+                    // Count distinct revealed scripts independently. The
+                    // changed-tip sync may recheck a previously empty script.
+                    let request = wallet.prepare_requests(false);
+                    let mut revealed = HashSet::new();
+                    for role in std::iter::once(request.taproot).chain(request.payment) {
+                        let crate::SyncRequestType::Incremental(mut role) = role else {
+                            panic!("expected an incremental read");
+                        };
+                        revealed.extend(role.iter_spks_with_expected_txids().map(|item| item.spk));
+                    }
+                    assert!(revealed.len() >= scripts);
+                    assert_eq!(e.counts.get("GET /scripthash/{h}"), Some(&revealed.len()));
+                    assert_eq!(e.counts.get("GET /blocks/tip/hash"), Some(&2));
+                } else {
+                    assert_eq!(e.total_requests() + o.total_requests(), 0);
+                }
+                // First observation never authorizes skipping. Include the
+                // real same-tip fallback before measuring a repeat probe.
+                let start = Instant::now();
+                run_esplora_and_ord_sync(&mut wallet, &base, &ord, true, batch).await;
+                let armed = wallet.finish_idle_refresh();
+                assert_eq!(armed, hosted);
+                assert_eq!(inventory(&wallet), wanted);
+                let (e, o) = chain.lock().unwrap().take_metrics();
+                println!(
+                    "  idle_fallback elapsed_ms={} armed={armed} requests={}",
+                    start.elapsed().as_millis(),
+                    e.total_requests() + o.total_requests()
+                );
+                let start = Instant::now();
+                let obs = wallet
+                    .capture_idle_refresh(&base, &ord)
+                    .unwrap()
+                    .fetch()
+                    .await;
+                let skipped = wallet.apply_idle_refresh_observation(obs);
+                assert_eq!(skipped, hosted);
+                let (e, o) = chain.lock().unwrap().take_metrics();
+                println!(
+                    "  idle_repeat elapsed_ms={} skipped={skipped} requests={}",
+                    start.elapsed().as_millis(),
+                    e.total_requests() + o.total_requests()
                 );
             }
         }

@@ -141,6 +141,13 @@ const ESPLORA_REQUEST_TIMEOUT_SECS: u64 = 20;
 pub fn configured_esplora_client(
     esplora_url: &str,
 ) -> Result<esplora_client::AsyncClient<SyncSleeper>, esplora_client::Error> {
+    configured_client_with_sleeper::<SyncSleeper>(esplora_url)
+}
+
+#[cfg(feature = "network")]
+pub(crate) fn configured_client_with_sleeper<S: esplora_client::Sleeper>(
+    esplora_url: &str,
+) -> Result<esplora_client::AsyncClient<S>, esplora_client::Error> {
     esplora_client::Builder::new(esplora_url.trim_end_matches('/'))
         // A completed wallet refresh must consult the backend even when a
         // browser cached an empty history moments earlier. Revalidation keeps
@@ -149,7 +156,7 @@ pub fn configured_esplora_client(
         .header("Cache-Control", "no-cache")
         .max_retries(ESPLORA_INTERNAL_MAX_RETRIES)
         .timeout(ESPLORA_REQUEST_TIMEOUT_SECS)
-        .build_async_with_sleeper::<SyncSleeper>()
+        .build_async_with_sleeper::<S>()
 }
 
 /// Return the current UNIX epoch seconds for the active target.

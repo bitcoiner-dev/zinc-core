@@ -1136,3 +1136,42 @@ async fn notification_checkpoint_is_retired_by_later_data_or_incomplete_asset_st
         );
     }
 }
+
+#[tokio::test]
+async fn impossible_probe_drops_baseline_without_touching_verified_wallet_state() {
+    let (mut wallet, mut server, tx) = prepared("btc").await;
+    establish(&mut wallet, &mut server, tx.as_ref(), "btc").await;
+    assert!(wallet.idle_refresh.baseline.is_some());
+    let url = server.url();
+    let prior = (
+        wallet.chain_observed_at_unix,
+        wallet.ordinals_observed_at_unix,
+        wallet.wallet_data_generation(),
+        wallet.asset_data_generation(),
+    );
+    server.reset();
+    let opening = server
+        .mock("GET", "/blocks/tip/hash")
+        .expect(0)
+        .create_async()
+        .await;
+    crate::backend_pacing::after_response(&url, 429, Some("60"));
+    let cap = wallet.capture_idle_refresh(&url, &url).unwrap();
+    let observation = tokio::time::timeout(Duration::from_secs(1), cap.fetch())
+        .await
+        .unwrap();
+    assert!(!wallet.apply_idle_refresh_observation(observation));
+    assert!(wallet.idle_refresh.baseline.is_none());
+    assert!(!wallet.finish_idle_refresh());
+    assert_eq!(
+        prior,
+        (
+            wallet.chain_observed_at_unix,
+            wallet.ordinals_observed_at_unix,
+            wallet.wallet_data_generation(),
+            wallet.asset_data_generation()
+        )
+    );
+    assert!(wallet.asset_state_is_current());
+    opening.assert_async().await;
+}

@@ -1,8 +1,7 @@
 //! Session-only evidence for skipping an unchanged periodic display refresh.
 //! These observations never refresh chain/Ord signing authority or issue receipts.
-use crate::builder::{
-    configured_esplora_client, ScanPolicy, SyncRequestType, SyncSleeper, ZincWallet,
-};
+use crate::builder::{ScanPolicy, SyncRequestType, SyncSleeper, ZincWallet};
+use crate::wallet::sync::configured_client_with_sleeper;
 use bitcoin::{
     hashes::{sha256, Hash},
     BlockHash, ScriptBuf,
@@ -414,8 +413,31 @@ fn empty(stats: &AddressTxsSummary) -> bool {
         && stats.spent_txo_count == 0
         && stats.spent_txo_sum == 0
 }
+// Optional observations must yield to foreground sync and selected-screen
+// work. Keep exactly the same client, retry policy, clock and origin budget.
+struct ProbeSleeper;
+impl Sleeper for ProbeSleeper {
+    type Sleep = <SyncSleeper as Sleeper>::Sleep;
+    fn sleep(duration: Duration) -> Self::Sleep {
+        SyncSleeper::sleep(duration)
+    }
+
+    fn before_request(
+        url: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(crate::backend_pacing::before_request_with_priority(
+            url,
+            crate::work_admission::Priority::Background,
+        ))
+    }
+
+    fn after_response(url: &str, status: u16, retry_after: Option<&str>) {
+        SyncSleeper::after_response(url, status, retry_after);
+    }
+}
+
 async fn read_hash(
-    client: &esplora_client::AsyncClient<SyncSleeper>,
+    client: &esplora_client::AsyncClient<ProbeSleeper>,
     path: &str,
 ) -> Result<BlockHash, ()> {
     let bytes = client
@@ -426,15 +448,37 @@ async fn read_hash(
     BlockHash::from_str(std::str::from_utf8(&bytes).map_err(|_| ())?.trim()).map_err(|_| ())
 }
 async fn fingerprint(context: &Context) -> Result<Fingerprint, ()> {
-    let chain = configured_esplora_client(&context.binding.esplora).map_err(|_| ())?;
-    let ord = configured_esplora_client(&context.binding.ord).map_err(|_| ())?;
+    const WINDOW: usize = 5;
+    let started = web_time::Instant::now();
+    let binding = &context.binding;
+    let scripts = binding.scripts.len();
+    let check_budget = |remaining, initial: bool| {
+        // This estimates dispatch, not completion. Allow some transport time
+        // and keep the independent hard timeout for slow or contended reads.
+        let cost = crate::backend_pacing::probe_delay(
+            &binding.esplora,
+            initial.then_some(binding.ord.as_str()),
+            remaining,
+        );
+        if started.elapsed() + cost + Duration::from_millis(250)
+            > Duration::from_secs(PROBE_TIMEOUT)
+        {
+            Err(())
+        } else {
+            Ok(())
+        }
+    };
+    check_budget(scripts, true)?;
+    let chain = configured_client_with_sleeper::<ProbeSleeper>(&binding.esplora).map_err(|_| ())?;
+    let ord = configured_client_with_sleeper::<ProbeSleeper>(&binding.ord).map_err(|_| ())?;
     let before = read_hash(&chain, "/blocks/tip/hash").await?;
     // Both baseline verification and candidate completion require tip == context.tip.
     // Abort immediately on a new block instead of reading every script just to discard it.
     if before != context.tip || read_hash(&ord, "/blockhash").await? != before {
         return Err(());
     }
-    let confirmed = stream::iter(context.binding.scripts.iter().cloned())
+    check_budget(scripts, false)?;
+    let reads = stream::iter(binding.scripts.iter().cloned())
         .map(|script| {
             let chain = &chain;
             async move {
@@ -456,9 +500,17 @@ async fn fingerprint(context: &Context) -> Result<Fingerprint, ()> {
                 Ok((script, stats.chain_stats))
             }
         })
-        .buffer_unordered(5)
-        .try_collect()
-        .await?;
+        .buffer_unordered(WINDOW);
+    let mut confirmed = BTreeMap::new();
+    futures_util::pin_mut!(reads);
+    while let Some((script, stats)) = reads.try_next().await? {
+        confirmed.insert(script, stats);
+        // Recheck long probes as contention changes. Discount already
+        // dispatched reads in the bounded window to avoid charging twice.
+        if confirmed.len() % 16 == 0 {
+            check_budget(scripts.saturating_sub(confirmed.len() + WINDOW - 1), false)?;
+        }
+    }
     if read_hash(&chain, "/blocks/tip/hash").await? != before {
         return Err(());
     }

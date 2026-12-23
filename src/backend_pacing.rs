@@ -14,11 +14,16 @@ use web_time::Instant;
 
 // Four immediate requests, then ~29/s for at most 192 total startup requests.
 // This stays under the deployed 30/s Esplora rate and leaves about a third
-// of the 20/s + 100 Ord burst for unpaced media; steady state remains ~15/s.
+// of the 20/s + 100 Ord burst for unpaced media. Ord, custom origins and
+// registry overflow stay at ~15/s after startup.
 // 192 covers a typical selected-account restore (discovery, coverage and
 // funding reads) at the startup rate. It is NOT a
 // continuously refilling token bucket. Only 60 seconds without dispatches or
 // responses rearms startup. Wallet/account changes never reset the origin.
+// Only the dedicated hosted Esplora origin has a known 30/s budget. Ramp
+// from 67 to 42 ms (~24/s) over 40 consecutive successful responses. Leave
+// headroom for other clients. Never change the shared burst or cooldown.
+const HOSTED_ESPLORA: &str = "https://esplora.zincwallet.app";
 const SPACING: Duration = Duration::from_millis(67);
 const STARTUP_SPACING: Duration = Duration::from_millis(34);
 const STARTUP_REQUESTS: u16 = 192;
@@ -26,7 +31,9 @@ const IMMEDIATE_REQUESTS: u8 = 4;
 const IDLE_RESET: Duration = Duration::from_secs(60);
 const MAX_ORIGINS: usize = 128;
 
+#[derive(Clone)]
 struct Schedule {
+    hosted_successes: Option<u8>,
     next: Option<Instant>,
     cooldown: Option<Instant>,
     overloads: u32,
@@ -38,6 +45,7 @@ struct Schedule {
 impl Default for Schedule {
     fn default() -> Self {
         Self {
+            hosted_successes: None,
             next: None,
             cooldown: None,
             overloads: 0,
@@ -49,6 +57,11 @@ impl Default for Schedule {
 }
 
 impl Schedule {
+    fn steady_spacing(&self) -> Duration {
+        let steps = self.hosted_successes.unwrap_or(0).min(40) / 8;
+        SPACING - Duration::from_millis(u64::from(steps) * 5)
+    }
+
     fn wait(&self, now: Instant) -> Duration {
         // Overload cooldown is never bypassed, including by immediate credit.
         self.next
@@ -69,13 +82,16 @@ impl Schedule {
             self.startup_remaining = STARTUP_REQUESTS;
             self.immediate_remaining = IMMEDIATE_REQUESTS;
             self.next = None;
+            if let Some(successes) = &mut self.hosted_successes {
+                *successes = 0;
+            }
         }
         let wait = self.wait(now);
         if wait.is_zero() {
             let spacing = if self.startup_remaining > 0 {
                 STARTUP_SPACING
             } else {
-                SPACING
+                self.steady_spacing()
             };
             self.startup_remaining = self.startup_remaining.saturating_sub(1);
             self.immediate_remaining = self.immediate_remaining.saturating_sub(1);
@@ -87,6 +103,13 @@ impl Schedule {
 
     fn observe(&mut self, now: Instant, status: u16, retry_after: Option<&str>) {
         self.last_activity = Some(now);
+        if let Some(successes) = &mut self.hosted_successes {
+            if (200..300).contains(&status) && self.cooldown.is_none_or(|until| until <= now) {
+                *successes = successes.saturating_add(1).min(40);
+            } else {
+                *successes = 0;
+            }
+        }
         if matches!(status, 429 | 503) {
             // Never retry an overloaded provider with startup credit, even
             // after a long Retry-After. Resume at the conservative steady rate.
@@ -158,7 +181,9 @@ impl Registry {
         if self.origins.len() == MAX_ORIGINS {
             return self.overflow.clone();
         }
-        self.origins.entry(key).or_default().clone()
+        let origin = Arc::new(Origin::for_key(&key));
+        self.origins.insert(key, origin.clone());
+        origin
     }
 }
 
@@ -193,6 +218,28 @@ pub(crate) mod test_scope {
     }
 
     pub(crate) fn isolate(url: &str) -> Guard {
+        isolate_as(url, "")
+    }
+
+    // Model the production policy behind a loopback fixture. Never direct
+    // HTTP traffic at the hosted origin or share the fixture's rate state.
+    pub(crate) fn isolate_hosted_esplora(url: &str) -> Guard {
+        isolate_as(url, HOSTED_ESPLORA)
+    }
+
+    // Best-case admission from a fresh origin with healthy responses.
+    pub(crate) fn fresh_delay(requests: usize, hosted: bool) -> Duration {
+        let mut schedule = Schedule {
+            hosted_successes: hosted.then_some(40),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        schedule
+            .project(now, requests)
+            .saturating_duration_since(now)
+    }
+
+    fn isolate_as(url: &str, policy: &str) -> Guard {
         let url = reqwest::Url::parse(url).expect("fixture URL");
         let host = url.host_str().unwrap_or_default();
         let allowed = host == "localhost"
@@ -204,7 +251,7 @@ pub(crate) mod test_scope {
                 .is_ok_and(|ip| ip.is_loopback());
         assert!(allowed, "test pacing scopes require a fixture origin");
         let key = url.origin().ascii_serialization();
-        let origin = Arc::new(Origin::default());
+        let origin = Arc::new(Origin::for_key(policy));
         let mut scopes = registry().lock().unwrap();
         assert!(!scopes.contains_key(&key), "fixture origin already owned");
         scopes.insert(key.clone(), origin.clone());
@@ -235,6 +282,24 @@ pub(crate) mod test_scope {
 }
 
 impl Origin {
+    fn for_key(key: &str) -> Self {
+        let schedule = Schedule {
+            hosted_successes: (key == HOSTED_ESPLORA).then_some(0),
+            ..Default::default()
+        };
+        Self {
+            schedule: Mutex::new(schedule),
+            ..Self::default()
+        }
+    }
+
+    fn snapshot(&self) -> Schedule {
+        self.schedule
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn reap_shell(&self) {
         let now = Instant::now();
         self.shell
@@ -276,9 +341,50 @@ impl Origin {
     }
 }
 
+// Forecast on a copy. No tickets or rate credit are consumed. Use current
+// feedback only; never assume the next responses will improve throughput.
+impl Schedule {
+    fn project(&mut self, mut at: Instant, count: usize) -> Instant {
+        for _ in 0..count {
+            let wait = self.admit(at);
+            if !wait.is_zero() {
+                at += wait;
+                let remaining = self.admit(at);
+                debug_assert!(remaining.is_zero());
+            }
+        }
+        at
+    }
+}
+
+/// Project the sequential tip checks, all scripts and the closing tip.
+/// When chain and Ord share an origin, they also share its remaining burst.
+pub(crate) fn probe_delay(chain: &str, ord: Option<&str>, scripts: usize) -> Duration {
+    let chain_origin = origin(chain);
+    let mut schedule = chain_origin.snapshot();
+    let start = Instant::now();
+    let mut at = start;
+    if let Some(url) = ord {
+        at = schedule.project(at, 1);
+        let ord_origin = origin(url);
+        at = if Arc::ptr_eq(&ord_origin, &chain_origin) {
+            schedule.project(at, 1)
+        } else {
+            ord_origin.snapshot().project(at, 1)
+        };
+    }
+    schedule
+        .project(at, scripts + 1)
+        .saturating_duration_since(start)
+}
+
 pub(crate) async fn before_request(url: &str) {
+    before_request_with_priority(url, Priority::Foreground).await;
+}
+
+pub(crate) async fn before_request_with_priority(url: &str, priority: Priority) {
     let timing = crate::startup_diagnostics::Span::admission(url);
-    origin(url).acquire(Priority::Foreground).await;
+    origin(url).acquire(priority).await;
     timing.finish();
 }
 
@@ -635,6 +741,80 @@ mod tests {
         .is_err());
         let next = origin.schedule.lock().unwrap().next.unwrap();
         assert!(next <= Instant::now() + SPACING);
+    }
+
+    #[test]
+    fn only_reviewed_esplora_can_ramp_and_overload_retires_the_ramp() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        for url in [
+            "https://esplora.zincwallet.app.other.invalid",
+            "https://esplora.zincwallet.app:444",
+            "http://esplora.zincwallet.app",
+            "https://ord.zincwallet.app",
+            "https://esplora-signet.zincwallet.app",
+        ] {
+            let mut state = registry.get(url).snapshot();
+            for _ in 0..60 {
+                state.observe(now, 200, None);
+            }
+            assert_eq!(state.steady_spacing(), SPACING);
+        }
+        let hosted = registry.get("https://esplora.zincwallet.app:443/blocks");
+        assert!(Arc::ptr_eq(&hosted, &registry.get(HOSTED_ESPLORA)));
+        let mut state = hosted.snapshot();
+        let mut time = state.project(now, usize::from(STARTUP_REQUESTS));
+        for expected in [62, 57, 52, 47, 42, 42] {
+            for _ in 0..8 {
+                time = state.project(time, 1);
+                state.observe(time, 200, None);
+            }
+            assert_eq!(state.steady_spacing(), Duration::from_millis(expected));
+        }
+        state.observe(time, 429, Some("12"));
+        // Late successes during the cooldown cannot accelerate recovery.
+        for _ in 0..40 {
+            state.observe(time, 200, None);
+        }
+        assert_eq!(state.admit(time), Duration::from_secs(12));
+        assert_eq!(state.steady_spacing(), SPACING);
+        time += Duration::from_secs(12);
+        assert!(state.admit(time).is_zero());
+        assert_eq!(state.admit(time), SPACING);
+        assert_eq!(state.startup_remaining, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn probe_forecast_shares_origins_without_charging_or_reserving_slots() {
+        let chain = "https://probe-chain.invalid";
+        let ord = "https://probe-ord.invalid";
+        let _a = test_scope::isolate(chain);
+        let _b = test_scope::isolate(ord);
+        let shared = format!("{chain}/ord");
+        // Opening hash, two scripts and closing hash consume four immediate
+        // slots. A shared Ord origin needs one additional paced admission.
+        assert!(probe_delay(chain, Some(ord), 2).is_zero());
+        assert_eq!(probe_delay(chain, Some(&shared), 2), STARTUP_SPACING);
+        assert_eq!(
+            origin(chain).snapshot().immediate_remaining,
+            IMMEDIATE_REQUESTS
+        );
+        assert!(origin(ord).snapshot().next.is_none());
+        after_response(ord, 503, Some("30"));
+        assert!(probe_delay(chain, Some(ord), 2) > Duration::from_secs(28));
+        assert!(probe_delay(chain, None, 2).is_zero());
+    }
+
+    #[test]
+    fn same_script_count_can_fit_cold_but_exceed_a_warm_custom_budget() {
+        let now = Instant::now();
+        let mut state = Schedule::default();
+        assert!(state.clone().project(now, 132) < now + Duration::from_secs(8));
+        let warm = state.project(now, 400);
+        assert!(state.clone().project(warm, 132) > warm + Duration::from_secs(8));
+        let idle = warm + IDLE_RESET;
+        assert!(state.project(idle, 132) < idle + Duration::from_secs(8));
     }
 
     #[test]
