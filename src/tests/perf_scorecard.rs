@@ -1,11 +1,11 @@
 //! Deterministic performance scorecard across realistic Zinc wallet personas.
 //!
 //! Run with:
-//! `cargo test --lib --profile release --config 'profile.release.lto="off"' perf_scorecard -- --ignored --nocapture`
+//! `cargo test --lib --profile release --config 'profile.release.lto="off"' perf_scorecard -- --ignored --nocapture --test-threads=1`
 //!
 //! Measures real `zinc-core` Esplora + Ord + Persistence + Idle Refresh paths against
 //! an in-process loopback server with zero external dependencies, reporting exact
-//! per-endpoint HTTP counts, payload bytes, CPU time, snapshot size, and projected
+//! per-endpoint HTTP counts, body bytes, elapsed time, snapshot size, and projected
 //! client-pacer wall time (matching `backend_pacing.rs`).
 
 use crate::{
@@ -42,6 +42,8 @@ fn paced_floor_ms(requests: usize) -> u64 {
 struct EndpointCounts {
     counts: BTreeMap<String, usize>,
     bytes: usize,
+    posted_bytes: usize,
+    output_items: usize,
 }
 
 impl EndpointCounts {
@@ -87,6 +89,7 @@ struct MockChain {
     confirmed_txs_by_scripthash: HashMap<String, Vec<Txid>>,
     /// Script sha256 hex -> (`confirmed_tx_count`, `mempool_tx_count`)
     script_tx_counts: HashMap<String, (u32, u32)>,
+    spent: HashMap<String, (u32, u64)>,
     /// `OutPoint` string -> `MockUtxo`
     utxos_by_outpoint: HashMap<String, MockUtxo>,
     /// Inscription ID -> JSON Value
@@ -115,6 +118,7 @@ impl MockChain {
             confirmed_txs_by_scripthash: HashMap::new(),
             script_tx_counts: HashMap::new(),
             utxos_by_outpoint: HashMap::new(),
+            spent: HashMap::new(),
             inscriptions_by_id: HashMap::new(),
             runes_by_name: HashMap::new(),
             esplora_metrics: EndpointCounts::default(),
@@ -212,6 +216,32 @@ impl MockChain {
         }
     }
 
+    // Spend one confirmed output to an unrelated script. Keep both transactions
+    // in history so paging, script totals and live inventory describe one chain.
+    fn retire(&mut self, sh: &str) {
+        let coin = self.utxos_by_scripthash.get_mut(sh).unwrap().pop().unwrap();
+        let op = OutPoint::new(coin.txid, coin.vout);
+        self.utxos_by_outpoint.remove(&op.to_string()).unwrap();
+        let totals = self.spent.entry(sh.to_owned()).or_default();
+        totals.0 += 1;
+        totals.1 += coin.value;
+        let mut spend = make_tx(
+            0,
+            vec![TxOut {
+                value: Amount::from_sat(coin.value - 1000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        );
+        spend.input[0].previous_output = op;
+        let id = spend.compute_txid();
+        self.txs.insert(id, (spend, Some(self.tip_height)));
+        self.confirmed_txs_by_scripthash
+            .get_mut(sh)
+            .unwrap()
+            .push(id);
+        self.script_tx_counts.get_mut(sh).unwrap().0 += 1;
+    }
+
     fn register_rune(&mut self, index: usize) -> String {
         let spaced = rune_name_for(index);
         let unspaced: String = spaced.chars().filter(|c| *c != '•').collect();
@@ -283,6 +313,16 @@ fn tx_status_json(chain: &MockChain, height: Option<u32>) -> Value {
 
 fn tx_body_json(chain: &MockChain, tx: &Transaction, height: Option<u32>) -> String {
     let txid = tx.compute_txid();
+    let prev = tx.input[0].previous_output;
+    let prev_script = chain
+        .txs
+        .get(&prev.txid)
+        .map(|(parent, _)| {
+            parent.output[prev.vout as usize]
+                .script_pubkey
+                .to_hex_string()
+        })
+        .unwrap_or_default();
     let total_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
     let prev_val = total_out.saturating_add(1_000);
     json!({
@@ -292,9 +332,9 @@ fn tx_body_json(chain: &MockChain, tx: &Transaction, height: Option<u32>) -> Str
         "vin": [{
             "txid": tx.input[0].previous_output.txid.to_string(),
             "vout": tx.input[0].previous_output.vout,
-            "prevout": { "scriptpubkey": "", "value": prev_val },
+            "prevout": { "scriptpubkey": prev_script, "value": prev_val },
             "scriptsig": "",
-            "witness": ["33".repeat(64)],
+            "witness": tx.input[0].witness.iter().map(hex::encode).collect::<Vec<_>>(),
             "sequence": u32::MAX,
             "is_coinbase": false
         }],
@@ -440,13 +480,14 @@ fn handle_esplora(
                     }
                     (cc, cs, mc, ms)
                 });
+            let (spent_count, spent_sum) = chain.spent.get(sh).copied().unwrap_or_default();
             let body = json!({
                 "chain_stats": {
                     "tx_count": conf_txs,
-                    "funded_txo_count": conf_count,
-                    "funded_txo_sum": conf_sum,
-                    "spent_txo_count": 0,
-                    "spent_txo_sum": 0
+                    "funded_txo_count": conf_count + spent_count,
+                    "funded_txo_sum": conf_sum + spent_sum,
+                    "spent_txo_count": spent_count,
+                    "spent_txo_sum": spent_sum
                 },
                 "mempool_stats": {
                     "tx_count": mem_txs,
@@ -540,6 +581,7 @@ fn handle_ord(
         ("GET /blockhash/{h}", 200, "text/plain", hash.to_string())
     } else if method == "POST" && path == "/outputs" {
         let outpoints: Vec<String> = serde_json::from_slice(req_body).expect("outpoints json");
+        chain.ord_metrics.output_items += outpoints.len();
         let entries: Vec<Value> = outpoints
             .iter()
             .map(|op| {
@@ -614,6 +656,7 @@ fn handle_ord(
     } else {
         panic!("Unhandled Ord route: {method} {target}");
     };
+    chain.ord_metrics.posted_bytes += req_body.len();
     chain.ord_metrics.record(bucket, body.len());
     (status, content_type, body)
 }
@@ -737,11 +780,12 @@ async fn run_esplora_and_ord_sync(
     esplora_url: &str,
     ord_url: &str,
     bulk_inscriptions: bool,
+    batch_outspends: bool,
 ) {
     let client = configured_esplora_client(esplora_url).unwrap();
     let sync = wallet.prepare_esplora_requests(false);
     let (taproot_update, payment_update) =
-        fetch_esplora_wallet_with_policy(&client, sync, 20, 5, true)
+        fetch_esplora_wallet_with_policy(&client, sync, 20, 5, batch_outspends)
             .await
             .expect("dual wallet esplora sync");
     wallet
@@ -977,7 +1021,8 @@ fn format_op(
     let paced_s = (paced_floor_ms(e_reqs) + paced_floor_ms(o_reqs)) as f64 / 1000.0;
     let _ = writeln!(
         out,
-        "| {persona:<28} | {op:<22} | {e_reqs:>5} | {o_reqs:>5} | {total_reqs:>5} | {kb:>7.1} KB | {paced_s:>6.2}s | {wall_ms:>7.1}ms | {extra}"
+        "| {persona:<28} | {op:<22} | {e_reqs:>5} | {o_reqs:>5} | {total_reqs:>5} | {kb:>7.1} KiB | {paced_s:>6.2}s | {wall_ms:>7.1}ms | {extra} post_bytes={} output_items={}",
+        ord.posted_bytes, ord.output_items
     );
     if !esplora.counts.is_empty() {
         let _ = writeln!(out, "    Esplora: {}", esplora.summary());
@@ -1004,6 +1049,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
         &esplora_url_a,
         &ord_url_a,
         spec.bulk_inscriptions,
+        true,
     )
     .await;
     let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1043,6 +1089,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
         &esplora_url,
         &ord_url,
         spec.bulk_inscriptions,
+        true,
     )
     .await;
     let ref_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
@@ -1097,6 +1144,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
         &esplora_url,
         &ord_url,
         spec.bulk_inscriptions,
+        true,
     )
     .await;
     let nb_ms = t_nb.elapsed().as_secs_f64() * 1000.0;
@@ -1104,7 +1152,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
     format_op(
         &mut out,
         &label,
-        "C. Warm +1blk (+1 BTC)",
+        "C. Warm +1blk (+1 UTXO)",
         &e_m,
         &o_m,
         nb_ms,
@@ -1119,60 +1167,74 @@ async fn run_persona(spec: PersonaSpec) -> String {
     }
 
     // Op D: Idle probe (same tip vs new tip)
-    if spec.pending_btc_utxos == 0 && spec.pending_rune_utxos == 0 {
-        if let Some(cap) = reopened.capture_idle_refresh(&esplora_url, &ord_url) {
-            let obs = cap.fetch().await;
-            let _ = reopened.apply_idle_refresh_observation(obs);
-            let _ = chain.lock().unwrap().take_metrics();
-            run_esplora_and_ord_sync(
-                &mut reopened,
-                &esplora_url,
-                &ord_url,
-                spec.bulk_inscriptions,
-            )
-            .await;
-            let _ = reopened.finish_idle_refresh();
-            let _ = chain.lock().unwrap().take_metrics();
+    if spec.pending_btc_utxos + spec.pending_rune_utxos > 0 {
+        let eligible = reopened
+            .capture_idle_refresh(&esplora_url, &ord_url)
+            .is_some();
+        use std::fmt::Write as _;
+        writeln!(out, "    Pending idle capture eligible={eligible}").unwrap();
+    } else if let Some(cap) = reopened.capture_idle_refresh(&esplora_url, &ord_url) {
+        let start = Instant::now();
+        let obs = cap.fetch().await;
+        let _ = reopened.apply_idle_refresh_observation(obs);
+        run_esplora_and_ord_sync(
+            &mut reopened,
+            &esplora_url,
+            &ord_url,
+            spec.bulk_inscriptions,
+            true,
+        )
+        .await;
+        let armed = reopened.finish_idle_refresh();
+        let (e, o) = chain.lock().unwrap().take_metrics();
+        format_op(
+            &mut out,
+            &label,
+            "D0. Probe + sync",
+            &e,
+            &o,
+            start.elapsed().as_secs_f64() * 1000.0,
+            &format!("armed={armed}"),
+        );
 
-            let t_idle = Instant::now();
-            let cap_same = reopened
-                .capture_idle_refresh(&esplora_url, &ord_url)
-                .expect("idle capture");
-            let obs_same = cap_same.fetch().await;
-            let skipped = reopened.apply_idle_refresh_observation(obs_same);
-            let idle_ms = t_idle.elapsed().as_secs_f64() * 1000.0;
-            let (e_m, o_m) = chain.lock().unwrap().take_metrics();
-            assert!(skipped, "same-tip idle probe should skip full sync");
-            format_op(
-                &mut out,
-                &label,
-                "D1. Idle probe (same)",
-                &e_m,
-                &o_m,
-                idle_ms,
-                "SKIPPED full sync",
-            );
+        let t_idle = Instant::now();
+        let cap_same = reopened
+            .capture_idle_refresh(&esplora_url, &ord_url)
+            .expect("idle capture");
+        let obs_same = cap_same.fetch().await;
+        let skipped = reopened.apply_idle_refresh_observation(obs_same);
+        let idle_ms = t_idle.elapsed().as_secs_f64() * 1000.0;
+        let (e_m, o_m) = chain.lock().unwrap().take_metrics();
+        assert!(skipped, "same-tip idle probe should skip full sync");
+        format_op(
+            &mut out,
+            &label,
+            "D1. Idle probe (same)",
+            &e_m,
+            &o_m,
+            idle_ms,
+            "SKIPPED full sync",
+        );
 
-            chain.lock().unwrap().advance_tip();
-            let t_miss = Instant::now();
-            let cap_miss = reopened
-                .capture_idle_refresh(&esplora_url, &ord_url)
-                .expect("idle capture miss");
-            let obs_miss = cap_miss.fetch().await;
-            let skipped_miss = reopened.apply_idle_refresh_observation(obs_miss);
-            let miss_ms = t_miss.elapsed().as_secs_f64() * 1000.0;
-            let (e_m, o_m) = chain.lock().unwrap().take_metrics();
-            assert!(!skipped_miss, "new-tip idle probe must not skip");
-            format_op(
-                &mut out,
-                &label,
-                "D2. Idle probe (+1blk)",
-                &e_m,
-                &o_m,
-                miss_ms,
-                "fast tip abort",
-            );
-        }
+        chain.lock().unwrap().advance_tip();
+        let t_miss = Instant::now();
+        let cap_miss = reopened
+            .capture_idle_refresh(&esplora_url, &ord_url)
+            .expect("idle capture miss");
+        let obs_miss = cap_miss.fetch().await;
+        let skipped_miss = reopened.apply_idle_refresh_observation(obs_miss);
+        let miss_ms = t_miss.elapsed().as_secs_f64() * 1000.0;
+        let (e_m, o_m) = chain.lock().unwrap().take_metrics();
+        assert!(!skipped_miss, "new-tip idle probe must not skip");
+        format_op(
+            &mut out,
+            &label,
+            "D2. Idle probe (+1blk)",
+            &e_m,
+            &o_m,
+            miss_ms,
+            "fast tip abort",
+        );
     }
 
     e_handle.abort();
@@ -1250,7 +1312,7 @@ async fn zinc_core_performance_scorecard() {
             rune_utxos: 20,
             distinct_runes: 4,
             distinct_heights: 40,
-            rotating_addresses: 60, // 60 taproot + 60 payment = 120 active addresses
+            rotating_addresses: 60, // 30 populated taproot + 60 payment scripts
             high_fanout_outputs: 0,
             pending_btc_utxos: 0,
             pending_rune_utxos: 0,
@@ -1297,11 +1359,12 @@ async fn zinc_core_performance_scorecard() {
 
     println!();
     println!("========================================================================================================================");
+    println!("* Fresh-origin pacing estimate, excludes prior admission debt. Body sizes exclude headers.");
     println!("ZINC-CORE PERFORMANCE SCORECARD (Esplora batch_outspends=true, parallel=5, stop_gap=20, real pacer active)");
     println!("========================================================================================================================");
     println!(
         "| {:<28} | {:<22} | {:>5} | {:>5} | {:>5} | {:>10} | {:>7} | {:>9} | Notes",
-        "Persona", "Operation", "Espl", "Ord", "Total", "Wire", "Paced", "Measured"
+        "Persona", "Operation", "Espl", "Ord", "Total", "Responses", "Est.*", "Measured"
     );
     println!(
         "|{:-<30}|{:-<24}|{:-<7}|{:-<7}|{:-<7}|{:-<12}|{:-<9}|{:-<11}|{:-<24}",
@@ -1311,5 +1374,139 @@ async fn zinc_core_performance_scorecard() {
     let reports = futures_util::future::join_all(personas.into_iter().map(run_persona)).await;
     for report in reports {
         print!("{report}");
+    }
+}
+
+/// Matched fixtures vary one dimension at a time. Use isolated origins for
+/// cold reads, then keep the actual pacer and wallet alive across transitions.
+#[tokio::test]
+#[ignore = "Manual scaling scorecard; loopback HTTP with real client pacing"]
+async fn scaling_perf_scorecard() {
+    for (label, scripts, retired, witness_bytes, batch) in [
+        ("S1 control", 1, 0, 64, true),
+        ("S2 custom Esplora", 1, 0, 64, false),
+        ("S3 reused address", 1, 320, 64, true),
+        ("S4 large witnesses", 1, 0, 131_072, true),
+        ("S5 rotating", 128, 0, 64, true),
+    ] {
+        let mut wallet = new_dual_wallet(77, scripts == 1, None);
+        let live = 64usize.max(scripts);
+        let mut fixture = MockChain::new(300);
+        for i in 0..retired + live {
+            let addr = wallet.peek_payment_address((i % scripts) as u32).unwrap();
+            let spk = addr.script_pubkey();
+            let mut tx = make_tx(
+                i as u32 + 1,
+                vec![TxOut {
+                    value: Amount::from_sat(20_000),
+                    script_pubkey: spk.clone(),
+                }],
+            );
+            tx.input[0].witness = bitcoin::Witness::from_slice(&[vec![0x33; witness_bytes]]);
+            let start = 10_000_000_100 + i as u64 * 50_000;
+            fixture.add_funding_tx(
+                tx,
+                Some(300),
+                vec![(
+                    0,
+                    addr.to_string(),
+                    vec![],
+                    vec![],
+                    vec![(start, start + 20_000)],
+                )],
+            );
+            if i < retired {
+                fixture.retire(&sha256::Hash::hash(spk.as_bytes()).to_string());
+            }
+        }
+        assert_eq!(fixture.utxos_by_scripthash.len(), scripts);
+        let chain = Arc::new(Mutex::new(fixture));
+        let (base, bh, _bg) = spawn_server(chain.clone(), false).await;
+        let (ord, oh, _og) = spawn_server(chain.clone(), true).await;
+        println!("\n{label} scripts={scripts} live={live} retired={retired} witness_bytes_each={witness_bytes} batch_outspends={batch}");
+        for phase in ["first", "tip_only", "retire_48"] {
+            if phase == "retire_48" && witness_bytes == 64 {
+                break;
+            }
+            if phase != "first" {
+                let mut guard = chain.lock().unwrap();
+                guard.advance_tip();
+                if phase == "retire_48" {
+                    let sh = guard.utxos_by_scripthash.keys().next().unwrap().clone();
+                    for _ in 0..48 {
+                        guard.retire(&sh);
+                    }
+                }
+            }
+            let before = wallet.wallet_data_generation();
+            let start = Instant::now();
+            run_esplora_and_ord_sync(&mut wallet, &base, &ord, true, batch).await;
+            let elapsed = start.elapsed();
+            let (e, o) = chain.lock().unwrap().take_metrics();
+            let expected = if phase == "retire_48" {
+                live - 48
+            } else {
+                live
+            };
+            let inventory = |w: &ZincWallet| {
+                w.list_utxos()
+                    .into_iter()
+                    .map(|coin| (format!("{}:{}", coin.txid, coin.vout), coin.value_sats))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let wanted = chain
+                .lock()
+                .unwrap()
+                .utxos_by_outpoint
+                .iter()
+                .map(|(op, u)| (op.clone(), u.value))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(wanted.len(), expected);
+            assert_eq!(inventory(&wallet), wanted);
+            if batch {
+                assert!(
+                    e.counts
+                        .get("GET /txs/outspends")
+                        .copied()
+                        .unwrap_or_default()
+                        <= expected.div_ceil(50)
+                );
+                assert!(!e.counts.contains_key("GET /tx/{id}/outspend/{v}"));
+            } else {
+                assert!(!e.counts.contains_key("GET /txs/outspends"));
+            }
+            let start = Instant::now();
+            let snapshot = serde_json::to_string(&wallet.export_changeset().unwrap()).unwrap();
+            let export = start.elapsed();
+            let start = Instant::now();
+            let restored = new_dual_wallet(77, scripts == 1, Some(&snapshot));
+            let hydrate = start.elapsed();
+            assert_eq!(inventory(&restored), wanted);
+            println!("  {phase} live={expected} elapsed_ms={} requests={} response_bytes={} post_bytes={} output_items={} snapshot_bytes={} export_us={} hydrate_us={} wallet_generation_changed={}\n    {} | {}",
+                elapsed.as_millis(), e.total_requests() + o.total_requests(), e.bytes + o.bytes, o.posted_bytes, o.output_items, snapshot.len(),
+                export.as_micros(), hydrate.as_micros(), before != wallet.wallet_data_generation(), e.summary(), o.summary());
+            if scripts > 1 && phase == "first" {
+                let cap = wallet
+                    .capture_idle_refresh(&base, &ord)
+                    .expect("rotating idle capture");
+                let start = Instant::now();
+                let obs = cap.fetch().await;
+                assert!(!wallet.apply_idle_refresh_observation(obs));
+                let (e, o) = chain.lock().unwrap().take_metrics();
+                println!(
+                    "  first_idle_observation elapsed_ms={} stats_requests={} funded_scripts={} | {} | {}",
+                    start.elapsed().as_millis(),
+                    e.counts
+                        .get("GET /scripthash/{h}")
+                        .copied()
+                        .unwrap_or_default(),
+                    scripts,
+                    e.summary(),
+                    o.summary()
+                );
+            }
+        }
+        bh.abort();
+        oh.abort();
     }
 }
