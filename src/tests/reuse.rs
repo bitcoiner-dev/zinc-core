@@ -748,3 +748,40 @@ fn captures_more_than_512_confirmed_funding_hints_within_prevout_budget() {
     let prepared = w.prepare_esplora_requests(false);
     assert_eq!(prepared.taproot.bodies.len(), 1_000);
 }
+
+#[tokio::test]
+async fn retired_hints_require_exact_fresh_status_and_preserve_prevouts() {
+    let (w, tx) = funded();
+    let id = tx.compute_txid();
+    let mut server = mockito::Server::new_with_opts_async(Default::default()).await;
+    let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+    let client = crate::builder::configured_esplora_client(&server.url()).unwrap();
+    for (code, hash, expected) in [(200, 7, 1), (200, 9, 0), (404, 7, 0), (501, 7, 0)] {
+        server.reset();
+        let call = server
+            .mock("GET", format!("/tx/{id}/status").as_str())
+            .with_status(code)
+            .with_body(
+                json!({"confirmed":true,"block_height":200,"block_time":1000,
+                "block_hash":format!("{hash:02x}").repeat(32)})
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let mut request = w.prepare_esplora_requests(false);
+        let result = crate::current_state::reuse::refresh_retired(
+            &client,
+            &mut request.taproot.bodies,
+            &[id],
+            &Default::default(),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.txs.len(), expected);
+        assert_eq!(result.anchors.len(), expected);
+        assert_eq!(result.txouts.len(), expected);
+        call.assert_async().await;
+    }
+}

@@ -191,6 +191,8 @@ pub struct ZincWallet {
     pub(crate) activity_pages: std::collections::BTreeMap<String, crate::history::TransactionPage>,
     pub(crate) current_state: Option<crate::current_state::CurrentStateSnapshot>,
     #[cfg(feature = "network")]
+    pub(crate) ord_state: crate::ordinals::reconciliation::OrdState,
+    #[cfg(feature = "network")]
     pub(crate) idle_refresh: crate::idle_refresh::IdleRefreshState,
     pub(crate) dapp_read_generation: u64,
     pub(crate) authorization_reviews:
@@ -809,6 +811,10 @@ impl ZincWallet {
     }
 
     pub(crate) fn invalidate_asset_state(&mut self) {
+        #[cfg(feature = "network")]
+        {
+            self.ord_state = Default::default();
+        }
         self.cancellation_input_assets = None;
         let changed = self.ordinals_verified
             || self.ordinals_metadata_complete

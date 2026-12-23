@@ -9,6 +9,7 @@ use ordinals::{Epoch, Rarity, Sat};
 use reqwest::Client;
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 pub(crate) const INSCRIPTIONS_BATCH: usize = 100;
 const INSCRIPTIONS_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
@@ -190,6 +191,19 @@ pub struct AddressAssetSnapshot {
     /// Aggregated rune balances for the address, when provided by the ord endpoint.
     pub rune_balances: Vec<RuneBalance>,
 }
+
+// Only the derived classification of a confirmed coin survives reconciliation.
+// Never retain provider JSON, sat ranges, addresses, spend status or totals.
+pub(super) struct Classification {
+    pub(super) outpoint: String,
+    value: Option<u64>,
+    protected: bool,
+    rare: Option<RareSatSummary>,
+    inscriptions: Vec<String>,
+    runes: Vec<RuneBalance>,
+}
+
+pub(super) type Classifications = Vec<Arc<Classification>>;
 
 #[derive(Deserialize)]
 struct OutputResponse {
@@ -1331,7 +1345,7 @@ impl OrdClient {
         &self,
         outpoints: &[String],
     ) -> Result<ResolvedAssets, OrdError> {
-        self.resolve_assets_for_outpoints_inner(outpoints, None, None, None, None)
+        self.resolve_assets_for_outpoints_inner(outpoints, None, None, None, None, &mut Vec::new())
             .await
     }
 
@@ -1353,8 +1367,15 @@ impl OrdClient {
             }
         }
         let outpoints: Vec<String> = utxos.iter().map(|(outpoint, _)| outpoint.clone()).collect();
-        self.resolve_assets_for_outpoints_inner(&outpoints, Some(&expected), None, None, None)
-            .await
+        self.resolve_assets_for_outpoints_inner(
+            &outpoints,
+            Some(&expected),
+            None,
+            None,
+            None,
+            &mut Vec::new(),
+        )
+        .await
     }
 
     pub(crate) async fn resolve_assets_for_owned_utxos(
@@ -1363,7 +1384,7 @@ impl OrdClient {
         scripts: &HashMap<String, bitcoin::ScriptBuf>,
         network: bitcoin::Network,
     ) -> Result<ResolvedAssets, OrdError> {
-        self.resolve_wallet_outputs(utxos, scripts, network, None, None)
+        self.resolve_wallet_outputs(utxos, scripts, network, None, None, &mut Vec::new())
             .await
     }
 
@@ -1374,6 +1395,7 @@ impl OrdClient {
         network: bitcoin::Network,
         identities: Option<&Identities>,
         cached_inscriptions: Option<&CachedInscriptions>,
+        classes: &mut Classifications,
     ) -> Result<ResolvedAssets, OrdError> {
         let expected: HashMap<String, u64> = utxos.iter().cloned().collect();
         if expected.len() != utxos.len() || scripts.len() != expected.len() {
@@ -1386,6 +1408,7 @@ impl OrdClient {
             Some((scripts, network)),
             identities,
             cached_inscriptions,
+            classes,
         )
         .await
     }
@@ -1398,8 +1421,9 @@ impl OrdClient {
         expected_scripts: Option<(&HashMap<String, bitcoin::ScriptBuf>, bitcoin::Network)>,
         identities: Option<&Identities>,
         cached_inscriptions: Option<&CachedInscriptions>,
+        classes: &mut Classifications,
     ) -> Result<ResolvedAssets, OrdError> {
-        if outpoints.is_empty() {
+        if outpoints.is_empty() && classes.is_empty() {
             return Ok(ResolvedAssets::default());
         }
 
@@ -1499,25 +1523,39 @@ impl OrdClient {
             }
         }
 
-        // 2. Derive protected set + inscription ids + rune balances from the bulk entries.
-        let mut protected_outpoints: HashSet<_> = rare_sat_outpoints.keys().copied().collect();
+        // Coverage above is strictly for the delta. Rebuild aggregate state
+        // over the union, including cross-batch duplicate and metadata checks.
+        for entry in entries {
+            let protected = if expected_values.is_some() {
+                !entry.inscriptions.is_empty() || value_has_entries(&entry.runes)
+            } else {
+                entry.has_protected_assets()
+            };
+            let outpoint = entry.outpoint.unwrap_or_default();
+            let rare = outpoint
+                .parse::<OutPoint>()
+                .ok()
+                .and_then(|op| rare_sat_outpoints.remove(&op));
+            classes.push(Arc::new(Classification {
+                outpoint,
+                value: entry.value,
+                protected,
+                rare,
+                inscriptions: entry.inscriptions,
+                runes: parse_runes_balances_value(&entry.runes),
+            }));
+        }
+        let mut protected_outpoints = HashSet::new();
         let mut inscription_ids: Vec<String> = Vec::new();
         let mut rune_balances: Vec<RuneBalance> = Vec::new();
-        // Per-outpoint rune amounts, still keyed by NAME (ord's /outputs shape).
         let mut outpoint_rune_names: Vec<(OutPoint, Vec<(String, u128)>)> = Vec::new();
-        for e in &entries {
-            let outpoint = e
-                .outpoint
-                .as_deref()
-                .and_then(|s| s.parse::<OutPoint>().ok());
-            // Trusted values have already gone through full validation and
-            // classification. The outpoint-only API still classifies here.
-            let protected = if expected_values.is_some() {
-                !e.inscriptions.is_empty() || value_has_entries(&e.runes)
-            } else {
-                e.has_protected_assets()
-            };
-            if protected {
+        for e in classes.iter() {
+            let outpoint = e.outpoint.parse::<OutPoint>().ok();
+            if let (Some(op), Some(summary)) = (outpoint, &e.rare) {
+                rare_sat_outpoints.insert(op, summary.clone());
+                protected_outpoints.insert(op);
+            }
+            if e.protected {
                 if let Some(op) = outpoint {
                     protected_outpoints.insert(op);
                 }
@@ -1531,10 +1569,10 @@ impl OrdClient {
                 return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
             }
             inscription_ids.extend(e.inscriptions.iter().cloned());
-            let entry_balances = parse_runes_balances_value(&e.runes);
+            let entry_balances = &e.runes;
             if let Some(op) = outpoint {
                 let mut held: Vec<(String, u128)> = Vec::new();
-                for balance in &entry_balances {
+                for balance in entry_balances {
                     let Ok(amount) = balance.amount.parse::<u128>() else {
                         return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
                     };
@@ -1544,7 +1582,7 @@ impl OrdClient {
                     outpoint_rune_names.push((op, held));
                 }
             }
-            rune_balances.extend(entry_balances);
+            rune_balances.extend(entry_balances.iter().cloned());
         }
 
         // 2b. Resolve metadata (incl. the ID the runestone protocol uses) for
@@ -1572,15 +1610,11 @@ impl OrdClient {
         // fail closed immediately and checkpoint-verified inscriptions on unchanged
         // outpoints can reuse cached metadata without a network round-trip.
         let mut locations = HashMap::new();
-        for entry in &entries {
+        for entry in classes.iter() {
             for id in &entry.inscriptions {
-                let op = entry
-                    .outpoint
-                    .as_deref()
-                    .and_then(|op| op.parse::<OutPoint>().ok())
-                    .ok_or_else(|| {
-                        OrdError::invalid_response(BackendOperationV1::InscriptionDetails)
-                    })?;
+                let op = entry.outpoint.parse::<OutPoint>().map_err(|_| {
+                    OrdError::invalid_response(BackendOperationV1::InscriptionDetails)
+                })?;
                 if locations.insert(id.as_str(), (op, entry.value)).is_some() {
                     return Err(OrdError::invalid_response(
                         BackendOperationV1::InscriptionDetails,

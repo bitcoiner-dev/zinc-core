@@ -1114,6 +1114,14 @@ async fn run_persona(spec: PersonaSpec) -> String {
         ),
     );
 
+    assert_eq!(o_m.output_items, reopened.classified_outpoints.len());
+    let previous_inscriptions = reopened.inscriptions.clone();
+    let previous_balances = reopened.rune_balances.clone();
+    let previous_runes = reopened.outpoint_runes.clone();
+    let previous_rare = reopened.rare_sat_outpoints.clone();
+    let previous_protected = reopened.inscribed_utxos.clone();
+    let previous_classified = reopened.classified_outpoints.clone();
+
     // Op C: Warm new-block refresh (+1 block, 1 new small BTC receive on payment addr)
     {
         let mut guard = chain.lock().unwrap();
@@ -1149,6 +1157,19 @@ async fn run_persona(spec: PersonaSpec) -> String {
     .await;
     let nb_ms = t_nb.elapsed().as_secs_f64() * 1000.0;
     let (e_m, o_m) = chain.lock().unwrap().take_metrics();
+    assert_eq!(o_m.output_items, 1, "{label}");
+    assert_eq!(reopened.inscriptions, previous_inscriptions);
+    assert_eq!(reopened.rune_balances, previous_balances);
+    assert_eq!(reopened.outpoint_runes, previous_runes);
+    assert!(previous_rare
+        .iter()
+        .all(|(op, summary)| reopened.rare_sat_outpoints.get(op) == Some(summary)));
+    assert!(previous_protected.is_subset(&reopened.inscribed_utxos));
+    assert!(previous_classified.is_subset(&reopened.classified_outpoints));
+    assert_eq!(
+        reopened.classified_outpoints.len(),
+        previous_classified.len() + 1
+    );
     format_op(
         &mut out,
         &label,
@@ -1187,6 +1208,7 @@ async fn run_persona(spec: PersonaSpec) -> String {
         .await;
         let armed = reopened.finish_idle_refresh();
         let (e, o) = chain.lock().unwrap().take_metrics();
+        assert_eq!(o.output_items, 0);
         format_op(
             &mut out,
             &label,
@@ -1463,6 +1485,12 @@ async fn scaling_perf_scorecard() {
                 .collect::<BTreeMap<_, _>>();
             assert_eq!(wanted.len(), expected);
             assert_eq!(inventory(&wallet), wanted);
+            assert_eq!(o.output_items, if phase == "first" { expected } else { 0 });
+            assert_eq!(wallet.classified_outpoints.len(), expected);
+            if phase == "retire_48" {
+                assert_eq!(e.counts.get("GET /tx/{id}/status"), Some(&48));
+                assert!(!e.counts.contains_key("GET /tx/{id}"));
+            }
             if batch {
                 assert!(
                     e.counts

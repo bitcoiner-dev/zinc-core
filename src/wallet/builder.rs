@@ -459,6 +459,8 @@ impl WalletBuilder {
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
             #[cfg(feature = "network")]
+            ord_state: Default::default(),
+            #[cfg(feature = "network")]
             idle_refresh: Default::default(),
             sale_reviews: Default::default(),
             authorization_reviews: Default::default(),
@@ -632,6 +634,8 @@ impl WalletBuilder {
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            #[cfg(feature = "network")]
+            ord_state: Default::default(),
             #[cfg(feature = "network")]
             idle_refresh: Default::default(),
             sale_reviews: Default::default(),

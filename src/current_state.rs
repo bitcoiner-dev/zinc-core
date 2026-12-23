@@ -187,6 +187,8 @@ impl ZincWallet {
     ) -> Result<Vec<String>, String> {
         let timing =
             crate::startup_diagnostics::Span::phase(crate::startup_diagnostics::Phase::Apply);
+        #[cfg(feature = "network")]
+        let prior = std::mem::take(&mut self.ord_state);
         if self.payment_wallet.is_some() != payment.is_some() {
             return Err("Current-state update must cover both wallet roles".into());
         }
@@ -301,7 +303,10 @@ impl ZincWallet {
         self.prune_retired_assets(old.as_ref());
         self.mark_current_scripts_used();
         #[cfg(feature = "network")]
-        self.idle_refresh.base_applied(provider);
+        {
+            self.ord_state = prior.after_read(provider.as_deref());
+            self.idle_refresh.base_applied(provider);
+        }
         #[cfg(not(feature = "network"))]
         let _ = provider;
         timing.finish();
@@ -709,7 +714,7 @@ async fn fetch_role_with_shared_chain(
 ) -> Result<CurrentStateUpdate, CurrentStateError> {
     let EsploraRequest {
         request,
-        bodies,
+        mut bodies,
         previous,
     } = request;
     let parallel_requests = parallel_requests.min(8);
@@ -845,6 +850,14 @@ async fn fetch_role_with_shared_chain(
 
     // Deliberately do NOT put scripts into this BDK request: doing so invokes
     // its unbounded address-history traversal even for an incremental sync.
+    let retired = reuse::refresh_retired(
+        client,
+        &mut bodies,
+        &monitored_txids,
+        &funding_statuses,
+        parallel_requests,
+    )
+    .await?;
     let mut funding = SyncRequest::<()>::builder_at(start_time).txids(monitored_txids);
     if let Some(tip) = chain_tip {
         funding = funding.chain_tip(tip);
@@ -854,7 +867,7 @@ async fn fetch_role_with_shared_chain(
     // Each funding outpoint already has a fresh positive spend check.
     // BDK still reads other monitored txids and reconciles the complete set
     // of anchors in one chain update. Nothing is applied on partial success.
-    let update = funding::read_with_script_candidates(
+    let mut update = funding::read_with_script_candidates(
         bodies,
         &script_candidates,
         batch_outspends,
@@ -865,6 +878,7 @@ async fn fetch_role_with_shared_chain(
         start_time,
     )
     .await?;
+    update.extend(retired);
     let response = bdk_esplora::sync_with_funding_shared(
         client,
         funding.build(),

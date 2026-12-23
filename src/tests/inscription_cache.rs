@@ -439,3 +439,75 @@ async fn sealed_inscriptions_require_authentication_and_live_proof_after_reopeni
     changed.assert_async().await;
     assert_eq!(moved.inscriptions()[0].satpoint.outpoint.vout, 1);
 }
+
+fn complete_base(wallet: &mut ZincWallet, tx: &Transaction, include: &[u32], provider: &str) {
+    let mut base = update(wallet, tx, include);
+    base.esplora_provider = Some(provider.into());
+    wallet.apply_current_state(base, None).unwrap();
+}
+
+#[tokio::test]
+async fn incremental_requires_fresh_base_and_matching_checkpoint_even_without_delta() {
+    let (mut wallet, tx) = funded();
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+    complete_base(&mut wallet, &tx, &[0, 1], "base");
+    prime(&mut wallet, &tx, &mut server).await;
+    // No response rows: a second Ord-only read must fail coverage.
+    prepare(&mut server, 200, Some(7), json!([])).await;
+    assert!(read(&wallet, &server).await.is_err());
+
+    complete_base(&mut wallet, &tx, &[0, 1], "base");
+    for hash in [None, Some(8)] {
+        prepare(&mut server, 200, hash, json!([])).await;
+        assert!(read(&wallet, &server).await.is_err());
+    }
+    prepare(&mut server, 200, Some(7), json!([])).await;
+    let late = read(&wallet, &server).await.unwrap();
+    let current = read(&wallet, &server).await.unwrap();
+    wallet.apply_reconciled_ord_holdings(current).unwrap();
+    assert_eq!(wallet.inscriptions.len(), 1);
+    assert!(wallet.apply_reconciled_ord_holdings(late).is_err());
+
+    // Even a same-height read from another provider must start fresh.
+    complete_base(&mut wallet, &tx, &[0, 1], "other");
+    assert!(read(&wallet, &server).await.is_err());
+    prepare(&mut server, 200, Some(7), entries(&tx, &[], &[])).await;
+    let result = read(&wallet, &server).await.unwrap();
+    wallet.apply_reconciled_ord_holdings(result).unwrap();
+    assert!(wallet.inscriptions.is_empty());
+}
+
+#[tokio::test]
+async fn incremental_retires_spent_assets_and_validates_delta_against_survivors() {
+    let (mut wallet, tx) = funded();
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+    complete_base(&mut wallet, &tx, &[0, 1], "base");
+    prime(&mut wallet, &tx, &mut server).await;
+    complete_base(&mut wallet, &tx, &[0], "base");
+    prepare(&mut server, 200, Some(7), json!([])).await;
+    let result = read(&wallet, &server).await.unwrap();
+    wallet.apply_reconciled_ord_holdings(result).unwrap();
+    assert_eq!(wallet.classified_outpoints.len(), 1);
+    assert_eq!(wallet.inscriptions.len(), 1);
+
+    complete_base(&mut wallet, &tx, &[0, 1], "base");
+    let duplicate = entries(&tx, &[], &[insc_id(0)]);
+    for invalid in [json!([]), json!([duplicate[0]]), json!([duplicate[1]])] {
+        prepare(&mut server, 200, Some(7), invalid).await;
+        assert!(read(&wallet, &server).await.is_err());
+    }
+    let valid = entries(&tx, &[], &[]);
+    prepare(&mut server, 200, Some(7), json!([valid[1]])).await;
+    let result = read(&wallet, &server).await.unwrap();
+    wallet.apply_reconciled_ord_holdings(result).unwrap();
+    assert_eq!(wallet.classified_outpoints.len(), 2);
+    complete_base(&mut wallet, &tx, &[1], "base");
+    prepare(&mut server, 200, Some(7), json!([])).await;
+    let result = read(&wallet, &server).await.unwrap();
+    wallet.apply_reconciled_ord_holdings(result).unwrap();
+    assert!(wallet.inscriptions.is_empty());
+    assert!(wallet.inscribed_utxos.is_empty());
+    assert_eq!(wallet.classified_outpoints.len(), 1);
+}

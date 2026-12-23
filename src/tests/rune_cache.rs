@@ -405,3 +405,48 @@ async fn sealed_etchings_recheck_amount_location_and_mintability_after_reopening
     );
     assert!(!reopened.rune_info("100:1").unwrap().mintable);
 }
+
+#[tokio::test]
+async fn incremental_rebuilds_rune_totals_and_rechecks_replaced_checkpoint() {
+    let (mut wallet, tx) = funded();
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+    let apply = |wallet: &mut ZincWallet, include: &[u32], byte| {
+        let mut base = update(wallet, &tx, include);
+        base.esplora_provider = Some("base".into());
+        base.update.chain = Some(
+            wallet
+                .vault_wallet
+                .latest_checkpoint()
+                .get(200)
+                .unwrap()
+                .insert(BlockId {
+                    height: 201,
+                    hash: BlockHash::from_byte_array([byte; 32]),
+                }),
+        );
+        wallet.apply_current_state(base, None).unwrap();
+    };
+    apply(&mut wallet, &[0, 1], 8);
+    prepare(&mut server, 201, Some(8), entries(&tx, held(4), held(9))).await;
+    let first = metadata(&mut server, "TESTRUNE", etching("100:1", "TEST•RUNE"), 1).await;
+    let result = read(&wallet, &server).await.unwrap();
+    wallet.apply_reconciled_ord_holdings(result).unwrap();
+    first.assert_async().await;
+    assert_eq!(wallet.rune_balances()[0].amount, "13");
+
+    apply(&mut wallet, &[1], 8);
+    prepare(&mut server, 201, Some(8), json!([])).await;
+    let result = read(&wallet, &server).await.unwrap();
+    wallet.apply_reconciled_ord_holdings(result).unwrap();
+    assert_eq!(wallet.rune_balances()[0].amount, "9");
+    assert_eq!(wallet.outpoint_runes.len(), 1);
+
+    apply(&mut wallet, &[1], 9);
+    let empty = entries(&tx, json!({}), json!({}));
+    prepare(&mut server, 201, Some(9), json!([empty[1]])).await;
+    let result = read(&wallet, &server).await.unwrap();
+    wallet.apply_reconciled_ord_holdings(result).unwrap();
+    assert!(wallet.rune_balances().is_empty());
+    assert!(wallet.outpoint_runes.is_empty());
+}

@@ -3,6 +3,7 @@
 #[cfg(all(feature = "vault", not(target_arch = "wasm32")))]
 mod persistent;
 
+use super::client::Classifications;
 use super::inscription_cache::{self, InscriptionCache};
 use super::rune_cache::{self, RuneCache};
 use super::{OrdClient, OrdError, ResolvedAssets};
@@ -14,6 +15,79 @@ use bdk_wallet::KeychainKind;
 use bitcoin::{Network, OutPoint, ScriptBuf};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+type Coin = (Option<u32>, u64, ScriptBuf);
+
+// A successful complete base apply opens one reconciliation. A new apply,
+// reset or invalidation retires its token even at the same tip and timestamp.
+#[derive(Default, Clone)]
+pub(crate) struct OrdState {
+    read: Option<Arc<str>>,
+    previous: Option<Arc<Snapshot>>,
+}
+
+struct Snapshot {
+    base: Arc<str>,
+    ord: String,
+    network: Network,
+    account_generation: u64,
+    anchor: bdk_chain::BlockId,
+    coins: HashMap<String, Coin>,
+    classes: Classifications,
+}
+
+impl OrdState {
+    pub(crate) fn after_read(self, provider: Option<&str>) -> Self {
+        let Some(base) = provider else {
+            return Self::default();
+        };
+        Self {
+            read: Some(Arc::from(base)),
+            previous: self
+                .previous
+                .filter(|snapshot| self.read.is_none() && snapshot.base.as_ref() == base),
+        }
+    }
+
+    fn same_read(&self, other: &Self) -> bool {
+        match (&self.read, &other.read) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl OrdChainContext {
+    fn retained(&self, provider: &str) -> Classifications {
+        let Some(previous) = &self.state.previous else {
+            return Vec::new();
+        };
+        if self.state.read.is_none()
+            || previous.ord != provider
+            || previous.network != self.network
+            || previous.account_generation != self.account_generation
+            || self
+                .tip
+                .get(previous.anchor.height)
+                .is_none_or(|cp| cp.block_id() != previous.anchor)
+        {
+            return Vec::new();
+        }
+        previous
+            .classes
+            .iter()
+            .filter(|class| {
+                self.outputs.get(&class.outpoint).is_some_and(|coin| {
+                    coin.0
+                        .is_some_and(|height| height <= previous.anchor.height)
+                        && previous.coins.get(&class.outpoint) == Some(coin)
+                })
+            })
+            .cloned()
+            .collect()
+    }
+}
 
 /// Opaque owned-output context captured by the trusted wallet, not a display cache.
 /// It deliberately has no serialization, Debug output or public constructor.
@@ -27,7 +101,8 @@ pub struct OrdChainContext {
     tip: bdk_chain::CheckPoint,
     etchings: Option<Arc<RuneCache>>,
     inscriptions: Option<Arc<InscriptionCache>>,
-    outputs: HashMap<String, (Option<u32>, u64, ScriptBuf)>,
+    outputs: HashMap<String, Coin>,
+    state: OrdState,
 }
 
 /// Complete classification bound to the chain context that requested it.
@@ -35,6 +110,7 @@ pub struct ReconciledOrdHoldings {
     provider: String,
     context: OrdChainContext,
     assets: ResolvedAssets,
+    classes: Classifications,
     classified: HashSet<OutPoint>,
     ord_height: u32,
     verified_etchings: Option<Arc<RuneCache>>,
@@ -97,6 +173,7 @@ impl ZincWallet {
             etchings: self.verified_etchings.clone(),
             inscriptions: self.verified_inscriptions.clone(),
             outputs,
+            state: self.ord_state.clone(),
         }
     }
     /// Atomically apply only the sealed result for this exact wallet and current chain observation.
@@ -114,6 +191,7 @@ impl ZincWallet {
             || context.observed_at != current.observed_at
             || context.wallet_height != current.wallet_height
             || context.tip.block_id() != current.tip.block_id()
+            || !context.state.same_read(&current.state)
             || context.outputs != current.outputs
         {
             return Err("Stale Ord reconciliation result".into());
@@ -132,6 +210,18 @@ impl ZincWallet {
         )?;
         self.verified_etchings = result.verified_etchings;
         self.verified_inscriptions = result.verified_inscriptions;
+        self.ord_state = OrdState::default();
+        if let Some(base) = context.state.read.filter(|_| !result.classes.is_empty()) {
+            self.ord_state.previous = Some(Arc::new(Snapshot {
+                base,
+                ord: provider.clone(),
+                network: context.network,
+                account_generation: context.account_generation,
+                anchor: context.tip.block_id(),
+                coins: context.outputs,
+                classes: result.classes,
+            }));
+        }
         self.idle_refresh.ord_applied(provider);
         Ok(count)
     }
@@ -179,14 +269,29 @@ impl OrdClient {
                 pending.insert(op.parse().map_err(|_| OrdError::InvalidRequest)?);
             }
         }
-        // Stable request ordering makes diagnostics reproducible without exposing keys.
-        queryable.sort_by(|a, b| a.0.cmp(&b.0));
-        let classified = queryable
+        let classified: HashSet<OutPoint> = queryable
             .iter()
             .map(|(op, _)| op.parse().map_err(|_| OrdError::InvalidRequest))
             .collect::<Result<_, _>>()?;
         let provider = self.configured_base_url();
         let at_tip = context.wallet_height > 0 && ord_height >= context.wallet_height;
+        let incremental = at_tip && context.state.read.is_some() && !queryable.is_empty();
+        let mut classes = if incremental {
+            context.retained(provider)
+        } else {
+            Vec::new()
+        };
+        let reused = !classes.is_empty();
+        if reused {
+            for class in &classes {
+                scripts
+                    .remove(&class.outpoint)
+                    .ok_or(OrdError::InvalidRequest)?;
+            }
+            queryable.retain(|(op, _)| scripts.contains_key(op));
+        }
+        // Sort only the delta for reproducible requests.
+        queryable.sort_by(|a, b| a.0.cmp(&b.0));
         let cached_etchings = context
             .etchings
             .as_ref()
@@ -205,8 +310,12 @@ impl OrdClient {
                 context.network,
                 Some(cached_etchings.unwrap_or(&empty)),
                 cached_inscriptions,
+                &mut classes,
             )
             .await?;
+        if classes.len() != classified.len() {
+            return Err(OrdError::InvalidRequest);
+        }
         // An etching cannot postdate the confirmed output that holds it.
         for (op, held) in &assets.outpoint_runes {
             let height = context
@@ -233,13 +342,21 @@ impl OrdClient {
         // A checkpoint at or above every etching/inscription commits to their positions.
         // Require Ord and the captured BDK chain to agree after resolving the
         // live outputs. Never publish a cache hit on missing or conflicting proof.
-        let need_checkpoint =
-            at_tip && (!assets.rune_infos.is_empty() || !assets.inscriptions.is_empty());
+        let need_checkpoint = at_tip
+            && (incremental || !assets.rune_infos.is_empty() || !assets.inscriptions.is_empty());
         let checkpoint_matched = if need_checkpoint {
             self.matches_checkpoint(context.tip.block_id()).await?
         } else {
             false
         };
+        if reused && !checkpoint_matched {
+            return Err(OrdError::RareSatProtectionUnverified {
+                reason: "missing-chain-checkpoint",
+            });
+        }
+        if !incremental || !checkpoint_matched {
+            classes.clear();
+        }
         let verified_etchings = if at_tip && !assets.rune_infos.is_empty() {
             if checkpoint_matched {
                 Some(Arc::new(RuneCache::new(
@@ -281,6 +398,7 @@ impl OrdClient {
             context,
             assets,
             classified,
+            classes,
             ord_height,
         })
     }

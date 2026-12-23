@@ -167,3 +167,50 @@ impl KnownBody {
         self.matches_status(fresh).then_some(self.body)
     }
 }
+
+/// Shallow transactions remain monitored after their last output disappears.
+/// Reuse the BDK body only when a fresh status confirms the exact old anchor.
+/// Anything omitted here stays on BDK's ordinary full-transaction path.
+pub(super) async fn refresh_retired(
+    client: &esplora_client::AsyncClient<super::SyncSleeper>,
+    bodies: &mut Bodies,
+    monitored: &[Txid],
+    current: &std::collections::HashMap<Txid, TxStatus>,
+    parallel: usize,
+) -> Result<bdk_chain::TxUpdate<ConfirmationBlockTime>, super::CurrentStateError> {
+    use futures_util::{stream, StreamExt, TryStreamExt};
+    let mut update = bdk_chain::TxUpdate::default();
+    let retired = monitored
+        .iter()
+        .copied()
+        .filter(|id| !current.contains_key(id))
+        .filter_map(|id| bodies.remove(&id).map(|known| (id, known)))
+        .collect::<Vec<_>>();
+    let reads = stream::iter(retired)
+        .map(|(id, known)| async move {
+            match client.get_tx_status(&id).await {
+                Ok(status) if known.matches_status(&status) => Ok(Some((id, known))),
+                Ok(_)
+                | Err(esplora_client::Error::HttpResponse {
+                    status: 404 | 405 | 501,
+                    ..
+                }) => Ok(None),
+                Err(error) => Err(super::CurrentStateError::from(error)),
+            }
+        })
+        .buffer_unordered(parallel);
+    futures_util::pin_mut!(reads);
+    while let Some(result) = reads.try_next().await? {
+        if let Some((id, known)) = result {
+            if known.body.tx.compute_txid() != id {
+                return Err(super::CurrentStateError::Invalid(
+                    "monitored transaction identity mismatch",
+                ));
+            }
+            update.txs.push(known.body.tx);
+            update.txouts.extend(known.body.prevouts);
+            update.anchors.insert((known.anchor, id));
+        }
+    }
+    Ok(update)
+}

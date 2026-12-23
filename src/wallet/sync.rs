@@ -234,6 +234,7 @@ impl ZincWallet {
         #[cfg(feature = "network")]
         if self.primary_address_scope != enabled {
             self.idle_refresh.clear();
+            self.ord_state = Default::default();
         }
         self.primary_address_scope = enabled;
     }
@@ -242,7 +243,10 @@ impl ZincWallet {
     /// incremental). Use for an explicit "rescan" to discover funds beyond the revealed frontier.
     pub fn request_full_rescan(&mut self) {
         #[cfg(feature = "network")]
-        self.idle_refresh.clear();
+        {
+            self.idle_refresh.clear();
+            self.ord_state = Default::default();
+        }
         self.force_next_full = true;
     }
 
@@ -261,6 +265,10 @@ impl ZincWallet {
         vault_update: impl Into<bdk_wallet::Update>,
         payment_update: Option<impl Into<bdk_wallet::Update>>,
     ) -> Result<Vec<String>, String> {
+        #[cfg(feature = "network")]
+        {
+            self.ord_state = Default::default();
+        }
         let vault_update = vault_update.into();
         let payment_update = payment_update.map(Into::into);
 
@@ -398,6 +406,7 @@ impl ZincWallet {
             self.activity_pager = None;
             self.verified_etchings = None;
             self.verified_inscriptions = None;
+            self.ord_state = Default::default();
         }
         self.activity_first_page = None;
         self.activity_pages.clear();
