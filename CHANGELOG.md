@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.8] - 2026-12-23
+
+### Changed
+- Batch hosted Esplora discovery in WASM `discoverImportPath`, `probeChangeActivity`, and `discoverRestorePathBatched` using multi-account 300-address group packing and binary search on active windows, eliminating 400-840 GET scan cliffs while preserving strict fail-closed error handling.
+- Linearize multi-UTXO coin-control and companion transfer builders (`plan_salvage_tx`, `plan_consolidate_tx`, `plan_send_with_salvage_tx`, and inscription transfer input resolution) from `O(K * (T + U + I))` to `O(T + U + I + K)` via single-pass `OutPoint` and inscription indexes.
+
+### Fixed
+- Guard `validate_sat_ranges` and `classify_rare_sats` against OOM/DoS on giant late-epoch sat ranges (such as Epoch 32 ranges with subsidy 1 sat/block) by failing closed once rare-sat count exceeds `MAX_RARE_SAT_LOCATIONS_PER_OUTPUT` (10,000) before allocating location vectors, and make `OutputResponse::has_protected_assets` allocation-free.
+
 ## [0.16.7] - 2026-12-22
 
 ### Fixed
