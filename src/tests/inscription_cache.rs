@@ -405,7 +405,7 @@ async fn sealed_inscriptions_require_authentication_and_live_proof_after_reopeni
     assert!(!context.open_ord_details(&url, "acct", &key, &tampered));
     assert!(context.open_ord_details(&url, "acct", &key, &record));
     assert!(!reopened.ordinals_verified());
-    assert!(reopened.inscriptions().is_empty());
+    assert_eq!(reopened.inscriptions(), []);
     let outputs = entries(&tx, &[insc_id(0)], &[]);
     prepare(&mut server, 200, Some(8), outputs.clone()).await;
     let client = OrdClient::new(url.clone()).with_bulk_inscriptions();
@@ -420,7 +420,7 @@ async fn sealed_inscriptions_require_authentication_and_live_proof_after_reopeni
         .create_async()
         .await;
     let result = client.reconcile_chain_holdings(context).await.unwrap();
-    assert!(reopened.inscriptions().is_empty());
+    assert_eq!(reopened.inscriptions(), []);
     reopened.apply_reconciled_ord_holdings(result).unwrap();
     details.assert_async().await;
     assert_eq!(reopened.inscriptions(), original.inscriptions());
@@ -502,7 +502,7 @@ async fn incremental_requires_fresh_base_and_matching_checkpoint_even_without_de
     prepare(&mut server, 200, Some(7), entries(&tx, &[], &[])).await;
     let result = read(&wallet, &server).await.unwrap();
     wallet.apply_reconciled_ord_holdings(result).unwrap();
-    assert!(wallet.inscriptions.is_empty());
+    assert_eq!(wallet.inscriptions, []);
 }
 
 #[tokio::test]
@@ -534,7 +534,7 @@ async fn incremental_retires_spent_assets_and_validates_delta_against_survivors(
     prepare(&mut server, 200, Some(7), json!([])).await;
     let result = read(&wallet, &server).await.unwrap();
     wallet.apply_reconciled_ord_holdings(result).unwrap();
-    assert!(wallet.inscriptions.is_empty());
+    assert_eq!(wallet.inscriptions, []);
     assert!(wallet.inscribed_utxos.is_empty());
     assert_eq!(wallet.classified_outpoints.len(), 1);
 }

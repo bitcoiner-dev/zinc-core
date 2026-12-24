@@ -388,7 +388,7 @@ async fn sealed_etchings_recheck_amount_location_and_mintability_after_reopening
     let (mut reopened, _) = funded();
     let mut context = reopened.ord_chain_context();
     assert!(context.open_ord_details(&url, "account", &key, &record));
-    assert!(reopened.rune_balances().is_empty());
+    assert_eq!(reopened.rune_balances(), []);
     assert!(!reopened.ordinals_verified());
     prepare(&mut server, 200, Some(7), entries(&tx, json!({}), held(81))).await;
     let info = metadata(&mut server, "TESTRUNE", json!({}), 0).await;
@@ -447,6 +447,6 @@ async fn incremental_rebuilds_rune_totals_and_rechecks_replaced_checkpoint() {
     prepare(&mut server, 201, Some(9), json!([empty[1]])).await;
     let result = read(&wallet, &server).await.unwrap();
     wallet.apply_reconciled_ord_holdings(result).unwrap();
-    assert!(wallet.rune_balances().is_empty());
+    assert_eq!(wallet.rune_balances(), []);
     assert!(wallet.outpoint_runes.is_empty());
 }
