@@ -89,6 +89,10 @@ function reply(path) {
       mempool_stats: path === scriptPath && !present
         ? { ...empty, tx_count: 1, spent_txo_count: 1, spent_txo_sum: 50000 } : empty,
     };
+  if (path === '/tx/' + txid + '/status') {
+    counts.status++;
+    return status;
+  }
   if (path === '/tx/' + txid) {
     counts.tx++;
     return tx;
@@ -125,13 +129,14 @@ function open(state) {
 for (const batch of [true, false]) {
   present = true;
   let w = open();
-  async function read({ bodies = 0, fail = false } = {}) {
-    counts = { tips: 0, utxo: 0, tx: 0, spend: 0 };
+  async function read({ bodies = 0, statuses = 0, fail = false } = {}) {
+    counts = { tips: 0, utxo: 0, tx: 0, status: 0, spend: 0 };
     const pending = w.sync(endpoint, batch);
     if (fail) await assert.rejects(pending);
     else await pending;
     assert.equal(unexpected, false);
     assert.equal(counts.tx, bodies);
+    assert.equal(counts.status, statuses);
     assert.equal(counts.utxo, 1);
     assert.equal(counts.spend, Number(present && amount === 50000));
     // SharedChainReads shares pre-scan and post-scan tip checks across dual roles (2 instead of 4).
@@ -154,7 +159,7 @@ for (const batch of [true, false]) {
     spent = false;
     // BDK continues to monitor the shallow transaction after its output leaves.
     present = false;
-    await read({ bodies: 1 });
+    await read({ statuses: 1 });
     assert.equal(w.get_inscriptions().length, 0);
     assert.equal(w.loadInscriptions(cached), 0);
     assert.equal(w.get_inscriptions().length, 0);
@@ -343,8 +348,15 @@ console.log('PASS bulk Ord rejects incomplete reads and recovers all inscription
   try {
     await instance.sync(endpoint, true);
     assert.equal((await scan(cold))[0].id, runeId);
-    runes = { TESTRUNE: { amount: '18446744073709551618', divisibility: 2, symbol: 'R' } };
+    // A new matching base read permits a single incremental reconciliation.
+    // Unchanged outputs need no POST, but still require the chain proof.
     await instance.sync(endpoint, true);
+    reads = [];
+    await instance.syncOrdinals(ord, true);
+    assert.deepEqual(reads, ['/blockheight', '/blockhash/1']);
+    assert.equal(instance.getRuneBalances()[0].amount, '5');
+    // A subsequent Ord-only reconciliation has to read live holdings again.
+    runes = { TESTRUNE: { amount: '18446744073709551618', divisibility: 2, symbol: 'R' } };
     assert.equal((await scan([]))[0].amount, '18446744073709551618');
     runes.NEW = { amount: 7, divisibility: 2 };
     assert.equal((await scan(['/rune/NEW'])).length, 2);
