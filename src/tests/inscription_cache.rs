@@ -394,6 +394,7 @@ async fn sealed_inscriptions_require_authentication_and_live_proof_after_reopeni
     );
     assert!(!record.windows(10).any(|v| v == b"image/webp"));
     let (mut reopened, _) = funded();
+    complete_base(&mut reopened, &tx, &[0, 1], "base");
     let mut context = reopened.ord_chain_context();
     assert!(!context.open_ord_details(&url, "other", &key, &record));
     assert!(!context.open_ord_details("another-provider", "acct", &key, &record));
@@ -423,6 +424,32 @@ async fn sealed_inscriptions_require_authentication_and_live_proof_after_reopeni
     reopened.apply_reconciled_ord_holdings(result).unwrap();
     details.assert_async().await;
     assert_eq!(reopened.inscriptions(), original.inscriptions());
+
+    // Only the live reconciliation after reopening can seed incremental
+    // classification. A fresh base read and matching Ord hash are still
+    // required, even though this refresh needs no output or detail POST.
+    complete_base(&mut reopened, &tx, &[0, 1], "base");
+    prepare(&mut server, 200, None, json!([])).await;
+    assert!(read(&reopened, &server).await.is_err());
+    server.reset();
+    server
+        .mock("GET", "/blockheight")
+        .with_body("200")
+        .create_async()
+        .await;
+    let proof = server
+        .mock("GET", "/blockhash/200")
+        .with_body("07".repeat(32))
+        .expect(1)
+        .create_async()
+        .await;
+    let incremental = read(&reopened, &server).await.unwrap();
+    reopened.apply_reconciled_ord_holdings(incremental).unwrap();
+    proof.assert_async().await;
+    assert_eq!(reopened.inscriptions(), original.inscriptions());
+    assert!(reopened.ordinals_verified());
+    assert!(reopened.seal_ord_details(&url, "acct", &key).is_some());
+
     let (mut moved, _) = funded();
     let mut context = moved.ord_chain_context();
     assert!(context.open_ord_details(&url, "acct", &key, &record));
