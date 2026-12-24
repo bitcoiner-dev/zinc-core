@@ -376,3 +376,66 @@ async fn export_changeset_and_unverified_reset_never_persist_or_retain_inscripti
     call.assert_async().await;
     assert!(wallet.verified_inscriptions.is_none());
 }
+
+#[cfg(feature = "vault")]
+#[tokio::test]
+async fn sealed_inscriptions_require_authentication_and_live_proof_after_reopening() {
+    let (mut original, tx) = funded();
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
+    let url = server.url();
+    let key = [17u8; 32];
+    assert!(original.seal_ord_details(&url, "acct", &key).is_none());
+    prime(&mut original, &tx, &mut server).await;
+    let record = original.seal_ord_details(&url, "acct", &key).unwrap();
+    assert_ne!(
+        record,
+        original.seal_ord_details(&url, "acct", &key).unwrap()
+    );
+    assert!(!record.windows(10).any(|v| v == b"image/webp"));
+    let (mut reopened, _) = funded();
+    let mut context = reopened.ord_chain_context();
+    assert!(!context.open_ord_details(&url, "other", &key, &record));
+    assert!(!context.open_ord_details("another-provider", "acct", &key, &record));
+    assert!(!context.open_ord_details(&url, "acct", &[18; 32], &record));
+    assert!(!context.open_ord_details(&url, "acct", &key, &record[..17]));
+    let mut tampered = record.clone();
+    tampered[13] ^= 1;
+    assert!(!context.open_ord_details(&url, "acct", &key, &tampered));
+    assert!(context.open_ord_details(&url, "acct", &key, &record));
+    assert!(!reopened.ordinals_verified());
+    assert!(reopened.inscriptions().is_empty());
+    let outputs = entries(&tx, &[insc_id(0)], &[]);
+    prepare(&mut server, 200, Some(8), outputs.clone()).await;
+    let client = OrdClient::new(url.clone()).with_bulk_inscriptions();
+    assert!(client.reconcile_chain_holdings(context).await.is_err());
+    assert!(!reopened.ordinals_verified());
+    let mut context = reopened.ord_chain_context();
+    assert!(context.open_ord_details(&url, "acct", &key, &record));
+    prepare(&mut server, 200, Some(7), outputs).await;
+    let details = server
+        .mock("POST", "/inscriptions")
+        .expect(0)
+        .create_async()
+        .await;
+    let result = client.reconcile_chain_holdings(context).await.unwrap();
+    assert!(reopened.inscriptions().is_empty());
+    reopened.apply_reconciled_ord_holdings(result).unwrap();
+    details.assert_async().await;
+    assert_eq!(reopened.inscriptions(), original.inscriptions());
+    let (mut moved, _) = funded();
+    let mut context = moved.ord_chain_context();
+    assert!(context.open_ord_details(&url, "acct", &key, &record));
+    prepare(&mut server, 200, Some(7), entries(&tx, &[], &[insc_id(0)])).await;
+    let changed = server
+        .mock("POST", "/inscriptions")
+        .with_body(json!([insc_detail(&insc_id(0), 10, &tx, 1, 3)]).to_string())
+        .expect(1)
+        .create_async()
+        .await;
+    moved
+        .apply_reconciled_ord_holdings(client.reconcile_chain_holdings(context).await.unwrap())
+        .unwrap();
+    changed.assert_async().await;
+    assert_eq!(moved.inscriptions()[0].satpoint.outpoint.vout, 1);
+}

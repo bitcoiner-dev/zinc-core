@@ -47,9 +47,8 @@ struct Context {
     binding: Binding,
     invalidation_epoch: u64,
     chain_generation: u64,
-    // Activity first-page publication advances this hint even for identical
-    // rows. Conservatively retain the gate: probe-only budgets target idle
-    // Home, not every Activity-visible cycle.
+    // The presentation generation also changes for a new Activity cursor.
+    // Only confirmed display-only publication may advance a matching baseline.
     wallet_generation: u64,
     asset_generation: u64,
     base_serial: u64,
@@ -182,6 +181,18 @@ impl IdleRefreshState {
     pub(crate) fn read_identity(&self) -> (std::sync::Arc<()>, u64) {
         (self.instance.clone(), self.invalidation_epoch)
     }
+    // Do not modify an in-flight capture, candidate or notification checkpoint.
+    // The next periodic probe must still verify both tips and every script.
+    pub(crate) fn published_confirmed_page(&mut self, endpoint: &str, previous: u64) {
+        if let Some(baseline) = &mut self.baseline {
+            if baseline.context.wallet_generation == previous
+                && baseline.context.binding.esplora == endpoint.trim_end_matches('/')
+            {
+                baseline.context.wallet_generation = previous.wrapping_add(1);
+            }
+        }
+    }
+
     pub(crate) fn base_applied(&mut self, provider: Option<String>) {
         self.base_serial = self.base_serial.wrapping_add(1);
         self.base_provider = provider;

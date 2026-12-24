@@ -1,5 +1,8 @@
 //! Sealed reconciliation of Ord classification with a trusted current-chain snapshot.
 //! No host-provided observation can construct or mutate this proof.
+#[cfg(all(feature = "vault", not(target_arch = "wasm32")))]
+mod persistent;
+
 use super::inscription_cache::{self, InscriptionCache};
 use super::rune_cache::{self, RuneCache};
 use super::{OrdClient, OrdError, ResolvedAssets};

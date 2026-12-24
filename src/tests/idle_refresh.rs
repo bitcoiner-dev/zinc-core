@@ -914,7 +914,7 @@ async fn custom_transport_provenance_never_seals_a_direct_probe_provider() {
 }
 
 #[tokio::test]
-async fn identical_activity_page_publication_conservatively_forces_a_full_refresh() {
+async fn confirmed_activity_preserves_probes_but_changed_or_pending_history_retires_them() {
     let (mut wallet, mut server, tx) = prepared("empty").await;
     establish(&mut wallet, &mut server, tx.as_ref(), "empty").await;
     let generation = wallet.wallet_data_generation();
@@ -930,10 +930,29 @@ async fn identical_activity_page_publication_conservatively_forces_a_full_refres
     assert!(wallet.wallet_data_generation() > generation);
     assert_eq!(wallet.chain_state_generation(), chain_generation);
     assert_eq!(wallet.asset_data_generation(), asset_generation);
-    assert!(
-        !probe(&mut wallet, &mut server, "").await,
-        "first version preserves the publication-generation gate even for identical history rows"
-    );
+    assert!(probe(&mut wallet, &mut server, "").await);
+    let pager = wallet.prepare_activity_page(&server.url(), None).unwrap();
+    wallet.retain_activity_page(pager, &page).unwrap();
+    assert!(probe(&mut wallet, &mut server, "").await);
+    let mut changed = page;
+    changed.items.push(crate::history::TxItem {
+        txid: "00".repeat(32),
+        amount_sats: 10,
+        fee_sats: 0,
+        confirmation_time: Some(1),
+        tx_type: "receive".into(),
+        inscriptions: vec![],
+        parent_txids: vec![],
+        index: 0,
+    });
+    let pager = wallet.prepare_activity_page(&server.url(), None).unwrap();
+    wallet.retain_activity_page(pager, &changed).unwrap();
+    assert!(!probe(&mut wallet, &mut server, "").await);
+    establish(&mut wallet, &mut server, tx.as_ref(), "empty").await;
+    changed.items[0].confirmation_time = None;
+    let pager = wallet.prepare_activity_page(&server.url(), None).unwrap();
+    wallet.retain_activity_page(pager, &changed).unwrap();
+    assert!(!probe(&mut wallet, &mut server, "").await);
 }
 
 #[tokio::test]

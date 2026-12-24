@@ -13,7 +13,7 @@ pub(super) fn invalid() -> OrdError {
     OrdError::invalid_response(BackendOperationV1::InscriptionDetails)
 }
 
-/// RAM-only inscription metadata cache bounded by the current holdings and
+/// Verified inscription metadata cache bounded by the current holdings and
 /// anchored to the last verified chain checkpoint. A missing or replaced
 /// checkpoint, provider switch, or outpoint/value change forces a live read.
 pub(crate) struct InscriptionCache {

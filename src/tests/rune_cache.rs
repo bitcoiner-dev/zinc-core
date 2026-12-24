@@ -375,3 +375,33 @@ async fn lagging_indexer_bypasses_even_a_retained_checkpoint_and_does_not_seed_r
         assert_eq!(wallet.rune_balances()[0].amount, "9");
     }
 }
+
+#[cfg(feature = "vault")]
+#[tokio::test]
+async fn sealed_etchings_recheck_amount_location_and_mintability_after_reopening() {
+    let (mut original, tx) = funded();
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    prime(&mut original, &tx, &mut server).await;
+    let url = server.url();
+    let key = [42u8; 32];
+    let record = original.seal_ord_details(&url, "account", &key).unwrap();
+    let (mut reopened, _) = funded();
+    let mut context = reopened.ord_chain_context();
+    assert!(context.open_ord_details(&url, "account", &key, &record));
+    assert!(reopened.rune_balances().is_empty());
+    assert!(!reopened.ordinals_verified());
+    prepare(&mut server, 200, Some(7), entries(&tx, json!({}), held(81))).await;
+    let info = metadata(&mut server, "TESTRUNE", json!({}), 0).await;
+    let result = OrdClient::new(url)
+        .reconcile_chain_holdings(context)
+        .await
+        .unwrap();
+    reopened.apply_reconciled_ord_holdings(result).unwrap();
+    info.assert_async().await;
+    assert_eq!(reopened.rune_balances()[0].amount, "81");
+    assert_eq!(
+        reopened.outpoint_runes[&OutPoint::new(tx.compute_txid(), 1)],
+        [("100:1".into(), 81)]
+    );
+    assert!(!reopened.rune_info("100:1").unwrap().mintable);
+}

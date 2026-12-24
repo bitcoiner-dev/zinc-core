@@ -119,6 +119,18 @@ impl ZincWallet {
             return Err("Activity result belongs to a retired wallet read".into());
         }
         if pager.request_cursor.is_empty() {
+            // The first confirmed view (or a re-read with identical rows)
+            // changes only the display cursor. Pending or changed history
+            // still retires the idle baseline via the normal generation gate.
+            if page.items.iter().all(|row| row.confirmation_time.is_some())
+                && self
+                    .activity_first_page
+                    .as_ref()
+                    .is_none_or(|old| old.items == page.items && old.has_more == page.has_more)
+            {
+                self.idle_refresh
+                    .published_confirmed_page(&pager.endpoint, self.wallet_data_generation);
+            }
             self.activity_first_page = Some(page.clone());
             self.wallet_data_generation = self.wallet_data_generation.wrapping_add(1);
         }
