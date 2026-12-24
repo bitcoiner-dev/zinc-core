@@ -127,7 +127,7 @@ Rune totals affected by removal are withheld pending Ord reconciliation.
 
 ```toml
 [dependencies]
-zinc-core = "0.16.6"
+zinc-core = "0.17.0"
 ```
 
 ### Cargo Features
@@ -146,7 +146,7 @@ derivation, PSBT construction, Ordinal Shield, Runestone simulation, and signing
 
 ```toml
 [dependencies]
-zinc-core = { version = "0.16.6", default-features = false }
+zinc-core = { version = "0.17.0", default-features = false }
 ```
 
 Core uses published BDK crates plus the explicitly named `zinc-esplora-client`

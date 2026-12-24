@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-23
+
+### Changed
+- Reuse confirmed output classifications after a complete chain refresh when the wallet, providers, outputs and chain checkpoints still match. Fetch only the changed outputs from Ord.
+- Recheck previously held transactions by status when the stored transaction body and confirmation anchor remain valid.
+- Adapt request pacing for the hosted Esplora service and skip optional probes that cannot fit their deadline. Preserve custom provider limits and overload cooldowns.
+- Keep eligible idle checks available after confirmed Activity reads. Pending or changed history still requires reconciliation.
+
+### Added
+- Allow native clients to seal verified inscription and Rune details for reuse across sessions. Reopening still requires live output checks and a matching chain checkpoint.
+
 ## [0.16.8] - 2026-12-23
 
 ### Changed
