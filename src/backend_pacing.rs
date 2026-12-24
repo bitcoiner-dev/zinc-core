@@ -59,7 +59,7 @@ impl Default for Schedule {
 impl Schedule {
     fn steady_spacing(&self) -> Duration {
         let steps = self.hosted_successes.unwrap_or(0).min(40) / 8;
-        SPACING - Duration::from_millis(u64::from(steps) * 5)
+        SPACING.saturating_sub(Duration::from_millis(u64::from(steps) * 5))
     }
 
     fn wait(&self, now: Instant) -> Duration {

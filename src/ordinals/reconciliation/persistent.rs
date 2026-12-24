@@ -1,5 +1,5 @@
 //! Optional, native-only continuity for the two sealed metadata caches.
-//! Never part of ZincPersistence, a renderer payload or a signing proof.
+//! Never part of `ZincPersistence`, a renderer payload or a signing proof.
 use super::{InscriptionCache, OrdChainContext, RuneCache, ZincWallet};
 use crate::ordinals::{Inscription, RuneInfo};
 use aes_gcm::{
@@ -57,7 +57,7 @@ impl ZincWallet {
             .map(|items| {
                 items
                     .values()
-                    .map(|item| item.metadata())
+                    .map(crate::ordinals::rune_cache::Etching::metadata)
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
