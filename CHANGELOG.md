@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Expose the ordered sat ranges from checkpoint-verified confirmed outputs to trusted native and WASM hosts. Reuse eligible ranges in memory without another Ord output request. The WASM worker can also read the material asset generation.
+
 ## [0.17.0] - 2026-12-23
 
 ### Changed

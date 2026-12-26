@@ -31,6 +31,8 @@ struct Snapshot {
     ord: String,
     network: Network,
     account_generation: u64,
+    chain_generation: u64,
+    asset_generation: u64,
     anchor: bdk_chain::BlockId,
     coins: HashMap<String, Coin>,
     classes: Classifications,
@@ -135,6 +137,84 @@ impl ReconciledOrdHoldings {
 }
 
 impl ZincWallet {
+    /// Ordered, confirmed, wallet-owned ranges from the latest sealed Ord sync.
+    /// For the privileged in-process collector only. Never send these ranges
+    /// to a renderer, persist them, or treat them as permission to spend.
+    /// Missing, incomplete or stale evidence requires independent verification.
+    /// A new base read suspends access until the index checkpoint matches again.
+    pub fn verified_sat_ranges(&self, ord_url: &str, esplora_url: &str) -> Option<String> {
+        #[derive(serde::Serialize)]
+        struct Evidence<'a> {
+            outpoint: OutPoint,
+            ranges: &'a [(u64, u64)],
+        }
+
+        let snapshot = self.ord_state.previous.as_ref()?;
+        if self.ord_state.read.is_some()
+            || !self.asset_state_is_current()
+            || ord_url.trim_end_matches('/').is_empty()
+            || snapshot.ord.trim_end_matches('/') != ord_url.trim_end_matches('/')
+            || snapshot.base.is_empty()
+            || snapshot.base.as_ref() != esplora_url.trim_end_matches('/')
+            || snapshot.network != self.vault_wallet.network()
+            || snapshot.account_generation != self.account_generation()
+            || snapshot.chain_generation != self.chain_state_generation()
+            || snapshot.asset_generation != self.asset_data_generation()
+            || snapshot.anchor != self.vault_wallet.latest_checkpoint().block_id()
+            || snapshot.classes.len() != self.classified_outpoints.len()
+            || snapshot.classes.len()
+                != snapshot
+                    .coins
+                    .values()
+                    .filter(|(height, _, _)| height.is_some())
+                    .count()
+        {
+            return None;
+        }
+
+        let mut inscriptions: HashSet<_> = self
+            .inscriptions
+            .iter()
+            .map(|i| (i.satpoint.outpoint, i.id.as_str()))
+            .collect();
+        if inscriptions.len() != self.inscriptions.len() {
+            return None;
+        }
+        let mut all = Vec::new();
+        let mut rows = Vec::with_capacity(snapshot.classes.len());
+        for class in &snapshot.classes {
+            let outpoint = class.outpoint.parse::<OutPoint>().ok()?;
+            let ranges = class.ranges.as_deref()?;
+            // validate_sat_ranges derived the exact non-common count, rarity,
+            // number and offset from this same immutable FIFO stream. Require
+            // agreement with the complete published wallet projection.
+            if !self.classified_outpoints.contains(&outpoint)
+                || self.rare_sat_outpoints.get(&outpoint) != class.rare.as_ref()
+                || class
+                    .inscriptions
+                    .iter()
+                    .any(|id| !inscriptions.remove(&(outpoint, id.as_str())))
+            {
+                return None;
+            }
+            all.extend_from_slice(ranges);
+            rows.push(Evidence { outpoint, ranges });
+        }
+        // Cross-check even retained and new classifications together. Sorting
+        // the scratch copy never changes an output's offset-bearing order.
+        all.sort_unstable();
+        rows.sort_unstable_by_key(|row| row.outpoint);
+        if !inscriptions.is_empty()
+            || all.windows(2).any(|pair| pair[0].1 > pair[1].0)
+            || rows
+                .windows(2)
+                .any(|pair| pair[0].outpoint == pair[1].outpoint)
+        {
+            return None;
+        }
+        serde_json::to_string(&rows).ok()
+    }
+
     fn ord_context_identity(&self) -> (String, Option<String>) {
         (
             self.vault_wallet
@@ -217,6 +297,8 @@ impl ZincWallet {
                 ord: provider.clone(),
                 network: context.network,
                 account_generation: context.account_generation,
+                chain_generation: context.chain_generation,
+                asset_generation: self.asset_data_generation(),
                 anchor: context.tip.block_id(),
                 coins: context.outputs,
                 classes: result.classes,

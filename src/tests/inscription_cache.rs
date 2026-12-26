@@ -538,3 +538,193 @@ async fn incremental_retires_spent_assets_and_validates_delta_against_survivors(
     assert!(wallet.inscribed_utxos.is_empty());
     assert_eq!(wallet.classified_outpoints.len(), 1);
 }
+
+fn sat_entries(wallet: &ZincWallet, tx: &Transaction) -> Value {
+    let mut rows = entries(tx, &[], &[]);
+    for row in rows.as_array_mut().unwrap() {
+        row["spent"] = json!(false);
+        row["address"] = json!(wallet.peek_taproot_address(0).to_string());
+    }
+    // Keep the first output deliberately out of numerical order. Its only
+    // subsidy boundary is exactly 37 sats into the original stream.
+    rows[0]["sat_ranges"] = json!([
+        [9_000_000_000u64, 9_000_000_037u64],
+        [5_000_000_000u64, 5_000_049_963u64]
+    ]);
+    rows
+}
+
+#[tokio::test]
+async fn verified_sat_ranges_follow_checkpoint_bound_deltas_without_extra_output_reads() {
+    let (mut wallet, tx) = funded();
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    let url = server.url();
+    let _scope = crate::backend_pacing::test_scope::isolate(&url);
+    let rows = sat_entries(&wallet, &tx);
+    let txid = tx.compute_txid();
+    assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+
+    for (include, delta) in [
+        (vec![0], vec![0_u32]),
+        (vec![0], vec![]),
+        (vec![0, 1], vec![1]),
+        (vec![0, 1], vec![]),
+        (vec![1], vec![]),
+    ] {
+        complete_base(&mut wallet, &tx, &include, "base");
+        assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+        server.reset();
+        let height = server
+            .mock("GET", "/blockheight")
+            .with_body("200")
+            .expect(1)
+            .create_async()
+            .await;
+        let proof = server
+            .mock("GET", "/blockhash/200")
+            .with_body("07".repeat(32))
+            .expect(1)
+            .create_async()
+            .await;
+        let ids = delta
+            .iter()
+            .map(|vout| format!("{txid}:{vout}"))
+            .collect::<Vec<_>>();
+        let returned = delta
+            .iter()
+            .map(|vout| &rows[*vout as usize])
+            .collect::<Vec<_>>();
+        let outputs = server
+            .mock("POST", "/outputs")
+            .match_body(if delta.is_empty() {
+                mockito::Matcher::Any
+            } else {
+                mockito::Matcher::Exact(json!(ids).to_string())
+            })
+            .with_body(json!(returned).to_string())
+            .expect(usize::from(!delta.is_empty()))
+            .create_async()
+            .await;
+        let result = read(&wallet, &server).await.unwrap();
+        wallet.apply_reconciled_ord_holdings(result).unwrap();
+        let encoded = wallet.verified_sat_ranges(&url, "base").unwrap();
+        let ranges: Value = serde_json::from_str(&encoded).unwrap();
+        let expected = include
+            .iter()
+            .map(|vout| {
+                json!({
+                    "outpoint":format!("{txid}:{vout}"), "ranges":rows[*vout as usize]["sat_ranges"]
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, json!(expected));
+        assert_eq!(wallet.verified_sat_ranges(&url, "base").unwrap(), encoded);
+        assert!(wallet.verified_sat_ranges("other", "base").is_none());
+        assert!(wallet.verified_sat_ranges(&url, "other").is_none());
+        assert!(wallet.verified_sat_ranges(&url, "").is_none());
+        assert_eq!(wallet.verified_sat_ranges(&url, "base/").unwrap(), encoded);
+        if include.contains(&0) {
+            let coin = wallet
+                .list_utxos()
+                .into_iter()
+                .find(|c| c.vout == 0)
+                .unwrap();
+            assert_eq!(coin.rare_sats[0].offset, 37);
+            assert!(!serde_json::to_string(&coin).unwrap().contains("9000000037"));
+        }
+        outputs.assert_async().await;
+        height.assert_async().await;
+        proof.assert_async().await;
+    }
+
+    // A new tip must still have a matching current checkpoint to reuse the
+    // surviving coin. An interrupted or disagreeing read never publishes.
+    let mut base = update(&wallet, &tx, &[1]);
+    base.esplora_provider = Some("base".into());
+    base.update.chain = Some(base.update.chain.take().unwrap().insert(BlockId {
+        height: 201,
+        hash: BlockHash::from_byte_array([8; 32]),
+    }));
+    wallet.apply_current_state(base, None).unwrap();
+    for proof in [None, Some(7), Some(9)] {
+        prepare(&mut server, 201, proof, json!([])).await;
+        assert!(read(&wallet, &server).await.is_err());
+        assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+    }
+    prepare(&mut server, 201, Some(8), json!([])).await;
+    wallet
+        .apply_reconciled_ord_holdings(read(&wallet, &server).await.unwrap())
+        .unwrap();
+    assert!(wallet.verified_sat_ranges(&url, "base").is_some());
+    wallet.mark_ordinals_unverified();
+    assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+}
+
+#[tokio::test]
+async fn verified_sat_ranges_require_stronger_evidence_than_a_classification() {
+    let (mut wallet, tx) = funded();
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    let url = server.url();
+    let _scope = crate::backend_pacing::test_scope::isolate(&url);
+    for (index, field, value) in [
+        (0, "spent", Value::Null),
+        (0, "spent", json!(true)),
+        (0, "spent", json!("false")),
+        (1, "address", Value::Null),
+        (
+            1,
+            "sat_ranges",
+            json!([[5_000_000_000u64, 5_000_900_000u64]]),
+        ),
+    ] {
+        let mut rows = sat_entries(&wallet, &tx);
+        rows[index][field] = value;
+        complete_base(&mut wallet, &tx, &[0, 1], "base");
+        prepare(&mut server, 200, Some(7), rows).await;
+        let result = read(&wallet, &server).await.unwrap();
+        wallet.apply_reconciled_ord_holdings(result).unwrap();
+        assert!(wallet.ordinals_verified());
+        assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+        wallet.mark_ordinals_unverified();
+    }
+}
+
+#[tokio::test]
+async fn verified_sat_ranges_bind_current_inscriptions_points_and_generations() {
+    let (mut wallet, tx) = funded();
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    let url = server.url();
+    let _scope = crate::backend_pacing::test_scope::isolate(&url);
+    let mut rows = sat_entries(&wallet, &tx);
+    let id = insc_id(0);
+    rows[0]["inscriptions"] = json!([id]);
+    complete_base(&mut wallet, &tx, &[0, 1], "base");
+    prepare(&mut server, 200, Some(7), rows).await;
+    server
+        .mock("POST", "/inscriptions")
+        .with_body(json!([insc_detail(&id, 10, &tx, 0, 37)]).to_string())
+        .create_async()
+        .await;
+    let result = read(&wallet, &server).await.unwrap();
+    wallet.apply_reconciled_ord_holdings(result).unwrap();
+    assert!(wallet.verified_sat_ranges(&url, "base").is_some());
+
+    // Simulate projection skew even if a host missed changing the generation.
+    let inscription = wallet.inscriptions.pop().unwrap();
+    assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+    wallet.inscriptions.push(inscription);
+    let op = bitcoin::OutPoint::new(tx.compute_txid(), 0);
+    let original = wallet.rare_sat_outpoints[&op].clone();
+    wallet.rare_sat_outpoints.get_mut(&op).unwrap().sats[0].offset += 1;
+    assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+    wallet.rare_sat_outpoints.insert(op, original);
+    assert!(wallet.verified_sat_ranges(&url, "base").is_some());
+    wallet.account_generation += 1;
+    assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+    wallet.account_generation -= 1;
+    wallet.asset_data_generation += 1;
+    assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+    wallet.asset_data_generation -= 1;
+    wallet.chain_state_generation += 1;
+    assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+}

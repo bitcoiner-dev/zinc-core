@@ -306,6 +306,8 @@ console.log('PASS bulk Ord rejects incomplete reads and recovers all inscription
   let runeId = '1:1';
   let reads = [];
   let instance = open();
+  const ordered = [[9000000000, 9000000037], [5000000000, 5000049963]];
+  const expectedRanges = [{ outpoint: txid + ':0', ranges: ordered }];
   counts = { tips: 0, utxo: 0, tx: 0, spend: 0 };
   globalThis.fetch = async (req) => {
     const { origin, pathname } = new URL(req.url);
@@ -319,7 +321,8 @@ console.log('PASS bulk Ord rejects incomplete reads and recovers all inscription
       assert.deepEqual(await req.json(), [txid + ':0']);
       data = [{
         outpoint: txid + ':0', transaction: txid, indexed: true, value: 50000,
-        sat_ranges: [[100, 50100]], inscriptions: [], runes,
+        address: instance.getUtxos()[0].address, spent: false,
+        sat_ranges: ordered, inscriptions: [], runes,
       }];
     } else if (pathname === '/rune/TESTRUNE' || pathname === '/rune/NEW') {
       const known = pathname.endsWith('TESTRUNE');
@@ -348,16 +351,28 @@ console.log('PASS bulk Ord rejects incomplete reads and recovers all inscription
   try {
     await instance.sync(endpoint, true);
     assert.equal((await scan(cold))[0].id, runeId);
+    assert.deepEqual(JSON.parse(instance.verifiedSatRanges(ord, endpoint)), expectedRanges);
+    assert.equal(instance.verifiedSatRanges(second, endpoint), undefined);
+    assert.equal(instance.verifiedSatRanges(ord, second), undefined);
+    assert.equal(Number(instance.getUtxos()[0].rareSats[0].offset), 37);
+    assert.ok(!instance.export_changeset().includes('9000000037'));
+    const generation = instance.assetDataGeneration();
+    assert.match(generation, /^\d+$/);
     // A new matching base read permits a single incremental reconciliation.
     // Unchanged outputs need no POST, but still require the chain proof.
     await instance.sync(endpoint, true);
+    assert.equal(instance.verifiedSatRanges(ord, endpoint), undefined);
     reads = [];
     await instance.syncOrdinals(ord, true);
+    assert.deepEqual(JSON.parse(instance.verifiedSatRanges(ord, endpoint)), expectedRanges);
+    assert.equal(instance.assetDataGeneration(), generation);
     assert.deepEqual(reads, ['/blockheight', '/blockhash/1']);
     assert.equal(instance.getRuneBalances()[0].amount, '5');
     // A subsequent Ord-only reconciliation has to read live holdings again.
     runes = { TESTRUNE: { amount: '18446744073709551618', divisibility: 2, symbol: 'R' } };
     assert.equal((await scan([]))[0].amount, '18446744073709551618');
+    assert.notEqual(instance.assetDataGeneration(), generation);
+    assert.equal(instance.verifiedSatRanges(ord, endpoint), undefined);
     runes.NEW = { amount: 7, divisibility: 2 };
     assert.equal((await scan(['/rune/NEW'])).length, 2);
     delete runes.NEW;
@@ -366,6 +381,7 @@ console.log('PASS bulk Ord rejects incomplete reads and recovers all inscription
     assert.ok(!saved.includes('TEST•RUNE'));
     instance.free();
     instance = open(saved);
+    assert.equal(instance.verifiedSatRanges(ord, endpoint), undefined);
     await instance.sync(endpoint, true);
     await scan(cold);
     await scan(cold, second, false);
@@ -373,6 +389,7 @@ console.log('PASS bulk Ord rejects incomplete reads and recovers all inscription
     await scan(cold);
     proof = '08'.repeat(32);
     await assert.rejects(instance.syncOrdinals(ord, true));
+    assert.equal(instance.verifiedSatRanges(ord, endpoint), undefined);
     proof = originalHash;
     await scan(cold);
     runes.TESTRUNE.divisibility = 3;

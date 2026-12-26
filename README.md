@@ -123,6 +123,27 @@ Use the existing chain and Ord freshness checks before publishing verified
 holdings or spending. Removed inscriptions disappear on Bitcoin refresh.
 Rune totals affected by removal are withheld pending Ord reconciliation.
 
+### Session-only sat ranges
+
+After a complete Esplora and Ord reconciliation, a trusted host may read
+`ZincWallet::verified_sat_ranges(ord_url, esplora_url)` or the WASM worker method
+`verifiedSatRanges(ordUrl, esploraUrl)`. The result is a JSON array of confirmed
+`{outpoint, ranges}` records in which each range has an inclusive start and
+exclusive end. Preserve the order inside each output to calculate sat offsets.
+Unconfirmed outputs remain unclassified and protected.
+
+The wallet requires the current account and providers, matching chain
+checkpoint, explicit unspent status, canonical addresses and disjoint ranges.
+If any evidence is missing, stale or over the in-memory limit, the method
+returns `None` in Rust or `undefined` in JavaScript. Obtain fresh evidence
+through a verified read or keep affected coins unavailable. Treat raw ranges
+as sensitive. Keep them inside the trusted host, out of application views,
+logs and storage. Never use a cached response to authorize a spend.
+
+WASM callers can pair `assetDataGeneration()` with `chainStateGeneration()` to
+detect changes to the material asset and chain projections while awaiting a
+read. Check account, wallet lifetime, sync status and provider as well.
+
 ## Installation
 
 ```toml

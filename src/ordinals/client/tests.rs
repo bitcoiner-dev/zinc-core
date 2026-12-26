@@ -745,7 +745,7 @@ fn output_response_accepts_null_asset_fields() {
     let output: OutputResponse =
         serde_json::from_str(r#"{"inscriptions":null,"runes":null}"#).unwrap();
 
-    assert_eq!(output.inscriptions.len(), 0);
+    assert!(output.inscriptions.is_none());
     assert!(!output.has_protected_assets());
 }
 
@@ -786,7 +786,8 @@ fn validate_sat_ranges_fails_closed_without_oom_on_epoch_32_range() {
         transaction: None,
         value: Some(value),
         sat_ranges: Some(vec![(epoch32_start, epoch32_end)]),
-        inscriptions: Vec::new(),
+        inscriptions: Some(Vec::new()),
+        eligible_for_reuse: false,
         runes: serde_json::Value::Null,
     };
     assert!(output.has_protected_assets());

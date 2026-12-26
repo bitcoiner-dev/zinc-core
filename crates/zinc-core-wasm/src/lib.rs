@@ -1315,6 +1315,33 @@ impl ZincWasmWallet {
             .map_err(|_| JsValue::from_str("Wallet busy clearing idle refresh"))
     }
 
+    /// Private worker input for local collector classification. Never forward
+    /// raw range evidence to a renderer or save it with wallet state.
+    #[cfg(feature = "network")]
+    #[wasm_bindgen(js_name = verifiedSatRanges)]
+    pub fn verified_sat_ranges_for_host(
+        &self,
+        ord_url: &str,
+        esplora_url: &str,
+    ) -> Result<Option<String>, JsValue> {
+        self.check_vitality()?;
+        self.inner
+            .try_borrow()
+            .map(|wallet| wallet.verified_sat_ranges(ord_url, esplora_url))
+            .map_err(|_| JsValue::from_str("Wallet busy reading sat ranges"))
+    }
+
+    /// Version of the wallet's material asset projection, paired with
+    /// chainStateGeneration by the worker when checking async ownership.
+    #[wasm_bindgen(js_name = assetDataGeneration)]
+    pub fn asset_data_generation_for_host(&self) -> Result<String, JsValue> {
+        self.check_vitality()?;
+        self.inner
+            .try_borrow()
+            .map(|wallet| wallet.asset_data_generation().to_string())
+            .map_err(|_| JsValue::from_str("Wallet busy reading asset generation"))
+    }
+
     /// Snapshot the chain generation before a trusted asynchronous transaction build.
     #[wasm_bindgen(js_name = chainStateGeneration)]
     pub fn chain_state_generation_for_host(&self) -> Result<String, JsValue> {

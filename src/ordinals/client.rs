@@ -192,14 +192,18 @@ pub struct AddressAssetSnapshot {
     pub rune_balances: Vec<RuneBalance>,
 }
 
-// Only the derived classification of a confirmed coin survives reconciliation.
-// Never retain provider JSON, sat ranges, addresses, spend status or totals.
+// The optional collector extension is private to the checkpoint-bound session.
+// Never retain provider JSON, addresses or spend status. Cap the ordered ranges
+// at 4 MiB per snapshot and respect the consumer's per-output segment bound.
+const MAX_COLLECTOR_RANGES: usize = 262_144;
+const MAX_OUTPUT_RANGES: usize = 16_384;
 pub(super) struct Classification {
     pub(super) outpoint: String,
+    pub(super) ranges: Option<Box<[(u64, u64)]>>,
     value: Option<u64>,
     protected: bool,
-    rare: Option<RareSatSummary>,
-    inscriptions: Vec<String>,
+    pub(super) rare: Option<RareSatSummary>,
+    pub(super) inscriptions: Vec<String>,
     runes: Vec<RuneBalance>,
 }
 
@@ -219,8 +223,10 @@ struct OutputResponse {
     value: Option<u64>,
     #[serde(default)]
     sat_ranges: Option<Vec<(u64, u64)>>,
-    #[serde(default, deserialize_with = "deserialize_string_vec_or_default")]
-    inscriptions: Vec<String>,
+    #[serde(default)]
+    inscriptions: Option<Vec<String>>,
+    #[serde(default, rename = "spent", deserialize_with = "explicitly_unspent")]
+    eligible_for_reuse: bool,
     #[serde(default, deserialize_with = "deserialize_json_value_or_default")]
     runes: serde_json::Value,
 }
@@ -288,7 +294,9 @@ enum OffersResponse {
 
 impl OutputResponse {
     fn has_protected_assets(&self) -> bool {
-        !self.inscriptions.is_empty()
+        self.inscriptions
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
             || value_has_entries(&self.runes)
             || self
                 .sat_ranges
@@ -313,7 +321,7 @@ impl OutputResponse {
             outpoint,
             address,
             value,
-            inscriptions: self.inscriptions,
+            inscriptions: self.inscriptions.unwrap_or_default(),
             runes: self.runes,
         })
     }
@@ -547,11 +555,13 @@ pub(crate) fn validate_sat_ranges(
     }))
 }
 
-fn deserialize_string_vec_or_default<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+fn explicitly_unspent<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+    // Older providers omitted this field. They remain usable for the base
+    // classification, but never supply reusable collector evidence.
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool() == Some(false))
 }
 
 fn deserialize_json_value_or_default<'de, D>(deserializer: D) -> Result<serde_json::Value, D::Error>
@@ -1296,41 +1306,38 @@ impl OrdClient {
         )
         .await?;
         ensure_ord_success(&response, BackendOperationV1::Outputs)?;
-        let raw: serde_json::Value = if self.bounded_ancestry_assets {
+        // Decode directly into typed rows so duplicate fields cannot silently
+        // override a conflicting outpoint, value, spent flag or interval.
+        let mut rows: Vec<OutputResponse> = if self.bounded_ancestry_assets {
             Self::parse_inscriptions_response(response).await?
         } else {
             parse_ord_json(response, BackendOperationV1::Outputs).await?
         };
         if require_complete_assets {
-            let entries = raw
-                .as_array()
-                .ok_or_else(|| OrdError::invalid_response(BackendOperationV1::Outputs))?;
-            for entry in entries {
+            let requested: HashSet<_> = outpoints.iter().map(String::as_str).collect();
+            for entry in &mut rows {
                 let inscriptions = entry
-                    .get("inscriptions")
-                    .and_then(serde_json::Value::as_array)
+                    .inscriptions
+                    .as_ref()
                     .ok_or_else(|| OrdError::invalid_response(BackendOperationV1::Outputs))?;
-                if inscriptions
-                    .iter()
-                    .any(|id| id.as_str().is_none_or(str::is_empty))
-                {
+                if inscriptions.iter().any(String::is_empty) {
                     return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
                 }
-                let runes = entry
-                    .get("runes")
-                    .ok_or_else(|| OrdError::invalid_response(BackendOperationV1::Outputs))?;
-                let count = match runes {
+                let count = match &entry.runes {
                     serde_json::Value::Object(entries) => entries.len(),
                     serde_json::Value::Array(entries) => entries.len(),
                     _ => return Err(OrdError::invalid_response(BackendOperationV1::Outputs)),
                 };
-                if parse_runes_balances_value(runes).len() != count {
+                if parse_runes_balances_value(&entry.runes).len() != count {
                     return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
                 }
+                entry.eligible_for_reuse &= entry
+                    .outpoint
+                    .as_deref()
+                    .is_some_and(|op| requested.contains(op));
             }
         }
-        serde_json::from_value(raw)
-            .map_err(|_| OrdError::invalid_response(BackendOperationV1::Outputs))
+        Ok(rows)
     }
 
     /// Resolve all ordinal assets for the given wallet outpoints in as few requests as possible:
@@ -1443,7 +1450,7 @@ impl OrdClient {
             .buffer_unordered(OUTPUTS_MAX_CONCURRENCY)
             .try_collect()
             .await?;
-        let entries: Vec<OutputResponse> = chunks.into_iter().flatten().collect();
+        let mut entries: Vec<OutputResponse> = chunks.into_iter().flatten().collect();
 
         // Coverage check (fail closed): every requested outpoint must be present in the response.
         let returned: HashSet<&str> = entries
@@ -1467,7 +1474,7 @@ impl OrdClient {
                     reason: "bulk-result-cardinality-mismatch",
                 });
             }
-            for entry in &entries {
+            for entry in &mut entries {
                 let outpoint =
                     entry
                         .outpoint
@@ -1509,6 +1516,9 @@ impl OrdClient {
                         if actual.script_pubkey() != *script {
                             return Err(OrdError::invalid_response(BackendOperationV1::Outputs));
                         }
+                        if entry.eligible_for_reuse {
+                            entry.eligible_for_reuse = actual.to_string() == *address;
+                        }
                     }
                 }
                 let summary = validate_sat_ranges(
@@ -1525,9 +1535,20 @@ impl OrdClient {
 
         // Coverage above is strictly for the delta. Rebuild aggregate state
         // over the union, including cross-batch duplicate and metadata checks.
+        let mut remaining = MAX_COLLECTOR_RANGES.saturating_sub(
+            classes
+                .iter()
+                .filter_map(|class| class.ranges.as_deref())
+                .map(<[_]>::len)
+                .sum::<usize>(),
+        );
         for entry in entries {
             let protected = if expected_values.is_some() {
-                !entry.inscriptions.is_empty() || value_has_entries(&entry.runes)
+                entry
+                    .inscriptions
+                    .as_ref()
+                    .is_some_and(|ids| !ids.is_empty())
+                    || value_has_entries(&entry.runes)
             } else {
                 entry.has_protected_assets()
             };
@@ -1536,12 +1557,30 @@ impl OrdClient {
                 .parse::<OutPoint>()
                 .ok()
                 .and_then(|op| rare_sat_outpoints.remove(&op));
+            // The complete wallet path above has already authenticated the
+            // transaction, value, coverage, script and ordered subsidy points.
+            // Collector reuse additionally requires the exact canonical address.
+            let ranges = if entry.eligible_for_reuse
+                && entry.address.is_some()
+                && expected_scripts.is_some()
+            {
+                entry
+                    .sat_ranges
+                    .filter(|ranges| ranges.len() <= remaining.min(MAX_OUTPUT_RANGES))
+                    .map(|ranges| {
+                        remaining -= ranges.len();
+                        ranges.into_boxed_slice()
+                    })
+            } else {
+                None
+            };
             classes.push(Arc::new(Classification {
                 outpoint,
+                ranges,
                 value: entry.value,
                 protected,
                 rare,
-                inscriptions: entry.inscriptions,
+                inscriptions: entry.inscriptions.unwrap_or_default(),
                 runes: parse_runes_balances_value(&entry.runes),
             }));
         }
