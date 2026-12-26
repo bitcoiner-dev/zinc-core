@@ -426,11 +426,8 @@ impl OrdClient {
         // live outputs. Never publish a cache hit on missing or conflicting proof.
         let need_checkpoint = at_tip
             && (incremental || !assets.rune_infos.is_empty() || !assets.inscriptions.is_empty());
-        let checkpoint_matched = if need_checkpoint {
-            self.matches_checkpoint(context.tip.block_id()).await?
-        } else {
-            false
-        };
+        let checkpoint_matched =
+            need_checkpoint && self.matches_checkpoint(context.tip.block_id()).await?;
         if reused && !checkpoint_matched {
             return Err(OrdError::RareSatProtectionUnverified {
                 reason: "missing-chain-checkpoint",
