@@ -413,7 +413,7 @@ async fn incremental_rebuilds_rune_totals_and_rechecks_replaced_checkpoint() {
     let _scope = crate::backend_pacing::test_scope::isolate(&server.url());
     let apply = |wallet: &mut ZincWallet, include: &[u32], byte| {
         let mut base = update(wallet, &tx, include);
-        base.esplora_provider = Some("base".into());
+        base.provider = Some(crate::current_state::ReadProvider::Esplora("base".into()));
         base.update.chain = Some(
             wallet
                 .vault_wallet

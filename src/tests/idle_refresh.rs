@@ -88,7 +88,7 @@ fn apply_base(
         .payment_wallet
         .as_ref()
         .map(|branch| CurrentStateUpdate {
-            esplora_provider: provider.map(str::to_owned),
+            provider: provider.map(|p| crate::current_state::ReadProvider::Esplora(p.to_owned())),
             update: bdk_wallet::Update {
                 chain: Some(branch.latest_checkpoint().insert(block)),
                 last_active_indices: BTreeMap::from([(KeychainKind::External, 0)]),
@@ -100,7 +100,8 @@ fn apply_base(
     wallet
         .apply_current_state(
             CurrentStateUpdate {
-                esplora_provider: provider.map(str::to_owned),
+                provider: provider
+                    .map(|p| crate::current_state::ReadProvider::Esplora(p.to_owned())),
                 update: bdk_wallet::Update {
                     chain: Some(wallet.vault_wallet.latest_checkpoint().insert(block)),
                     tx_update: graph.into(),
@@ -715,7 +716,7 @@ async fn every_revealed_external_and_internal_script_of_both_roles_is_covered() 
     // Construct complete empty reads for both roles; empty stats still have to
     // cover all32 scripts, rather than just child zero or one keychain.
     let empty = |branch: &bdk_wallet::Wallet| CurrentStateUpdate {
-        esplora_provider: Some(server.url()),
+        provider: Some(crate::current_state::ReadProvider::Esplora(server.url())),
         update: bdk_wallet::Update {
             chain: Some(branch.latest_checkpoint().insert(BlockId {
                 height: 200,
@@ -892,7 +893,10 @@ async fn custom_transport_provenance_never_seals_a_direct_probe_provider() {
         .await
         .unwrap();
         assert_eq!(
-            update.esplora_provider.as_deref(),
+            update
+                .provider
+                .as_ref()
+                .and_then(crate::current_state::ReadProvider::esplora),
             (policy == "normal").then_some(origin.as_str()),
             "{policy}"
         );
@@ -900,8 +904,11 @@ async fn custom_transport_provenance_never_seals_a_direct_probe_provider() {
         all.remove_async().await;
         // Prime a real stable local chain while retaining only the provider
         // proof produced by the actual read, then reconcile Ord normally.
-        let provider = update.esplora_provider.clone();
-        apply_base(&mut wallet, provider.as_deref(), None, false);
+        let provider = update
+            .provider
+            .as_ref()
+            .and_then(crate::current_state::ReadProvider::esplora);
+        apply_base(&mut wallet, provider, None, false);
         apply_ord(&mut wallet, &mut server, "empty").await;
         assert_eq!(
             wallet
@@ -964,7 +971,7 @@ async fn coherent_dual_role_reads_from_different_transports_still_apply_but_cann
             .build()
             .unwrap();
         let empty = |branch: &bdk_wallet::Wallet, provider: Option<String>| CurrentStateUpdate {
-            esplora_provider: provider,
+            provider: provider.map(crate::current_state::ReadProvider::Esplora),
             update: bdk_wallet::Update {
                 chain: Some(branch.latest_checkpoint().insert(BlockId {
                     height: 200,
@@ -1174,4 +1181,32 @@ async fn impossible_probe_drops_baseline_without_touching_verified_wallet_state(
     );
     assert!(wallet.asset_state_is_current());
     opening.assert_async().await;
+}
+
+#[tokio::test]
+async fn electrum_read_retires_esplora_idle_and_notification_eligibility() {
+    let (mut wallet, mut server, _) = prepared("empty").await;
+    let url = server.url();
+    assert!(wallet.capture_idle_refresh(&url, &url).is_some());
+    let pending = wallet
+        .capture_notification_reconciliation(&url, &url)
+        .unwrap();
+    // Deliberately use identical text for both protocols.
+    let electrum = CurrentStateUpdate::from_complete_electrum_read(
+        bdk_wallet::Update {
+            chain: Some(wallet.vault_wallet.latest_checkpoint()),
+            ..Default::default()
+        },
+        Default::default(),
+        Default::default(),
+        &url,
+    )
+    .unwrap();
+    wallet.apply_current_state(electrum, None).unwrap();
+    apply_ord(&mut wallet, &mut server, "empty").await;
+    assert!(wallet.finish_notification_reconciliation(pending).is_none());
+    assert!(wallet.capture_idle_refresh(&url, &url).is_none());
+    apply_base(&mut wallet, Some(&url), None, false);
+    apply_ord(&mut wallet, &mut server, "empty").await;
+    assert!(wallet.capture_idle_refresh(&url, &url).is_some());
 }

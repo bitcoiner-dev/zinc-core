@@ -11,6 +11,7 @@ use crate::backend_error::{
     BackendDependencyV1, BackendFailureCategoryV1, BackendFailureV1, BackendOperationV1,
 };
 use crate::builder::{wasm_now_secs, ZincWallet};
+use crate::current_state::ReadProvider;
 use bdk_wallet::KeychainKind;
 use bitcoin::{Network, OutPoint, ScriptBuf};
 use std::collections::{HashMap, HashSet};
@@ -22,12 +23,12 @@ type Coin = (Option<u32>, u64, ScriptBuf);
 // reset or invalidation retires its token even at the same tip and timestamp.
 #[derive(Default, Clone)]
 pub(crate) struct OrdState {
-    read: Option<Arc<str>>,
+    read: Option<Arc<ReadProvider>>,
     previous: Option<Arc<Snapshot>>,
 }
 
 struct Snapshot {
-    base: Arc<str>,
+    base: Arc<ReadProvider>,
     ord: String,
     network: Network,
     account_generation: u64,
@@ -39,15 +40,15 @@ struct Snapshot {
 }
 
 impl OrdState {
-    pub(crate) fn after_read(self, provider: Option<&str>) -> Self {
+    pub(crate) fn after_read(self, provider: Option<ReadProvider>) -> Self {
         let Some(base) = provider else {
             return Self::default();
         };
         Self {
-            read: Some(Arc::from(base)),
             previous: self
                 .previous
-                .filter(|snapshot| self.read.is_none() && snapshot.base.as_ref() == base),
+                .filter(|snapshot| self.read.is_none() && snapshot.base.as_ref() == &base),
+            read: Some(Arc::new(base)),
         }
     }
 
@@ -143,6 +144,22 @@ impl ZincWallet {
     /// Missing, incomplete or stale evidence requires independent verification.
     /// A new base read suspends access until the index checkpoint matches again.
     pub fn verified_sat_ranges(&self, ord_url: &str, esplora_url: &str) -> Option<String> {
+        let base = esplora_url.trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+        self.verified_ranges_for(ord_url, ReadProvider::Esplora(base.to_owned()))
+    }
+
+    /// Ordered ranges for a complete Electrum read of all wallet roles.
+    /// The endpoint must exactly match the native adapter's live read.
+    /// For in-process inventory only, with the same restrictions as
+    /// [`Self::verified_sat_ranges`].
+    pub fn verified_electrum_sat_ranges(&self, ord_url: &str, endpoint: &str) -> Option<String> {
+        self.verified_ranges_for(ord_url, ReadProvider::Electrum(endpoint.to_owned()))
+    }
+
+    fn verified_ranges_for(&self, ord_url: &str, expected: ReadProvider) -> Option<String> {
         #[derive(serde::Serialize)]
         struct Evidence<'a> {
             outpoint: OutPoint,
@@ -154,8 +171,7 @@ impl ZincWallet {
             || !self.asset_state_is_current()
             || ord_url.trim_end_matches('/').is_empty()
             || snapshot.ord.trim_end_matches('/') != ord_url.trim_end_matches('/')
-            || snapshot.base.is_empty()
-            || snapshot.base.as_ref() != esplora_url.trim_end_matches('/')
+            || snapshot.base.as_ref() != &expected
             || snapshot.network != self.vault_wallet.network()
             || snapshot.account_generation != self.account_generation()
             || snapshot.chain_generation != self.chain_state_generation()

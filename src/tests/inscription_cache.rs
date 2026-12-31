@@ -469,7 +469,7 @@ async fn sealed_inscriptions_require_authentication_and_live_proof_after_reopeni
 
 fn complete_base(wallet: &mut ZincWallet, tx: &Transaction, include: &[u32], provider: &str) {
     let mut base = update(wallet, tx, include);
-    base.esplora_provider = Some(provider.into());
+    base.provider = Some(crate::current_state::ReadProvider::Esplora(provider.into()));
     wallet.apply_current_state(base, None).unwrap();
 }
 
@@ -640,7 +640,7 @@ async fn verified_sat_ranges_follow_checkpoint_bound_deltas_without_extra_output
     // A new tip must still have a matching current checkpoint to reuse the
     // surviving coin. An interrupted or disagreeing read never publishes.
     let mut base = update(&wallet, &tx, &[1]);
-    base.esplora_provider = Some("base".into());
+    base.provider = Some(crate::current_state::ReadProvider::Esplora("base".into()));
     base.update.chain = Some(base.update.chain.take().unwrap().insert(BlockId {
         height: 201,
         hash: BlockHash::from_byte_array([8; 32]),
@@ -727,4 +727,204 @@ async fn verified_sat_ranges_bind_current_inscriptions_points_and_generations() 
     wallet.asset_data_generation -= 1;
     wallet.chain_state_generation += 1;
     assert!(wallet.verified_sat_ranges(&url, "base").is_none());
+}
+// A complete script read opens one live reconciliation. Count actual Ord
+// requests through the public Electrum adapter, including both wallet roles.
+#[tokio::test]
+async fn electrum_delta_is_bound_to_transport_roles_endpoint_and_checkpoint() {
+    use crate::current_state::{CurrentStateUpdate, ReadProvider};
+    use crate::{AddressScheme, Network, Seed64, WalletBuilder};
+    let mut wallet = WalletBuilder::from_seed(Network::Regtest, Seed64::from_array([37; 64]))
+        .with_scheme(AddressScheme::Dual)
+        .build()
+        .unwrap();
+    let tx = funding(&wallet);
+    let txid = tx.compute_txid();
+    let rows = sat_entries(&wallet, &tx);
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    let url = server.url();
+    let _scope = crate::backend_pacing::test_scope::isolate(&url);
+    let a = "ssl://first.example:50002";
+    let b = "tcp://second.example:50001";
+    let as_electrum = |read: CurrentStateUpdate, endpoint: &str| {
+        CurrentStateUpdate::from_complete_electrum_read(
+            read.update,
+            read.outputs,
+            read.active_scripts,
+            endpoint,
+        )
+        .unwrap()
+    };
+    // All checkpoints extend 200. Different hashes at 201 are competing tips.
+    for (endpoint, payment_endpoint, hash, include, delta) in [
+        (a, a, 8, vec![0], vec![0]),
+        (a, a, 8, vec![0], vec![]),
+        (a, a, 8, vec![0, 1], vec![1]),
+        (a, a, 8, vec![1], vec![]),
+        (a, a, 9, vec![1], vec![1]),
+        (b, b, 9, vec![1], vec![1]),
+        (b, b, 9, vec![1], vec![]),
+        (b, a, 9, vec![1], vec![1]),
+        (b, b, 9, vec![1], vec![1]),
+    ] {
+        let mut vault = as_electrum(update(&wallet, &tx, &include), endpoint);
+        let checkpoint = vault
+            .update
+            .chain
+            .take()
+            .unwrap()
+            .get(200)
+            .unwrap()
+            .insert(BlockId {
+                height: 201,
+                hash: BlockHash::from_byte_array([hash; 32]),
+            });
+        vault.update.chain = Some(checkpoint.clone());
+        let payment = CurrentStateUpdate::from_complete_electrum_read(
+            bdk_wallet::Update {
+                chain: Some(checkpoint),
+                ..Default::default()
+            },
+            Default::default(),
+            Default::default(),
+            payment_endpoint,
+        )
+        .unwrap();
+        wallet.apply_current_state(vault, Some(payment)).unwrap();
+        assert!(wallet
+            .verified_electrum_sat_ranges(&url, endpoint)
+            .is_none());
+        server.reset();
+        let height = server
+            .mock("GET", "/blockheight")
+            .with_body("201")
+            .expect(1)
+            .create_async()
+            .await;
+        let proof = server
+            .mock("GET", "/blockhash/201")
+            .with_body(format!("{hash:02x}").repeat(32))
+            // Mixed providers use a full read with no reusable evidence.
+            .expect(usize::from(payment_endpoint == endpoint))
+            .create_async()
+            .await;
+        let ids = delta
+            .iter()
+            .map(|i| format!("{txid}:{i}"))
+            .collect::<Vec<_>>();
+        let body = delta.iter().map(|i| &rows[*i as usize]).collect::<Vec<_>>();
+        let outputs = server
+            .mock("POST", "/outputs")
+            .match_body(if delta.is_empty() {
+                mockito::Matcher::Any
+            } else {
+                mockito::Matcher::Exact(json!(ids).to_string())
+            })
+            .with_body(json!(body).to_string())
+            .expect(usize::from(!delta.is_empty()))
+            .create_async()
+            .await;
+        let result = read(&wallet, &server).await.unwrap();
+        wallet.apply_reconciled_ord_holdings(result).unwrap();
+        assert!(wallet.verified_sat_ranges(&url, endpoint).is_none());
+        assert!(wallet
+            .verified_electrum_sat_ranges("other", endpoint)
+            .is_none());
+        assert!(wallet
+            .verified_electrum_sat_ranges(&url, if endpoint == a { b } else { a })
+            .is_none());
+        let ranges = wallet.verified_electrum_sat_ranges(&url, endpoint);
+        if payment_endpoint == endpoint {
+            let expected=include.iter().map(|i|json!({"outpoint":format!("{txid}:{i}"),"ranges":rows[*i as usize]["sat_ranges"]})).collect::<Vec<_>>();
+            assert_eq!(
+                serde_json::from_str::<Value>(&ranges.unwrap()).unwrap(),
+                json!(expected)
+            );
+        } else {
+            assert!(ranges.is_none());
+        }
+        height.assert_async().await;
+        proof.assert_async().await;
+        outputs.assert_async().await;
+    }
+
+    // Even identical endpoint strings cannot unify distinct transports.
+    let vault = as_electrum(update(&wallet, &tx, &[1]), b);
+    let payment = CurrentStateUpdate {
+        provider: Some(ReadProvider::Esplora(b.into())),
+        update: bdk_wallet::Update {
+            chain: vault.update.chain.clone(),
+            ..Default::default()
+        },
+        outputs: Default::default(),
+        active_scripts: Default::default(),
+    };
+    wallet.apply_current_state(vault, Some(payment)).unwrap();
+    prepare(&mut server, 201, Some(9), json!([rows[1]])).await;
+    wallet
+        .apply_reconciled_ord_holdings(read(&wallet, &server).await.unwrap())
+        .unwrap();
+    assert!(wallet.verified_electrum_sat_ranges(&url, b).is_none());
+    assert!(wallet.verified_sat_ranges(&url, b).is_none());
+}
+
+#[tokio::test]
+async fn electrum_rejects_incomplete_input_and_wrong_ord_anchor() {
+    use crate::current_state::CurrentStateUpdate;
+    let (mut wallet, tx) = funded();
+    let endpoint = "ssl://node.example:50002";
+    let mut server = Server::new_with_opts_async(Default::default()).await;
+    let url = server.url();
+    let _scope = crate::backend_pacing::test_scope::isolate(&url);
+    for address in ["", " ", " endpoint", endpoint] {
+        let mut data = update(&wallet, &tx, &[0]);
+        if address == endpoint {
+            data.update.tx_update.txs.clear();
+        }
+        assert!(CurrentStateUpdate::from_complete_electrum_read(
+            data.update,
+            data.outputs,
+            data.active_scripts,
+            address
+        )
+        .is_err());
+    }
+    assert!(CurrentStateUpdate::from_complete_electrum_read(
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        endpoint
+    )
+    .is_err());
+    for hash in [7, 8] {
+        let data = update(&wallet, &tx, &[0]);
+        let base = CurrentStateUpdate::from_complete_electrum_read(
+            data.update,
+            data.outputs,
+            data.active_scripts,
+            endpoint,
+        )
+        .unwrap();
+        wallet.apply_current_state(base, None).unwrap();
+        let mut rows = sat_entries(&wallet, &tx);
+        if hash == 7 {
+            rows.as_array_mut().unwrap().truncate(1);
+        } else {
+            rows = json!([]);
+        }
+        prepare(&mut server, 200, Some(hash), rows).await;
+        if hash == 7 {
+            wallet
+                .apply_reconciled_ord_holdings(read(&wallet, &server).await.unwrap())
+                .unwrap();
+            assert!(wallet
+                .verified_electrum_sat_ranges(&url, endpoint)
+                .is_some());
+        } else {
+            assert!(read(&wallet, &server).await.is_err());
+            assert!(wallet
+                .verified_electrum_sat_ranges(&url, endpoint)
+                .is_none());
+        }
+    }
 }

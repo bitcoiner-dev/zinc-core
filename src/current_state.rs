@@ -209,10 +209,10 @@ impl ZincWallet {
         }
         // Provider provenance only controls optimization eligibility. Existing
         // coherent full reads from different/custom role transports remain valid.
-        let provider = vault.esplora_provider.clone().filter(|provider| {
+        let provider = vault.provider.filter(|provider| {
             payment
                 .as_ref()
-                .is_none_or(|payment| payment.esplora_provider.as_ref() == Some(provider))
+                .is_none_or(|payment| payment.provider.as_ref() == Some(provider))
         });
         let mut outputs = vault.outputs;
         let mut active_scripts = self
@@ -304,8 +304,15 @@ impl ZincWallet {
         self.mark_current_scripts_used();
         #[cfg(feature = "network")]
         {
-            self.ord_state = prior.after_read(provider.as_deref());
-            self.idle_refresh.base_applied(provider);
+            // Only qualified HTTP reads establish Esplora idle/notification
+            // eligibility. Electrum provenance is limited to Ord reconciliation.
+            self.idle_refresh.base_applied(
+                provider
+                    .as_ref()
+                    .and_then(ReadProvider::esplora)
+                    .map(str::to_owned),
+            );
+            self.ord_state = prior.after_read(provider);
         }
         #[cfg(not(feature = "network"))]
         let _ = provider;
@@ -314,16 +321,58 @@ impl ZincWallet {
     }
 }
 
+// Transport is part of the identity, even for identical endpoint strings.
+// No serialization: only a new live read may open an Ord reconciliation.
+#[derive(PartialEq, Eq)]
+pub(crate) enum ReadProvider {
+    #[cfg(feature = "network")]
+    Esplora(String),
+    Electrum(String),
+}
+
+#[cfg(feature = "network")]
+impl ReadProvider {
+    pub(crate) fn esplora(&self) -> Option<&str> {
+        match self {
+            Self::Esplora(base) => Some(base),
+            Self::Electrum(_) => None,
+        }
+    }
+}
+
 /// A complete keychain read. Transport adapters must finish the entire request
 /// before constructing this; failed/partial reads must not become empty sets.
 pub struct CurrentStateUpdate {
-    pub(crate) esplora_provider: Option<String>,
+    pub(crate) provider: Option<ReadProvider>,
     pub(crate) update: bdk_wallet::Update,
     pub(crate) outputs: BTreeMap<OutPoint, TxOut>,
     pub(crate) active_scripts: BTreeSet<ScriptBuf>,
 }
 
 impl CurrentStateUpdate {
+    /// Complete read from the trusted native Electrum adapter. Pass its exact
+    /// endpoint after verifying the tip, current outputs and funding bodies.
+    /// A matching endpoint on every role enables checkpoint-bound Ord reuse.
+    /// This cannot establish an Esplora refresh baseline or authorize spending.
+    pub fn from_complete_electrum_read(
+        update: bdk_wallet::Update,
+        outputs: BTreeMap<OutPoint, TxOut>,
+        active_scripts: BTreeSet<ScriptBuf>,
+        endpoint: &str,
+    ) -> Result<Self, String> {
+        if endpoint.is_empty()
+            || endpoint
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            || update.chain.is_none()
+        {
+            return Err("Electrum read requires an endpoint and checkpoint".into());
+        }
+        let mut read = Self::from_complete_read(update, outputs, active_scripts)?;
+        read.provider = Some(ReadProvider::Electrum(endpoint.to_owned()));
+        Ok(read)
+    }
+
     /// Adapter boundary for non-HTTP transports. The caller must have completed
     /// every requested script read. Core still checks each claimed output
     /// against its funding transaction and canonical owned state on apply.
@@ -354,7 +403,7 @@ impl CurrentStateUpdate {
             }
         }
         Ok(Self {
-            esplora_provider: None,
+            provider: None,
             update,
             outputs,
             active_scripts,
@@ -934,9 +983,9 @@ async fn fetch_role_with_shared_chain(
     let mut update: bdk_wallet::Update = response.into();
     update.last_active_indices = last_active_indices;
     Ok(CurrentStateUpdate {
-        esplora_provider: client
+        provider: client
             .supports_default_transport()
-            .then(|| client.url().trim_end_matches('/').to_owned()),
+            .then(|| ReadProvider::Esplora(client.url().trim_end_matches('/').to_owned())),
         update,
         outputs,
         active_scripts,
