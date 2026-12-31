@@ -757,7 +757,7 @@ async fn electrum_delta_is_bound_to_transport_roles_endpoint_and_checkpoint() {
     };
     // All checkpoints extend 200. Different hashes at 201 are competing tips.
     for (endpoint, payment_endpoint, hash, include, delta) in [
-        (a, a, 8, vec![0], vec![0]),
+        (a, a, 8, vec![0], vec![0usize]),
         (a, a, 8, vec![0], vec![]),
         (a, a, 8, vec![0, 1], vec![1]),
         (a, a, 8, vec![1], vec![]),
@@ -812,7 +812,7 @@ async fn electrum_delta_is_bound_to_transport_roles_endpoint_and_checkpoint() {
             .iter()
             .map(|i| format!("{txid}:{i}"))
             .collect::<Vec<_>>();
-        let body = delta.iter().map(|i| &rows[*i as usize]).collect::<Vec<_>>();
+        let body = delta.iter().map(|&i| &rows[i]).collect::<Vec<_>>();
         let outputs = server
             .mock("POST", "/outputs")
             .match_body(if delta.is_empty() {
