@@ -148,7 +148,7 @@ read. Check account, wallet lifetime, sync status and provider as well.
 
 ```toml
 [dependencies]
-zinc-core = "0.17.1"
+zinc-core = "0.17.2"
 ```
 
 ### Cargo Features
@@ -167,7 +167,7 @@ derivation, PSBT construction, Ordinal Shield, Runestone simulation, and signing
 
 ```toml
 [dependencies]
-zinc-core = { version = "0.17.1", default-features = false }
+zinc-core = { version = "0.17.2", default-features = false }
 ```
 
 Core uses published BDK crates plus the explicitly named `zinc-esplora-client`

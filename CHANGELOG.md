@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-30
+
+### Added
+- Native Electrum clients can now reuse verified Ord output data and read ordered sat ranges after a complete wallet refresh. Reuse requires matching wallet, provider and chain evidence. Switching servers or encountering a reorg requires fresh verification.
+
 ## [0.17.1] - 2026-12-26
 
 ### Added
