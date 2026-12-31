@@ -1,4 +1,4 @@
-//! Sealed dApp and marketplace PSBT review engine.
+//! Sealed PSBT review engine for external requests.
 
 pub mod generic;
 pub mod purchase;

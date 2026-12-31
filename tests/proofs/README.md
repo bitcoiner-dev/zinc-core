@@ -9,20 +9,20 @@ python3 -I tests/proofs/run_signing_regtest.py /tmp/new-zinc-signing-evidence
 Requires native `bitcoind` and `bitcoin-cli`, or explicit absolute
 `ZINC_REGTEST_BITCOIND` / `ZINC_REGTEST_BITCOIN_CLI` paths. The evidence directory
 must not exist. The runner records source identity, binary hashes, the complete
-test log and a result for every independent consensus check. It earns no live
-marketplace qualification credit.
+test log and a result for every independent consensus check. This does
+not qualify any live integration.
 
 The ignored Rust integration test creates a fresh regtest datadir with P2P
 disabled and loopback-only cookie-authenticated RPC. Only synthetic coins and
 the repository's existing public test keys are used. It never opens an existing
-wallet, browser profile, marketplace payload or external backend. Its owned node
+wallet, browser profile, live service payload or external backend. Its owned node
 and datadir are removed before success is reported. `sendtoaddress` funds local
 regtest fixtures only. Signed review transactions are checked with
 `testmempoolaccept`; every check verifies that the mempool stays unchanged.
 
 Zinc's real `sign_psbt_batch` signs three declaration-free transactions: a
 Taproot carrier transfer, a script-path `SINGLE|ANYONECANPAY` authorization, and
-a key-path `ALL|ANYONECANPAY` return. Disposable coordinator, buyer and fee-sponsor
+a key-path `ALL|ANYONECANPAY` return. Disposable coordinator, recipient and fee-sponsor
 keys complete the alternate transactions locally. Nothing is returned to a site.
 Both native and nested SegWit payment profiles and raw/BIP86-tweaked Taproot
 leaf/internal keys are covered. Native/nested ECDSA spending is checked separately:
@@ -31,7 +31,7 @@ nested SegWit source that would acquire a scriptSig during finalization.
 
 For each of four variants, the node accepts the completed transfer, sale and
 return and separately accepts Zinc's ECDSA payment signature. Negative controls
-cover absent parents/signatures, changed seller payment amounts or destinations,
+cover absent parents/signatures, changed paired payment amounts or destinations,
 wrong Taproot control blocks/sighash bytes and changed recovery outputs. A
 positive control confirms that SINGLE|ACP really permits changes outside the
 paired output. Counterparty signatures are regenerated for payment mutations,
@@ -43,10 +43,10 @@ signatures, output metadata and transaction structure remain in force. The
 ordinary synthetic contract regression runs in the default unit suite; the live
 node test is opt-in. No production policy or committed WASM is changed.
 
-Limits: asset facts are synthetic test inputs, not evidence from an Ord indexer.
-These are equivalent generic transaction shapes, not signed copies of the actual
-ord.net mainnet requests. They establish Core signature and local transaction
-validity, not browser approval/response wiring or marketplace server acceptance.
+The fixtures use synthetic asset data and reproduce transaction structures
+without replaying signed mainnet requests. The checks establish Core signature
+and local transaction validity. They do not establish Ord indexer accuracy,
+browser approval or response handling, or acceptance by a remote service.
 No mainnet signing or real-key offline replay is implemented or authorized here.
 
 ## Shared-payment composition

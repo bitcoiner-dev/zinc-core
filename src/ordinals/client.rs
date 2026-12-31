@@ -209,6 +209,13 @@ pub(super) struct Classification {
 
 pub(super) type Classifications = Vec<Arc<Classification>>;
 
+#[derive(Default)]
+pub(super) struct ResolutionHints<'a> {
+    pub(super) identities: Option<&'a Identities>,
+    pub(super) cached_inscriptions: Option<&'a CachedInscriptions>,
+    pub(super) selection: Option<&'a BTreeMap<OutPoint, Option<String>>>,
+}
+
 #[derive(Deserialize)]
 struct OutputResponse {
     #[serde(default)]
@@ -1352,8 +1359,14 @@ impl OrdClient {
         &self,
         outpoints: &[String],
     ) -> Result<ResolvedAssets, OrdError> {
-        self.resolve_assets_for_outpoints_inner(outpoints, None, None, None, None, &mut Vec::new())
-            .await
+        self.resolve_assets_for_outpoints_inner(
+            outpoints,
+            None,
+            None,
+            ResolutionHints::default(),
+            &mut Vec::new(),
+        )
+        .await
     }
 
     /// Resolve assets and rare-sat protection for wallet-owned UTXOs.
@@ -1378,8 +1391,7 @@ impl OrdClient {
             &outpoints,
             Some(&expected),
             None,
-            None,
-            None,
+            ResolutionHints::default(),
             &mut Vec::new(),
         )
         .await
@@ -1391,8 +1403,14 @@ impl OrdClient {
         scripts: &HashMap<String, bitcoin::ScriptBuf>,
         network: bitcoin::Network,
     ) -> Result<ResolvedAssets, OrdError> {
-        self.resolve_wallet_outputs(utxos, scripts, network, None, None, &mut Vec::new())
-            .await
+        self.resolve_wallet_outputs(
+            utxos,
+            scripts,
+            network,
+            ResolutionHints::default(),
+            &mut Vec::new(),
+        )
+        .await
     }
 
     pub(super) async fn resolve_wallet_outputs(
@@ -1400,8 +1418,7 @@ impl OrdClient {
         utxos: &[(String, u64)],
         scripts: &HashMap<String, bitcoin::ScriptBuf>,
         network: bitcoin::Network,
-        identities: Option<&Identities>,
-        cached_inscriptions: Option<&CachedInscriptions>,
+        hints: ResolutionHints<'_>,
         classes: &mut Classifications,
     ) -> Result<ResolvedAssets, OrdError> {
         let expected: HashMap<String, u64> = utxos.iter().cloned().collect();
@@ -1413,8 +1430,7 @@ impl OrdClient {
             &outpoints,
             Some(&expected),
             Some((scripts, network)),
-            identities,
-            cached_inscriptions,
+            hints,
             classes,
         )
         .await
@@ -1426,10 +1442,14 @@ impl OrdClient {
         outpoints: &[String],
         expected_values: Option<&HashMap<String, u64>>,
         expected_scripts: Option<(&HashMap<String, bitcoin::ScriptBuf>, bitcoin::Network)>,
-        identities: Option<&Identities>,
-        cached_inscriptions: Option<&CachedInscriptions>,
+        hints: ResolutionHints<'_>,
         classes: &mut Classifications,
     ) -> Result<ResolvedAssets, OrdError> {
+        let ResolutionHints {
+            identities,
+            cached_inscriptions,
+            selection,
+        } = hints;
         if outpoints.is_empty() && classes.is_empty() {
             return Ok(ResolvedAssets::default());
         }
@@ -1590,6 +1610,21 @@ impl OrdClient {
         let mut outpoint_rune_names: Vec<(OutPoint, Vec<(String, u128)>)> = Vec::new();
         for e in classes.iter() {
             let outpoint = e.outpoint.parse::<OutPoint>().ok();
+            // Reject ineligible carriers and contaminated funding before any
+            // inscription or rune metadata reads. Never expand an unexpected
+            // multi-asset response into provider requests.
+            if let Some(selection) = selection {
+                let expected = outpoint
+                    .and_then(|op| selection.get(&op))
+                    .ok_or(OrdError::InvalidRequest)?;
+                if e.inscriptions != expected.as_slice()
+                    || !e.runes.is_empty()
+                    || e.rare.is_some()
+                    || e.ranges.is_none()
+                {
+                    return Err(OrdError::InvalidRequest);
+                }
+            }
             if let (Some(op), Some(summary)) = (outpoint, &e.rare) {
                 rare_sat_outpoints.insert(op, summary.clone());
                 protected_outpoints.insert(op);

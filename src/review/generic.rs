@@ -18,8 +18,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Authenticated transaction facts for an ordinary site PSBT. No site caption
-/// or guessed marketplace role is promoted into action semantics.
+/// Authenticated transaction facts for an ordinary site PSBT. Site captions and
+/// inferred participant roles cannot establish action semantics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenericPsbtReviewV1 {

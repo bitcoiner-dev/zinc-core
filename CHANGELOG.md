@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.3] - 2026-12-31
+
+### Added
+- Native software signers can verify up to 32 selected inscription carriers and fee inputs against an authenticated local checkpoint, Esplora and Ord. Verification covers only those outpoints. Signing still requires independent PSBT review.
+
 ## [0.17.2] - 2026-12-30
 
 ### Added
@@ -310,7 +315,7 @@ All notable changes to this project will be documented in this file.
   batches are permitted when every rune-carrying output of the `ALL`/`DEFAULT`
   split parent lands in non-dust `vault_wallet` outputs with exact `u128`
   conservation.
-- **Marketplace PSBT interoperability (lot splits, V3 exact bid accepts, staged batch buys):**
+- **PSBT interoperability for multi-inscription splits, exact V3 authorizations and staged batches:**
   - Generic PSBT review now allows splitting a multi-inscription foreign lot
     input across multiple non-dust `vault_wallet` outputs when every sat of the
     source lot interval is preserved with zero leakage to fees or other
@@ -408,7 +413,7 @@ All notable changes to this project will be documented in this file.
   purchases and sales still refuse script paths.
 - Return versioned Core-owned review facts and typed findings for exact batch
   entries; classify informational incoming postage from authenticated sat flow
-  and actual commitments without English-warning or marketplace-name policy.
+  and actual commitments independently of warning text or site names.
   Expose specific bounded resolver blockers while retaining existing confirmed
   parent, authority, asset-preservation and final-signing requirements.
 - Expose separate WASM hardware purchase review, batch planning, preparation and
@@ -426,7 +431,7 @@ All notable changes to this project will be documented in this file.
   public profiles. Bind review authority to signer kind, network, derivation mode,
   logical index and all installed public descriptors. Preserve current-source,
   postage and exact-commitment checks and refuse hardware software-signing calls.
-  This review foundation does not enable marketplace device execution or proofs.
+  These review APIs do not enable device signing or proofs for those operations.
 - Give standard external signers exact per-policy ephemeral PSBT copies, including
   lossless fixed-transaction v2 encoding for the Ledger SDK. Verify complete
   device returns against original transaction fields and metadata, preserving

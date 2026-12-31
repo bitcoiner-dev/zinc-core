@@ -217,8 +217,17 @@ impl ZincWallet {
     /// List every wallet UTXO (taproot keychain, plus payment in dual mode), annotated for
     /// coin-control UIs: address, confirmations, inscription ids/offsets, and an estimate of
     /// salvageable cardinal sats. Spans all derived addresses in each keychain.
+    /// A transaction-scoped signer exposes only selected outputs while its
+    /// evidence is valid and no outputs after expiry or invalidation.
     pub fn list_utxos(&self) -> Vec<UtxoItem> {
-        let tip = self.vault_wallet.local_chain().tip().height();
+        let tip = if self.transaction_inputs.is_some() {
+            let Some((height, _)) = self.transaction_scope_tip() else {
+                return Vec::new();
+            };
+            height
+        } else {
+            self.chain_tip_height()
+        };
         let mut out = Vec::new();
         let index = self.inscriptions_by_outpoint();
         self.collect_utxos_from(&self.vault_wallet, "taproot", tip, &index, &mut out);

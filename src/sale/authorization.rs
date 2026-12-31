@@ -1,5 +1,5 @@
-//! External PSBT authorization. Literal ancestry is evidence; it is not a
-//! marketplace workflow, transaction order, or permission supplied by a site.
+//! External PSBT authorization. Transaction ancestry establishes dependencies.
+//! A site cannot use it to declare intent, execution order or signing authority.
 use super::{
     current, fresh, money, recovery, request_hash, sources, state, wasm_now_secs, BTreeMap,
     BTreeSet, Deserialize, Engine, Hash, HashMap, PreparedSaleEntry, PreparedSaleScript, Psbt,
@@ -322,7 +322,8 @@ impl ZincWallet {
         if affected.is_empty() {
             return Err("authorization.not_required".into());
         }
-        if !self.signer.is_seed() || !fresh(self) {
+        let scoped = self.transaction_scope_tip().is_some();
+        if !self.signer.is_seed() || !(fresh(self) || scoped) {
             return Err("authorization.unavailable".into());
         }
         let mut psbts = request
@@ -332,6 +333,36 @@ impl ZincWallet {
             .collect::<Result<Vec<_>, _>>()?;
         for p in &mut psbts {
             self.enrich_and_validate_prevouts(p)?;
+        }
+        if scoped {
+            if affected.len() != request.entries.len() {
+                return Err("authorization.selection_mismatch".into());
+            }
+            // No generic signing, unrelated wallet inputs, or custom keys
+            // outside the selected carrier and funding set.
+            for (entry, psbt) in request.entries.iter().zip(&psbts) {
+                let selected = self.authorization_input_indices(entry, psbt)?;
+                if !selected.iter().any(|i| {
+                    psbt.unsigned_tx.input.get(*i).is_some_and(|input| {
+                        self.inscriptions.iter().any(|inscription| {
+                            inscription.satpoint.outpoint == input.previous_output
+                        })
+                    })
+                }) {
+                    return Err("authorization.selection_mismatch".into());
+                }
+                for (i, input) in psbt.unsigned_tx.input.iter().enumerate() {
+                    let prev = psbt
+                        .spend_utxo(i)
+                        .map_err(|_| "authorization.missing_prevout")?;
+                    let owned = self.owns_output_script(&prev.script_pubkey);
+                    if (selected.contains(&i) || owned)
+                        && (!owned || !self.classified_outpoints.contains(&input.previous_output))
+                    {
+                        return Err("authorization.selection_mismatch".into());
+                    }
+                }
+            }
         }
         let txids: BTreeMap<_, _> = psbts
             .iter()
@@ -418,11 +449,12 @@ impl ZincWallet {
             return Err("authorization.ancestry_limit".into());
         }
         let context = SaleContext {
+            scope_policy: self.scope_policy(),
             authority: ReviewAuthority::capture(self, false)?,
             state: state(self)?,
             chain_observed: self.chain_observed_at_unix,
             assets_observed: self.ordinals_observed_at_unix,
-            height: self.chain_tip_height(),
+            height: self.review_height(),
         };
         let source = SaleReviewCapture {
             context,

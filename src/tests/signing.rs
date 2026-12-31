@@ -241,8 +241,7 @@ mod tests {
             .unwrap();
         let signed_psbt = Psbt::deserialize(&signed_bytes).unwrap();
 
-        // 5. Assert: MUST be Partially Signed (Xverse style)
-        // Should NOT have final witness
+        // 5. Partial signing must leave the final witness unset.
         assert!(
             signed_psbt.inputs[0].final_script_witness.is_none(),
             "Should NOT have final_script_witness (must be partial)"

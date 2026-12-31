@@ -62,13 +62,25 @@ impl ZincWallet {
         &'a self,
         wallet: &'a Wallet,
     ) -> impl Iterator<Item = LocalOutput> + 'a {
+        // Narrow at the BDK index so repeated reads of the detached signer
+        // never materialize, annotate or derive addresses for unrelated coins.
+        let index = self.role_index(wallet);
+        let all = self
+            .transaction_inputs
+            .is_none()
+            .then(|| index.outpoints().iter().copied());
+        let selected = self.transaction_inputs.iter().flat_map(|inputs| {
+            inputs
+                .iter()
+                .filter_map(|op| index.txout(*op).map(|(key, _)| (*key, *op)))
+        });
         wallet
             .tx_graph()
             .filter_chain_unspents(
                 wallet.local_chain(),
                 wallet.latest_checkpoint().block_id(),
                 CanonicalizationParams::default(),
-                self.role_index(wallet).outpoints().iter().copied(),
+                all.into_iter().flatten().chain(selected),
             )
             .map(|((keychain, derivation_index), out)| LocalOutput {
                 outpoint: out.outpoint,

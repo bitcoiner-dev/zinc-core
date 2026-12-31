@@ -266,18 +266,30 @@ pub(super) async fn read_with_script_candidates(
         update.txouts.extend(body.prevouts);
         update.txs.push(body.tx);
     }
-    let jobs = plan(&widths, outputs, batch_outspends);
+    check_unspent(client, &widths, outputs, batch_outspends, parallel).await?;
+    Ok(update)
+}
+
+/// Strict coverage across selected parent transactions. No fallback requests
+/// after errors, partial batches or rate limits.
+pub(crate) async fn check_unspent(
+    client: &Client,
+    widths: &BTreeMap<Txid, usize>,
+    outputs: &BTreeMap<OutPoint, TxOut>,
+    batch_outspends: bool,
+    parallel: usize,
+) -> Result<(), CurrentStateError> {
+    let jobs = plan(widths, outputs, batch_outspends);
     let concurrency = if batch_outspends {
         parallel.min(4)
     } else {
         parallel
     };
     stream::iter(jobs)
-        .map(|job| check_spends(client, job, outputs, &widths))
+        .map(|job| check_spends(client, job, outputs, widths))
         .buffer_unordered(concurrency)
         .try_for_each(|()| async { Ok(()) })
-        .await?;
-    Ok(update)
+        .await
 }
 
 #[derive(Debug, PartialEq, Eq)]

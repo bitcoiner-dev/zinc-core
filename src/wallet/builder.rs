@@ -458,6 +458,7 @@ impl WalletBuilder {
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            transaction_inputs: None,
             #[cfg(feature = "network")]
             ord_state: Default::default(),
             #[cfg(feature = "network")]
@@ -634,6 +635,7 @@ impl WalletBuilder {
             activity_first_page: None,
             activity_pages: std::collections::BTreeMap::new(),
             current_state: None,
+            transaction_inputs: None,
             #[cfg(feature = "network")]
             ord_state: Default::default(),
             #[cfg(feature = "network")]

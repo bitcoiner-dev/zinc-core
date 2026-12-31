@@ -5,6 +5,41 @@ parents, keys, origins and offer terms are declarations to check. Hosts bind
 approval to the exact request, Core plan, origin/account/network/session and
 current configured sources, and revalidate before releasing signatures.
 
+## Transaction-scoped input verification
+
+With the `network` feature, call `ZincWallet::verify_transaction_scope` on
+a **disposable software wallet** restored from an authenticated checkpoint
+for the owning account. Keep the active wallet separate. Discard the
+disposable wallet after the action, including on cancellation or failure.
+The call invalidates prior reviews and asset verification. Failure or expiry
+does not restore account-wide access to this signer.
+
+Supply 1–32 distinct outpoints, including at least one inscription carrier.
+Pair each carrier with `Some(inscription_id)` for its sole inscription and
+each additional fee input with `None`. Inscription IDs must be unique.
+Each selected output must already be confirmed and owned in the checkpoint.
+Core checks the chain checkpoint and live outspends with Esplora and asks
+Ord for just those outputs and their metadata. Enable batched outspends only
+for a provider that supports them. A failed or incomplete batch stops the
+check without retrying each outpoint. A missing checkpoint, a spent input,
+incomplete evidence, an unexpected inscription, a Rune or a rare sat blocks
+the selection. Refresh discovery separately when a coin is missing locally.
+
+Use `transaction_scope_tip()` to check the observed tip against the host's
+current chain view. While `transaction_scope_verified()` is true,
+`list_utxos()` and `verified_sat_ranges()` cover the selection only.
+Both account-wide Ord verification flags remain false. After invalidation
+or expiry, `list_utxos()` returns no outputs.
+
+While the evidence is current, call `capture_signature_authorization_review`,
+resolve against the same sources and apply the review before preflight and
+signing. This independent review checks the actual transaction, including
+counterparty inputs. Each PSBT must request a signature for a selected
+carrier. Every wallet input must be in scope. Discard expired evidence
+and require a new review if the selection changes.
+
+## Supported operations
+
 | Dimension | Enabled subset |
 |---|---|
 | Encodings | Canonical base64 PSBT v0; transaction v1/v2 |
@@ -74,7 +109,7 @@ and complete ancestry, checks current confirmed/indexed roots and refuses
 conflicts, unused evidence and resource overruns. A supplied unpublished child
 may spend a currently unspent confirmed root; it cannot override a different
 observed spender. This proves conditional sat movement, not signatures, consensus
-validity, mempool admission or confirmation. No marketplace identity is involved.
+validity, mempool admission or confirmation. The check is independent of the requesting site.
 
 The resulting `unconfirmedDelivery` report is bound to the exact Core review and
 plan. It names proven inscription delivery while `assets_verified` remains false:
@@ -135,7 +170,7 @@ domains. `test-vectors/external-device-passes-v1.json` includes actual Core
 preparation and captured Ledger SDK returns for mixed policies and unselected
 same-address/foreign inputs. Native and WASM tests verify those returns.
 
-## Public-profile marketplace review foundation
+## External PSBT review with public wallet profiles
 
 The Rust APIs `capture_external_purchase_review`, `capture_external_sale_review`
 and `preflight_external_psbt_batch_plan` permit the existing sealed current-source
@@ -182,9 +217,10 @@ below; it cannot establish asset identity or an exact fee.
 
 The returned analysis includes independently resolved foreign assets and exact
 sat flow; `ownedOutputIndices` identifies descriptor-confirmed output ownership,
-including external receive addresses, without guessed marketplace roles or action semantics. All existing
-selected-input, sighash, burn and wallet asset-preservation rules still apply;
-foreign inscription postage must remain together in its actual destination.
+including external receive addresses. Core does not infer participant roles or
+action semantics. Existing selected-input, sighash, burn and wallet
+asset-preservation rules still apply. Foreign inscription postage must remain
+together in its actual destination.
 Authenticated missing parent fields are internal or bounded device copies. Site
 PSBT records and unsigned transaction bytes are preserved in returned results.
 
@@ -292,8 +328,8 @@ external-return request; hosts cannot supply review facts as authority.
 Informational incoming presentation requires verified complete assets and flow,
 owned selected ALL/DEFAULT operations, owned inscription destinations and whole
 foreign postage preservation without gratuitous tail padding. Typed danger and
-other substantive findings retain their risk floor. Foreign commitments are read
-from the actual PSBT in Core, not inferred from one marketplace's format.
+other substantive findings retain their risk floor. Core reads foreign commitments
+directly from the PSBT, independently of the requesting application's format.
 
 Established resolver failures use bounded `REVIEW_BLOCKED_V1:` JSON diagnostics
 with a closed code, optional input index and conservatively established ownership.
@@ -313,9 +349,9 @@ inputs, finalization, unqualified keys, rare sats and asset-creation artifacts
 remain refused. Rune permissions currently require direct confirmed roots;
 inscription-only ancestry tracing cannot prove rune ancestry.
 
-The review remains a warning. It names only the input assets being authorized,
-not a listing workflow, final recipient, final network fee or exclusive payment.
-Output asset assignments are withheld. Optional declarations are cross-checks;
+The review remains a warning. It names only the input assets being authorized.
+It cannot establish the final workflow, recipient, network fee or exclusivity
+of a payment. Output asset assignments are withheld. Optional declarations are cross-checks;
 no website identity or caller ordering grants authority. Returned PSBT transaction
 structure and unrelated records remain unchanged.
 

@@ -93,7 +93,7 @@ pub struct SignOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sighash: Option<u8>,
     /// If true, finalize the PSBT after signing (for internal wallet use).
-    /// Defaults to false for dApp/marketplace compatibility.
+    /// Defaults to false so external callers can collect partial signatures.
     #[serde(default)]
     pub finalize: bool,
 }
@@ -190,6 +190,9 @@ pub struct ZincWallet {
     pub(crate) activity_first_page: Option<crate::history::TransactionPage>,
     pub(crate) activity_pages: std::collections::BTreeMap<String, crate::history::TransactionPage>,
     pub(crate) current_state: Option<crate::current_state::CurrentStateSnapshot>,
+    // One-way narrowing for a disposable signer. Revocation or failed scope
+    // verification must never fall back to ordinary account reads/signing.
+    pub(crate) transaction_inputs: Option<Box<[bitcoin::OutPoint]>>,
     #[cfg(feature = "network")]
     pub(crate) ord_state: crate::ordinals::reconciliation::OrdState,
     #[cfg(feature = "network")]
@@ -696,6 +699,9 @@ impl ZincWallet {
     /// Update the monotonic account generation counter after an atomic handle replacement.
     #[doc(hidden)]
     pub fn set_account_generation(&mut self, generation: u64) {
+        if self.transaction_inputs.is_some() && self.account_generation != generation {
+            self.invalidate_asset_state();
+        }
         self.account_generation = generation;
     }
 
@@ -802,6 +808,21 @@ impl ZincWallet {
     #[must_use]
     pub fn asset_data_generation(&self) -> u64 {
         self.asset_data_generation
+    }
+
+    #[cfg(not(feature = "network"))]
+    pub(crate) fn transaction_scope_tip(&self) -> Option<(u32, bitcoin::BlockHash)> {
+        None
+    }
+
+    #[cfg(not(feature = "network"))]
+    pub(crate) fn scope_policy(&self) -> Option<(String, bool)> {
+        None
+    }
+
+    pub(crate) fn review_height(&self) -> u32 {
+        self.transaction_scope_tip()
+            .map_or_else(|| self.chain_tip_height(), |tip| tip.0)
     }
 
     pub(crate) fn asset_state_is_current(&self) -> bool {

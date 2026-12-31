@@ -84,10 +84,16 @@ impl ZincWallet {
             }
         }
         let now = wasm_now_secs();
+        let scoped = self.transaction_scope_tip().is_some();
+        let chain_observed = if scoped {
+            self.ordinals_observed_at_unix
+        } else {
+            self.chain_observed_at_unix
+        };
         if !self.signer.is_seed()
             || self.is_syncing
-            || !self.asset_state_is_current()
-            || [self.chain_observed_at_unix, self.ordinals_observed_at_unix]
+            || !(self.asset_state_is_current() || scoped)
+            || [chain_observed, self.ordinals_observed_at_unix]
                 .iter()
                 .any(|time| time.is_none_or(|time| time > now || now.saturating_sub(time) > 120))
         {
@@ -96,7 +102,7 @@ impl ZincWallet {
         let unavailable: BTreeSet<OutPoint> = self.unavailable_outpoints().into_iter().collect();
         let mut rows = Vec::new();
         let mut owned_addresses = BTreeSet::new();
-        let tip = self.chain_tip_height();
+        let tip = self.review_height();
         for wallet in std::iter::once(&self.vault_wallet).chain(self.payment_wallet.iter()) {
             for unspent in self.current_unspent(wallet) {
                 let address =

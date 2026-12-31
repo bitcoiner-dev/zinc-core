@@ -218,6 +218,7 @@ pub struct SaleBatchReviewV1 {
 }
 #[derive(Clone)]
 struct SaleContext {
+    scope_policy: Option<(String, bool)>,
     authority: ReviewAuthority,
     state: String,
     chain_observed: Option<u64>,
@@ -316,15 +317,20 @@ fn fresh(wallet: &ZincWallet) -> bool {
         .all(|at| at.is_some_and(|at| review_evidence_is_fresh(at, now)))
 }
 fn current(wallet: &ZincWallet, context: &SaleContext, at: u64) -> bool {
-    fresh(wallet)
+    let valid = if let Some(expected) = &context.scope_policy {
+        wallet.transaction_scope_tip().is_some() && wallet.scope_policy().as_ref() == Some(expected)
+    } else {
+        fresh(wallet)
+    };
+    valid
         && context.authority.matches(wallet)
         && state(wallet).is_ok_and(|s| s == context.state)
         && context.chain_observed == wallet.chain_observed_at_unix
         && context.assets_observed == wallet.ordinals_observed_at_unix
-        && context.height == wallet.chain_tip_height()
+        && context.height == wallet.review_height()
         && review_evidence_is_fresh(at, wasm_now_secs())
 }
-fn sources(ord: &str, chain: &str) -> String {
+pub(crate) fn sources(ord: &str, chain: &str) -> String {
     sha256::Hash::hash(
         format!(
             "{}\0{}",
@@ -431,6 +437,7 @@ impl ZincWallet {
         self.sale_reviews.clear();
         Ok(SaleReviewCapture {
             context: SaleContext {
+                scope_policy: None,
                 authority,
                 state: state(self)?,
                 chain_observed: self.chain_observed_at_unix,
@@ -595,6 +602,18 @@ impl SaleReviewCapture {
         ord: &crate::ordinals::OrdClient,
         esplora_url: &str,
     ) -> Result<ResolvedSaleReview, String> {
+        // A captured scope cannot be redirected to a different provider,
+        // even before the wallet is reacquired for review application.
+        if self
+            .context
+            .scope_policy
+            .as_ref()
+            .is_some_and(|(expected, _)| {
+                expected != &sources(ord.configured_base_url(), esplora_url)
+            })
+        {
+            return Err("authorization.stale_review".into());
+        }
         let chain =
             configured_esplora_client(esplora_url).map_err(|_| "sale.backend_unavailable")?;
         let (height, indexed) =
@@ -620,7 +639,15 @@ impl SaleReviewCapture {
         .buffer_unordered(SALE_FETCH_CONCURRENCY)
         .collect::<Vec<_>>();
 
-        let root_ops: Vec<OutPoint> = self.roots.keys().copied().collect();
+        // Scoped verification checks the exact widths of the freshly fetched
+        // parents before issuing strict batches. Ordinary reviews keep their
+        // existing concurrent outspend reads.
+        let scoped = self.context.scope_policy.as_ref();
+        let root_ops: Vec<OutPoint> = if scoped.is_some() {
+            Vec::new()
+        } else {
+            self.roots.keys().copied().collect()
+        };
         let use_batch_outspends = crate::restore_batch::restore_batch_lookup_supported(chain.url());
         let outspend_fetches =
             crate::ancestry::fetch_outspends_wave(&chain, &root_ops, use_batch_outspends);
@@ -656,14 +683,17 @@ impl SaleReviewCapture {
                 }
                 slot.insert(tx);
             }
-            let spent_res = fetched_outspends
-                .get(outpoint)
-                .ok_or("sale.backend_unavailable")?;
             if transactions[&outpoint.txid]
                 .output
                 .get(outpoint.vout as usize)
                 != Some(expected)
-                || spent_res
+            {
+                return Err("sale.prevout_unverified".into());
+            }
+            if scoped.is_none()
+                && fetched_outspends
+                    .get(outpoint)
+                    .ok_or("sale.backend_unavailable")?
                     .as_ref()
                     .map_err(|_| "sale.backend_unavailable")?
                     .as_ref()
@@ -671,6 +701,21 @@ impl SaleReviewCapture {
             {
                 return Err("sale.prevout_unverified".into());
             }
+        }
+        if let Some((_, batch)) = scoped {
+            let widths = transactions
+                .iter()
+                .map(|(id, tx)| (*id, tx.output.len()))
+                .collect();
+            crate::current_state::check_unspent(
+                &chain,
+                &widths,
+                &self.roots,
+                *batch && self.roots.len() > 1,
+                4,
+            )
+            .await
+            .map_err(|_| "sale.prevout_unverified")?;
         }
         let utxos = self
             .roots
@@ -682,7 +727,14 @@ impl SaleReviewCapture {
             .iter()
             .map(|(outpoint, output)| (outpoint.to_string(), output.script_pubkey.clone()))
             .collect();
-        let assets = ord
+        let bounded;
+        let resolver = if scoped.is_some() {
+            bounded = ord.clone().with_bounded_ancestry_assets();
+            &bounded
+        } else {
+            ord
+        };
+        let assets = resolver
             .resolve_assets_for_owned_utxos(&utxos, &scripts, self.network)
             .await
             .map_err(|_| "sale.classification_unavailable")?;

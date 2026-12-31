@@ -2,6 +2,7 @@
 //! No host-provided observation can construct or mutate this proof.
 #[cfg(all(feature = "vault", not(target_arch = "wasm32")))]
 mod persistent;
+mod transaction_scope;
 
 use super::client::Classifications;
 use super::inscription_cache::{self, InscriptionCache};
@@ -25,6 +26,9 @@ type Coin = (Option<u32>, u64, ScriptBuf);
 pub(crate) struct OrdState {
     read: Option<Arc<ReadProvider>>,
     previous: Option<Arc<Snapshot>>,
+    // Never retained for incremental sync or installed as an account snapshot.
+    scoped: Option<Arc<Snapshot>>,
+    scope_batch: bool,
 }
 
 struct Snapshot {
@@ -49,6 +53,8 @@ impl OrdState {
                 .previous
                 .filter(|snapshot| self.read.is_none() && snapshot.base.as_ref() == &base),
             read: Some(Arc::new(base)),
+            scoped: None,
+            scope_batch: false,
         }
     }
 
@@ -105,6 +111,7 @@ pub struct OrdChainContext {
     etchings: Option<Arc<RuneCache>>,
     inscriptions: Option<Arc<InscriptionCache>>,
     outputs: HashMap<String, Coin>,
+    selection: Option<std::collections::BTreeMap<OutPoint, Option<String>>>,
     state: OrdState,
 }
 
@@ -166,9 +173,18 @@ impl ZincWallet {
             ranges: &'a [(u64, u64)],
         }
 
-        let snapshot = self.ord_state.previous.as_ref()?;
+        let snapshot = if self.transaction_scope_verified() {
+            self.ord_state.scoped.as_ref()?
+        } else {
+            let snapshot = self.ord_state.previous.as_ref()?;
+            if !self.asset_state_is_current()
+                || snapshot.anchor != self.vault_wallet.latest_checkpoint().block_id()
+            {
+                return None;
+            }
+            snapshot
+        };
         if self.ord_state.read.is_some()
-            || !self.asset_state_is_current()
             || ord_url.trim_end_matches('/').is_empty()
             || snapshot.ord.trim_end_matches('/') != ord_url.trim_end_matches('/')
             || snapshot.base.as_ref() != &expected
@@ -176,7 +192,6 @@ impl ZincWallet {
             || snapshot.account_generation != self.account_generation()
             || snapshot.chain_generation != self.chain_state_generation()
             || snapshot.asset_generation != self.asset_data_generation()
-            || snapshot.anchor != self.vault_wallet.latest_checkpoint().block_id()
             || snapshot.classes.len() != self.classified_outpoints.len()
             || snapshot.classes.len()
                 != snapshot
@@ -269,6 +284,7 @@ impl ZincWallet {
             etchings: self.verified_etchings.clone(),
             inscriptions: self.verified_inscriptions.clone(),
             outputs,
+            selection: None,
             state: self.ord_state.clone(),
         }
     }
@@ -406,8 +422,11 @@ impl OrdClient {
                 &queryable,
                 &scripts,
                 context.network,
-                Some(cached_etchings.unwrap_or(&empty)),
-                cached_inscriptions,
+                super::client::ResolutionHints {
+                    identities: Some(cached_etchings.unwrap_or(&empty)),
+                    cached_inscriptions,
+                    selection: context.selection.as_ref(),
+                },
                 &mut classes,
             )
             .await?;

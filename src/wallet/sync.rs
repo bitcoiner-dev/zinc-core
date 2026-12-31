@@ -780,9 +780,10 @@ impl ZincWallet {
         self.outpoint_runes = outpoint_runes;
         self.rune_info_cache = rune_info_cache;
         self.classified_outpoints = classified_outpoints;
-        self.ordinals_verified = true;
-        self.ordinals_metadata_complete = true;
-        self.ordinals_verified_generation = Some(expected_chain_generation);
+        self.ordinals_verified = self.transaction_inputs.is_none();
+        self.ordinals_metadata_complete = self.transaction_inputs.is_none();
+        self.ordinals_verified_generation =
+            self.ordinals_verified.then_some(expected_chain_generation);
         self.ordinals_observed_at_unix = Some(wasm_now_secs());
         if changed {
             self.asset_data_generation = self.asset_data_generation.wrapping_add(1);

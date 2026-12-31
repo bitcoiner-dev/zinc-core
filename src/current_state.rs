@@ -23,6 +23,8 @@ mod funding;
 use bdk_wallet::KeychainKind;
 use bitcoin::{OutPoint, ScriptBuf, TxOut};
 #[cfg(feature = "network")]
+pub(crate) use funding::check_unspent;
+#[cfg(feature = "network")]
 use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "network")]

@@ -1,10 +1,9 @@
-//! End-to-end positive and adversarial tests for the three real-world
-//! marketplace shapes surfaced by the modeled corpus:
-//! 1. Multi-inscription lot split postage (ord.net lot buy).
-//! 2. Exact V3 (TRUC) authorization with unconfirmed plain-BTC counterparty
-//!    deposit in `parent_evidence` (Satflow v3 collection bid accept).
-//! 3. Staged multi-entry batch buy (`prep` -> `purchase` -> `transfer`) where
-//!    later entries spend plain wallet coin-prep outputs created by `prep`.
+//! Positive and adversarial PSBT composition tests.
+//! 1. Split one carrier's postage across multiple inscription outputs.
+//! 2. Authorize a V3 (TRUC) transaction with an unconfirmed plain-BTC
+//!    counterparty deposit supplied through `parent_evidence`.
+//! 3. Spend wallet funding outputs from an earlier entry in the same batch
+//!    (`prep` -> `escrow` -> `transfer`).
 
 use crate::builder::{AddressScheme, PaymentAddressType, ZincWallet};
 use crate::ordinals::OrdClient;
@@ -159,10 +158,10 @@ fn seed_chain_mocks(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Multi-inscription lot split postage (ord.net lot buy)
+// 1. Split the postage of a multi-inscription carrier
 // ---------------------------------------------------------------------------
 
-async fn run_lot_split_case(case: &str) -> Result<(), String> {
+async fn run_carrier_split_case(case: &str) -> Result<(), String> {
     let (mut wallet, original, foreign) = setup_versioned(
         AddressScheme::Dual,
         PaymentAddressType::NativeSegwit,
@@ -174,7 +173,7 @@ async fn run_lot_split_case(case: &str) -> Result<(), String> {
     let own_op = original.unsigned_tx.input[1].previous_output;
     let own_prev = original.spend_utxo(1).unwrap().clone();
     let own_non_witness = original.inputs[1].non_witness_utxo.clone();
-    let seller_script = foreign.output[0].script_pubkey.clone();
+    let counterparty_script = foreign.output[0].script_pubkey.clone();
     let vault_script = wallet
         .vault_wallet
         .peek_address(bdk_wallet::KeychainKind::External, 0)
@@ -198,7 +197,7 @@ async fn run_lot_split_case(case: &str) -> Result<(), String> {
     let id_a = format!("{}i0", root_a.compute_txid());
     let id_b = format!("{}i0", root_b.compute_txid());
 
-    // Unpublished TX1 merges root_a (546) + root_b (546) into one 1,092-sat lot UTXO.
+    // Unpublished TX1 merges root_a (546) + root_b (546) into one 1,092-sat carrier.
     let parent_tx = Transaction {
         version: Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -214,20 +213,20 @@ async fn run_lot_split_case(case: &str) -> Result<(), String> {
         ],
         output: vec![TxOut {
             value: Amount::from_sat(1092),
-            script_pubkey: seller_script.clone(),
+            script_pubkey: counterparty_script.clone(),
         }],
     };
     let parent_txid = parent_tx.compute_txid();
 
-    // Settlement splits 1,092-sat lot into two outputs (or tampers per `case`).
-    let (out0_val, out1_val, out1_script, seller_val) = match case {
-        "valid-lot-split" => (546u64, 546u64, vault_script.clone(), 10_000u64),
-        "leak-one-sat-to-seller" => (546, 545, vault_script.clone(), 10_001),
+    // Split the 1,092-sat carrier into two outputs (or tampers per `case`).
+    let (out0_val, out1_val, out1_script, counterparty_value) = match case {
+        "valid-carrier-split" => (546u64, 546u64, vault_script.clone(), 10_000u64),
+        "leak-one-sat-to-counterparty" => (546, 545, vault_script.clone(), 10_001),
         "payment-wallet-dest" => (546, 546, payment_script.clone(), 10_000),
-        "external-dest" => (546, 546, seller_script.clone(), 10_000),
+        "external-dest" => (546, 546, counterparty_script.clone(), 10_000),
         _ => unreachable!(),
     };
-    let change_val = own_prev.value.to_sat() - seller_val - 1000;
+    let change_val = own_prev.value.to_sat() - counterparty_value - 1000;
     let mut psbt = Psbt::from_unsigned_tx(Transaction {
         version: Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -251,8 +250,8 @@ async fn run_lot_split_case(case: &str) -> Result<(), String> {
                 script_pubkey: out1_script,
             },
             TxOut {
-                value: Amount::from_sat(seller_val),
-                script_pubkey: seller_script.clone(),
+                value: Amount::from_sat(counterparty_value),
+                script_pubkey: counterparty_script.clone(),
             },
             TxOut {
                 value: Amount::from_sat(change_val),
@@ -265,7 +264,7 @@ async fn run_lot_split_case(case: &str) -> Result<(), String> {
     psbt.inputs[1].witness_utxo = Some(own_prev);
     psbt.inputs[1].non_witness_utxo = own_non_witness;
 
-    let mut entry = batch_entry("lot-settlement", &psbt, 1, false);
+    let mut entry = batch_entry("carrier-split", &psbt, 1, false);
     entry.parent_evidence = Some(ParentEvidenceV1 {
         version: 1,
         transactions: vec![ParentTransactionV1 {
@@ -348,27 +347,27 @@ async fn run_lot_split_case(case: &str) -> Result<(), String> {
 }
 
 #[tokio::test]
-async fn multi_inscription_lot_split_into_vault_outputs_succeeds_and_tampering_refuses() {
-    run_lot_split_case("valid-lot-split")
+async fn multi_inscription_split_preserves_postage_and_vault_destinations() {
+    run_carrier_split_case("valid-carrier-split")
         .await
-        .expect("clean lot split into two buyer vault outputs should succeed");
+        .expect("two vault outputs should preserve the original postage");
     for bad in [
-        "leak-one-sat-to-seller",
+        "leak-one-sat-to-counterparty",
         "payment-wallet-dest",
         "external-dest",
     ] {
         assert!(
-            run_lot_split_case(bad).await.is_err(),
-            "lot split negative case {bad} must fail closed"
+            run_carrier_split_case(bad).await.is_err(),
+            "carrier split negative case {bad} must fail closed"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 2. Exact V3 (TRUC) bid accept with unconfirmed plain-BTC counterparty deposit
+// 2. Exact V3 (TRUC) authorization with an unconfirmed plain-BTC counterparty deposit
 // ---------------------------------------------------------------------------
 
-async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
+async fn run_v3_deposit_case(case: &str) -> Result<(), String> {
     let (mut wallet, original, foreign) = setup_versioned(
         AddressScheme::Dual,
         PaymentAddressType::NestedSegwit,
@@ -394,7 +393,7 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
         .peek_address(bdk_wallet::KeychainKind::External, 0)
         .address
         .script_pubkey();
-    let bidder_script = foreign.output[0].script_pubkey.clone();
+    let counterparty_script = foreign.output[0].script_pubkey.clone();
 
     let insc_funding_tx = Transaction {
         version: Version::TWO,
@@ -444,8 +443,8 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
             timestamp: None,
         });
 
-    // Bidder's confirmed root + unpublished v3 deposit tx.
-    let mut bidder_root = Transaction {
+    // An unpublished V3 deposit spends the counterparty's confirmed output.
+    let mut counterparty_root = Transaction {
         version: Version::TWO,
         lock_time: bitcoin::absolute::LockTime::from_consensus(42),
         input: vec![TxIn {
@@ -454,17 +453,17 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
         }],
         output: vec![TxOut {
             value: Amount::from_sat(100_000),
-            script_pubkey: bidder_script.clone(),
+            script_pubkey: counterparty_script.clone(),
         }],
     };
     if case == "deposit-spends-wallet-root" {
-        bidder_root.output[0].script_pubkey = payment_script.clone();
+        counterparty_root.output[0].script_pubkey = payment_script.clone();
     }
     let deposit_outputs = if case == "deposit-cenotaph" {
         vec![
             TxOut {
                 value: Amount::from_sat(100_000),
-                script_pubkey: bidder_script.clone(),
+                script_pubkey: counterparty_script.clone(),
             },
             TxOut {
                 value: Amount::ZERO,
@@ -474,14 +473,14 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
     } else {
         vec![TxOut {
             value: Amount::from_sat(100_000),
-            script_pubkey: bidder_script.clone(),
+            script_pubkey: counterparty_script.clone(),
         }]
     };
     let deposit_tx = Transaction {
         version: Version::non_standard(3),
         lock_time: bitcoin::absolute::LockTime::ZERO,
         input: vec![TxIn {
-            previous_output: OutPoint::new(bidder_root.compute_txid(), 0),
+            previous_output: OutPoint::new(counterparty_root.compute_txid(), 0),
             ..Default::default()
         }],
         output: deposit_outputs,
@@ -531,7 +530,7 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
             output: vec![
                 TxOut {
                     value: Amount::from_sat(546),
-                    script_pubkey: bidder_script.clone(),
+                    script_pubkey: counterparty_script.clone(),
                 },
                 TxOut {
                     value: Amount::from_sat(payout_sats),
@@ -550,7 +549,7 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
         Some(bitcoin::psbt::PsbtSighashType::from_u32(u32::from(sighash)));
 
     let mut entry = crate::psbt_batch::PsbtSigningEntryV1 {
-        id: "v3-accept".into(),
+        id: "v3-deposit".into(),
         psbt: encode(&psbt),
         encoding: "base64".into(),
         options: crate::builder::SignOptions {
@@ -589,7 +588,7 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
         entries: vec![entry],
     };
 
-    let bidder_insc_id = format!("{}i0", bidder_root.compute_txid());
+    let counterparty_insc_id = format!("{}i0", counterparty_root.compute_txid());
     let mut ord_rows = vec![
         serde_json::json!({
             "indexed": true,
@@ -611,11 +610,11 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
         }),
         serde_json::json!({
             "indexed": true,
-            "outpoint": format!("{}:0", bidder_root.compute_txid()),
-            "transaction": bidder_root.compute_txid().to_string(),
+            "outpoint": format!("{}:0", counterparty_root.compute_txid()),
+            "transaction": counterparty_root.compute_txid().to_string(),
             "value": 100_000,
             "sat_ranges": [[300_000, 400_000]],
-            "inscriptions": if case == "deposit-has-inscription" { vec![bidder_insc_id.clone()] } else { vec![] },
+            "inscriptions": if case == "deposit-has-inscription" { vec![counterparty_insc_id.clone()] } else { vec![] },
             "runes": {}
         }),
     ];
@@ -625,8 +624,8 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
     )];
     if case == "deposit-has-inscription" {
         insc_rows.push((
-            bidder_insc_id.clone(),
-            serde_json::json!({"id": bidder_insc_id, "number": 2, "satpoint": format!("{}:0:0", bidder_root.compute_txid()), "value": 100_000, "content_type": "text/plain"}),
+            counterparty_insc_id.clone(),
+            serde_json::json!({"id": counterparty_insc_id, "number": 2, "satpoint": format!("{}:0:0", counterparty_root.compute_txid()), "value": 100_000, "content_type": "text/plain"}),
         ));
     }
 
@@ -636,7 +635,7 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
         &mut server,
         &wallet,
         height,
-        &[insc_funding_tx, payment_tx, bidder_root],
+        &[insc_funding_tx, payment_tx, counterparty_root],
         &ord_rows,
         &insc_rows,
     );
@@ -671,11 +670,10 @@ async fn run_v3_bid_accept_case(case: &str) -> Result<(), String> {
 }
 
 #[tokio::test]
-async fn v3_exact_bid_accept_with_unconfirmed_plain_btc_deposit_succeeds_and_adversarial_cases_refuse(
-) {
-    run_v3_bid_accept_case("valid")
+async fn v3_exact_authorization_requires_verified_plain_btc_deposit() {
+    run_v3_deposit_case("valid")
         .await
-        .expect("exact V3 bid accept with verified plain-BTC unconfirmed deposit should succeed");
+        .expect("exact V3 authorization should permit a verified unconfirmed plain-BTC deposit");
     for bad in [
         "v3-partial-acp",
         "deposit-has-inscription",
@@ -683,17 +681,17 @@ async fn v3_exact_bid_accept_with_unconfirmed_plain_btc_deposit_succeeds_and_adv
         "deposit-spends-wallet-root",
     ] {
         assert!(
-            run_v3_bid_accept_case(bad).await.is_err(),
-            "V3 bid accept adversarial case {bad} must fail closed"
+            run_v3_deposit_case(bad).await.is_err(),
+            "V3 deposit case {bad} must fail closed"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 3. Staged multi-entry batch buy (`prep` -> `purchase` -> `transfer`)
+// 3. Staged PSBT batch (`prep` -> `escrow` -> `transfer`)
 // ---------------------------------------------------------------------------
 
-async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
+async fn run_staged_batch_case(case: &str) -> Result<(), String> {
     let (mut wallet, original, foreign) = setup_versioned(
         AddressScheme::Dual,
         PaymentAddressType::NestedSegwit,
@@ -711,7 +709,7 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
         .peek_address(bdk_wallet::KeychainKind::External, 0)
         .address
         .script_pubkey();
-    let seller_script = foreign.output[0].script_pubkey.clone();
+    let counterparty_script = foreign.output[0].script_pubkey.clone();
     let escrow_script =
         ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_slice(&[0x77; 32]).unwrap());
 
@@ -719,11 +717,11 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
         wallet.inscribed_utxos.insert(own_op);
     }
 
-    // Confirmed seller inscription root (546 sats).
-    let mut seller_root = foreign.clone();
-    seller_root.lock_time = bitcoin::absolute::LockTime::from_consensus(51);
-    seller_root.output[0].value = Amount::from_sat(546);
-    let insc_id = format!("{}i0", seller_root.compute_txid());
+    // Confirmed foreign inscription root (546 sats).
+    let mut foreign_root = foreign.clone();
+    foreign_root.lock_time = bitcoin::absolute::LockTime::from_consensus(51);
+    foreign_root.output[0].value = Amount::from_sat(546);
+    let insc_id = format!("{}i0", foreign_root.compute_txid());
 
     // Entry 0 (`prep`): splits confirmed clean wallet coin into prep:0 (15,000) + prep:1 (3,000) + change.
     let mut prep_outputs = vec![
@@ -771,13 +769,13 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
     let prep_txid = prep_tx.compute_txid();
     assert_ne!(prep_txid, prep_psbt.unsigned_tx.compute_txid());
 
-    // Entry 1 (`purchase`): seller's confirmed inscription + wallet's prep:0 -> escrow (546) + seller payout (14,500).
-    let mut purchase_psbt = Psbt::from_unsigned_tx(Transaction {
+    // Entry 1 (`escrow`): confirmed foreign inscription + wallet prep:0 -> escrow (546) + counterparty payment (14,500).
+    let mut escrow_psbt = Psbt::from_unsigned_tx(Transaction {
         version: Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
         input: vec![
             TxIn {
-                previous_output: OutPoint::new(seller_root.compute_txid(), 0),
+                previous_output: OutPoint::new(foreign_root.compute_txid(), 0),
                 ..Default::default()
             },
             TxIn {
@@ -792,24 +790,24 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
             },
             TxOut {
                 value: Amount::from_sat(14_500),
-                script_pubkey: seller_script.clone(),
+                script_pubkey: counterparty_script.clone(),
             },
         ],
     })
     .unwrap();
-    purchase_psbt.inputs[0].witness_utxo = Some(seller_root.output[0].clone());
-    purchase_psbt.inputs[1].witness_utxo = Some(prep_tx.output[0].clone());
-    purchase_psbt.inputs[1].non_witness_utxo = Some(prep_tx.clone());
-    let purchase_tx = purchase_psbt.unsigned_tx.clone();
-    let purchase_txid = purchase_tx.compute_txid();
+    escrow_psbt.inputs[0].witness_utxo = Some(foreign_root.output[0].clone());
+    escrow_psbt.inputs[1].witness_utxo = Some(prep_tx.output[0].clone());
+    escrow_psbt.inputs[1].non_witness_utxo = Some(prep_tx.clone());
+    let escrow_tx = escrow_psbt.unsigned_tx.clone();
+    let escrow_txid = escrow_tx.compute_txid();
 
-    // Entry 2 (`transfer`): escrow purchase:0 + wallet's prep:1 -> buyer vault (546) + marketplace fee (2,500).
+    // Entry 2 (`transfer`): escrow:0 + wallet prep:1 -> wallet vault (546) + service fee (2,500).
     let mut transfer_psbt = Psbt::from_unsigned_tx(Transaction {
         version: Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
         input: vec![
             TxIn {
-                previous_output: OutPoint::new(purchase_txid, 0),
+                previous_output: OutPoint::new(escrow_txid, 0),
                 ..Default::default()
             },
             TxIn {
@@ -824,18 +822,18 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
             },
             TxOut {
                 value: Amount::from_sat(2_500),
-                script_pubkey: seller_script,
+                script_pubkey: counterparty_script,
             },
         ],
     })
     .unwrap();
-    transfer_psbt.inputs[0].witness_utxo = Some(purchase_tx.output[0].clone());
+    transfer_psbt.inputs[0].witness_utxo = Some(escrow_tx.output[0].clone());
     transfer_psbt.inputs[1].witness_utxo = Some(prep_tx.output[1].clone());
     transfer_psbt.inputs[1].non_witness_utxo = Some(prep_tx.clone());
 
     let prep_entry = batch_entry("prep", &prep_psbt, 0, false);
-    let mut purchase_entry = batch_entry("purchase", &purchase_psbt, 1, false);
-    purchase_entry.parent_evidence = Some(ParentEvidenceV1 {
+    let mut escrow_entry = batch_entry("escrow", &escrow_psbt, 1, false);
+    escrow_entry.parent_evidence = Some(ParentEvidenceV1 {
         version: 1,
         transactions: vec![ParentTransactionV1 {
             txid: prep_txid.to_string(),
@@ -851,8 +849,8 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
                 raw_tx_hex: hex::encode(serialize_tx(&prep_tx)),
             },
             ParentTransactionV1 {
-                txid: purchase_txid.to_string(),
-                raw_tx_hex: hex::encode(serialize_tx(&purchase_tx)),
+                txid: escrow_txid.to_string(),
+                raw_tx_hex: hex::encode(serialize_tx(&escrow_tx)),
             },
         ],
     });
@@ -863,12 +861,12 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
         &mut server,
         &wallet,
         height,
-        &[seller_root.clone(), own_tx.clone()],
+        &[foreign_root.clone(), own_tx.clone()],
         &[
             serde_json::json!({
                 "indexed": true,
-                "outpoint": format!("{}:0", seller_root.compute_txid()),
-                "transaction": seller_root.compute_txid().to_string(),
+                "outpoint": format!("{}:0", foreign_root.compute_txid()),
+                "transaction": foreign_root.compute_txid().to_string(),
                 "value": 546,
                 "sat_ranges": [[500_000, 500_546]],
                 "inscriptions": [insc_id],
@@ -886,7 +884,7 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
         ],
         &[(
             insc_id.clone(),
-            serde_json::json!({"id": insc_id, "number": 1, "satpoint": format!("{}:0:0", seller_root.compute_txid()), "value": 546, "content_type": "text/plain"}),
+            serde_json::json!({"id": insc_id, "number": 1, "satpoint": format!("{}:0:0", foreign_root.compute_txid()), "value": 546, "content_type": "text/plain"}),
         )],
     );
     let _nf_prep = server
@@ -896,18 +894,18 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
         )
         .with_status(404)
         .create();
-    let _nf_purchase = server
+    let _nf_escrow = server
         .mock(
             "GET",
-            mockito::Matcher::Regex(format!(r"^/tx/{purchase_txid}/.*$")),
+            mockito::Matcher::Regex(format!(r"^/tx/{escrow_txid}/.*$")),
         )
         .with_status(404)
         .create();
 
     let ord = OrdClient::new(url.clone());
-    let cap_purchase = wallet.capture_generic_psbt_review(&purchase_entry)?;
-    let res_purchase = cap_purchase.resolve(&ord, &url).await?;
-    wallet.apply_generic_psbt_review(res_purchase)?;
+    let cap_escrow = wallet.capture_generic_psbt_review(&escrow_entry)?;
+    let res_escrow = cap_escrow.resolve(&ord, &url).await?;
+    wallet.apply_generic_psbt_review(res_escrow)?;
 
     let cap_transfer = wallet.capture_generic_psbt_review(&transfer_entry)?;
     let res_transfer = cap_transfer.resolve(&ord, &url).await?;
@@ -926,16 +924,16 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
         version: 1,
         review: None,
         entries: if case == "missing-prep-from-batch" {
-            vec![purchase_entry, transfer_entry]
+            vec![escrow_entry, transfer_entry]
         } else {
-            vec![prep_entry, purchase_entry, transfer_entry]
+            vec![prep_entry, escrow_entry, transfer_entry]
         },
     };
     let plan = wallet.preflight_psbt_batch_plan(&request)?;
     request.review = Some(plan.review_binding());
     let signed = wallet.sign_psbt_batch(&request)?;
     assert_eq!(signed.len(), 3);
-    // The purchase and transfer spend the prep as the wallet signed it: the
+    // The escrow and transfer spend the prep as the wallet signed it: the
     // entry is left unfinalized, and finalizing its nested input puts the
     // signed redeem script in the scriptSig.
     let signed_prep = crate::tests::scoped_signing::decode(&signed[0].psbt);
@@ -958,18 +956,18 @@ async fn run_staged_batch_buy_case(case: &str) -> Result<(), String> {
 }
 
 #[tokio::test]
-async fn staged_batch_buy_prep_purchase_transfer_succeeds_and_adversarial_cases_refuse() {
-    run_staged_batch_buy_case("valid")
+async fn staged_batch_checks_parent_evidence_and_wallet_funding_outputs() {
+    run_staged_batch_case("valid")
         .await
-        .expect("3-entry staged buy (prep -> purchase -> transfer) should review and sign cleanly");
+        .expect("3-entry batch (prep -> escrow -> transfer) should review and sign cleanly");
     for bad in [
         "missing-prep-from-batch",
         "prep-spends-inscribed-coin",
         "prep-has-runestone",
     ] {
         assert!(
-            run_staged_batch_buy_case(bad).await.is_err(),
-            "staged buy adversarial case {bad} must fail closed"
+            run_staged_batch_case(bad).await.is_err(),
+            "staged batch case {bad} must fail closed"
         );
     }
 }

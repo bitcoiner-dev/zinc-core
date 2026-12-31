@@ -4514,7 +4514,7 @@ impl ZincWasmWallet {
         }
     }
 
-    /// Authenticate foreign input facts without guessing marketplace intent.
+    /// Authenticate foreign input facts independently of the requesting site.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = prepareGenericPsbtReview)]
     pub fn prepare_generic_psbt_review(

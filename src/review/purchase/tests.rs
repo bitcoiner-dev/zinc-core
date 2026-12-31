@@ -2847,7 +2847,7 @@ mod review_gallery_export {
     }
 
     /// The deterministic fixture wallet funded with confirmed payment coins
-    /// of the given values, ready for marketplace-shaped PSBTs.
+    /// of the given values for multi-party PSBT review.
     fn funded_wallet(values: &[u64]) -> (ZincWallet, Vec<Transaction>) {
         use bdk_wallet::chain::{BlockId, ConfirmationBlockTime, TxGraph};
         let mut wallet = crate::builder::WalletBuilder::from_seed(
@@ -2944,11 +2944,11 @@ mod review_gallery_export {
 
     const PADDING: u64 = 600;
 
-    /// The common padded marketplace layout: n+1 small wallet coins merge
-    /// into output 0 so each seller's inscription lands at offset 0 of
-    /// buyer output k; seller k's input pairs with its payment output
-    /// (SINGLE|ANYONECANPAY), and the buyer recreates two padding coins.
-    fn multi_seller_buy(
+    /// Merge n+1 small wallet inputs into output 0 so each inscription
+    /// lands at offset 0 of a separate wallet output. Each foreign input
+    /// commits to its paired payment output with SINGLE|ANYONECANPAY.
+    /// The wallet recreates two padding coins.
+    fn padded_multi_party_psbt(
         postages: &[u64],
         price: u64,
     ) -> (
@@ -3951,7 +3951,7 @@ mod review_gallery_export {
             );
         }
 
-        // Realistic marketplace buys: clean postage, several sellers, runes.
+        // Cover intact postage, multiple counterparties and runes.
         for (id, title, postages) in [
             (
                 "buy-clean",
@@ -3964,7 +3964,7 @@ mod review_gallery_export {
                 vec![10_000, 10_000],
             ),
         ] {
-            let (mut wallet, entry, parents, ids) = multi_seller_buy(&postages, 15_000);
+            let (mut wallet, entry, parents, ids) = padded_multi_party_psbt(&postages, 15_000);
             let wallet_info = wallet_json(&wallet);
             let request = serde_json::to_value(PsbtBatchRequestV1 {
                 version: 1,

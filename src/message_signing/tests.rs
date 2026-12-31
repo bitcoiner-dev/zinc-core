@@ -451,7 +451,7 @@ fn nested_compat_owned_accounts_indices_and_no_wallet_mutation() {
                 let before = serde_json::to_value(w.export_changeset().unwrap()).unwrap();
                 for message in [
                     "",
-                    "ORD.NET wallet verification\nexact message",
+                    "EXAMPLE wallet verification\nexact message",
                     " \n leading and trailing \n ",
                     "é",
                     "e\u{301}",

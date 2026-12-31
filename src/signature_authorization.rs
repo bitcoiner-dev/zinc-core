@@ -1,4 +1,4 @@
-//! Signature commitments are transaction facts, not marketplace intent.
+//! Signature commitments describe which transaction fields a signature binds.
 //! These facts alone do not authorize a key, asset disposal, or signature.
 use bitcoin::Psbt;
 use serde::{Deserialize, Serialize};

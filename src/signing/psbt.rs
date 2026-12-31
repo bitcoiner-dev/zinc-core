@@ -960,6 +960,9 @@ impl ZincWallet {
         let (true, Some(layout)) = (self.signer.is_seed(), self.signing_layout) else {
             return Err(ZincError::CapabilityMissing.to_string());
         };
+        if self.transaction_inputs.is_some() {
+            return Err("authorization.review_required".into());
+        }
         let (original, mut psbt, indices) = self.prepare_selected_psbt_with_batch_outputs(
             psbt_base64,
             options.as_ref(),
@@ -1050,6 +1053,9 @@ impl ZincWallet {
             if self.signature_authorization_plan(request, index)?.is_some() || entry.sale.is_some()
             {
                 continue;
+            }
+            if self.transaction_inputs.is_some() {
+                return Err("authorization.review_required".into());
             }
             self.require_purchase_review(entry)?;
             if !self.in_batch_reveal(request, index)? {

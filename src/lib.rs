@@ -11,7 +11,7 @@
 //! - [`wallet`] — wallet construction (`WalletBuilder`), accounts, sync, and transaction builders.
 //! - [`keys`] — isolated BIP-39 mnemonic, seed, descriptor, and ephemeral signer boundary.
 //! - [`ordinals`] — Ordinals/Runes models, HTTP client, Runestone simulation, and [`ordinals::shield`].
-//! - [`review`] — sealed dApp and marketplace PSBT review engine (including unconfirmed ancestry).
+//! - [`review`] — sealed PSBT review engine for external requests (including unconfirmed ancestry).
 //! - [`signing`] — fail-closed PSBT signing, external/hardware verification, and message signing.
 //! - [`external_signing`] — vendor-neutral hardware-signer capability negotiation.
 //! - [`message_signing`] — BIP-322 simple, full, and Proof-of-Funds verification and signing.
@@ -114,7 +114,7 @@ pub mod purchase;
 /// Restore-only group activity lookup, separate from every other chain read.
 #[cfg(feature = "network")]
 pub mod restore_batch;
-/// Sealed dApp and marketplace PSBT review engine.
+/// Sealed PSBT review engine for external requests.
 pub mod review;
 mod review_authority;
 pub mod review_facts;

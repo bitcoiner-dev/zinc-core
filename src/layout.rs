@@ -3,7 +3,7 @@
 //! A [`LayoutSpec`] names how a provider arranges keys under a seed: which
 //! purpose/script each branch uses and whether "account N" means BIP-level
 //! account N ([`DerivationMode::Account`]) or address index N under account 0
-//! ([`DerivationMode::Index`], the Xverse/Unisat style). The host owns the
+//! ([`DerivationMode::Index`]). The host owns the
 //! catalog of provider quirks and all network probing; this module only
 //! derives addresses deterministically so a scan can ask "would this seed
 //! under this layout have used these addresses?".

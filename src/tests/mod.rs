@@ -41,9 +41,11 @@ pub mod scoped_signing;
 pub mod v3_funding;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "network"))]
-mod marketplace_gaps;
+mod psbt_composition;
 #[cfg(not(target_arch = "wasm32"))]
 mod supplied_parent_review;
+#[cfg(all(not(target_arch = "wasm32"), feature = "network"))]
+mod transaction_scope;
 
 pub mod rune_display;
 

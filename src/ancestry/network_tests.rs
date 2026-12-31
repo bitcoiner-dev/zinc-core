@@ -690,15 +690,8 @@ async fn psbt_review_latency_benchmark() {
     println!("\n=== PSBT REVIEW (ANCESTRY) LATENCY BENCHMARK ===");
     for rtt_ms in [25, 80] {
         for use_batch in [false, true] {
-            run_case("1-input Purchase PSBT", 1, 1, rtt_ms, use_batch).await;
-            run_case(
-                "10-input Marketplace Sweep (3 blocks)",
-                10,
-                3,
-                rtt_ms,
-                use_batch,
-            )
-            .await;
+            run_case("1-input PSBT", 1, 1, rtt_ms, use_batch).await;
+            run_case("10-input PSBT (3 blocks)", 10, 3, rtt_ms, use_batch).await;
             run_case(
                 "25-input Heavy Batch PSBT (5 blocks)",
                 25,
