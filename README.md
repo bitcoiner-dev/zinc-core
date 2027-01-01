@@ -100,7 +100,7 @@ flowchart LR
 - **WASM**: stateless helpers and a stateful wallet handle for browser and
   extension hosts.
 
-### Incremental Esplora sync (unreleased)
+### Incremental Esplora sync
 
 `ZincWallet::sync` and the WASM wallet use BDK's local transaction graph
 automatically. Native hosts that release the wallet lock during network I/O
@@ -148,7 +148,7 @@ read. Check account, wallet lifetime, sync status and provider as well.
 
 ```toml
 [dependencies]
-zinc-core = "0.17.3"
+zinc-core = "0.17.4"
 ```
 
 ### Cargo Features
@@ -167,7 +167,7 @@ derivation, PSBT construction, Ordinal Shield, Runestone simulation, and signing
 
 ```toml
 [dependencies]
-zinc-core = { version = "0.17.3", default-features = false }
+zinc-core = { version = "0.17.4", default-features = false }
 ```
 
 Core uses published BDK crates plus the explicitly named `zinc-esplora-client`

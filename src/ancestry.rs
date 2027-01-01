@@ -498,6 +498,23 @@ pub(crate) struct AncestryEvidence {
 }
 #[cfg(feature = "network")]
 impl AncestryEvidence {
+    pub(crate) fn from_verified_dag(
+        transactions: BTreeMap<Txid, Transaction>,
+        roots: BTreeMap<OutPoint, TxOut>,
+        unconfirmed: BTreeSet<Txid>,
+        confirmed: BTreeSet<Txid>,
+        spends: BTreeMap<OutPoint, (Txid, usize)>,
+    ) -> Self {
+        Self {
+            transactions,
+            roots,
+            unconfirmed,
+            confirmed,
+            unpublished: BTreeSet::new(),
+            spends,
+        }
+    }
+
     pub(crate) fn confirmation(&self, txid: &Txid) -> crate::review_facts::InputConfirmationStatus {
         use crate::review_facts::InputConfirmationStatus::{Confirmed, Unconfirmed, Unknown};
         if self.confirmed.contains(txid) {

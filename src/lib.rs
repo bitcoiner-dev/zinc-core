@@ -16,6 +16,7 @@
 //! - [`external_signing`] — vendor-neutral hardware-signer capability negotiation.
 //! - [`message_signing`] — BIP-322 simple, full, and Proof-of-Funds verification and signing.
 //! - [`cpfp`] — authenticated provenance for clean pending CPFP outputs.
+//! - [`unconfirmed_change`] — scoped, one-shot authorizations for proven-clean unconfirmed wallet change.
 //! - `vault` (feature `vault`) — version-3 AES-GCM / Argon2 wallet and secret encryption.
 //! - `sign_intent` (feature `sign-intent`) — opt-in Linked-Agents pairing and sign-intent primitives.
 //!
@@ -131,6 +132,8 @@ pub mod signing;
 pub mod startup_diagnostics;
 #[cfg(feature = "network")]
 pub mod sync_pair;
+/// Scoped, one-shot authorizations for spending proven-clean unconfirmed wallet change.
+pub mod unconfirmed_change;
 /// Version-3 vault encryption and password verification.
 #[cfg(feature = "vault")]
 pub mod vault;

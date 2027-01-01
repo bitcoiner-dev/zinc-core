@@ -75,6 +75,24 @@ impl ZincWallet {
     ) -> Result<PurchaseReviewCapture, String> {
         self.capture_generic_psbt_review_for_signer(entry, false)
     }
+    /// Capture a generic foreign-input review while temporarily admitting
+    /// child-bound unconfirmed wallet change authorizations for this entry only.
+    /// Does not mutate global `classified_outpoints`.
+    pub fn capture_generic_psbt_review_with_unconfirmed_change(
+        &mut self,
+        entry: &PsbtSigningEntryV1,
+        authorizations: &[crate::unconfirmed_change::VerifiedUnconfirmedChangeAuthorization],
+    ) -> Result<PurchaseReviewCapture, String> {
+        let options = entry.effective_options()?;
+        let extra_clean = self.verify_unconfirmed_change_authorizations_for_child(
+            &entry.psbt,
+            Some(&options),
+            authorizations,
+        )?;
+        let mut capture = self.capture_generic_psbt_review_for_signer(entry, false)?;
+        capture.plain_wallet_outputs.extend(extra_clean);
+        Ok(capture)
+    }
     pub fn capture_external_generic_psbt_review(
         &mut self,
         entry: &PsbtSigningEntryV1,

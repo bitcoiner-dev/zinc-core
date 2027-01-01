@@ -67,3 +67,31 @@ Stable refusal codes are `cpfp.anchor_stale`, `cpfp.anchor_no_longer_pending`,
 `cpfp.anchor_protected`, `cpfp.anchor_foreign_sats`,
 `cpfp.anchor_envelope_capable_input` and `cpfp.anchor_rune_route`.
 The former host-authored clean-anchor/range API is removed.
+
+## Scoped unconfirmed-change signing authorizations
+
+For spending proven-clean unconfirmed wallet change (including change from
+unconfirmed marketplace Rune purchases) without relaxing global classification,
+use the separate `unconfirmed_change` module:
+
+1. Capture with `ZincWallet::capture_unconfirmed_change_authorization(anchor, child_psbt, options, policy)`.
+2. Resolve outside the wallet lock with `UnconfirmedChangeCapture::resolve(ord_url, esplora_url)`.
+3. Revalidate freshness, unspent status, and exact ancestor `(txid, wtxid)` immediately before signing via `VerifiedUnconfirmedChangeAuthorization::revalidate(esplora_url)`.
+4. Consume the opaque authorization once via `ZincWallet::sign_psbt_with_unconfirmed_change` (or `capture_generic_psbt_review_with_unconfirmed_change` + `preflight_psbt_batch_plan_with_unconfirmed_change` + `sign_psbt_batch_with_unconfirmed_change` for foreign-input batches).
+
+Three explicit `UnconfirmedChangeWitnessPolicy` tiers control foreign inputs of
+unconfirmed ancestors (wallet-owned ancestor inputs always require strict
+`own_witness` verification):
+
+- `Strict`: existing `CPFP.md` foreign-input rules only (empty-witness legacy or complete single-leaf envelope-free Taproot script-path spends).
+- `ObservedSegwitV0`: `Strict` plus verified foreign P2WPKH / P2SH-P2WPKH observed signatures (checked for Ord envelopes under both low-S and high-S encodings).
+- `ObservedForeignWitness`: `ObservedSegwitV0` plus verified foreign P2TR key-path observed signatures (under their declared sighash type, including `0x83`). Observed Tapscript envelopes (including Ord `pointer` reveals) are refused under all policies. Because a foreign P2TR key-path signature cannot exclude an unrevealed alternative script-path leaf under the same `txid`, observed-witness proofs provide conditional evidence only.
+
+Authorizations are never promoted into global `classified_outpoints`, never
+persisted, never exposed to ordinary coin selection, and cannot be reused across
+different child PSBTs or signing options. Stable refusal codes are
+`unconfirmed_change.stale`, `unconfirmed_change.no_longer_pending`,
+`unconfirmed_change.provenance_unavailable`, `unconfirmed_change.resource_limit`,
+`unconfirmed_change.protected`, `unconfirmed_change.foreign_sats`,
+`unconfirmed_change.envelope_capable_input`, `unconfirmed_change.rune_route`,
+`unconfirmed_change.witness_changed`, and `unconfirmed_change.child_mismatch`.

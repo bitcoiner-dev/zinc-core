@@ -18,18 +18,18 @@ enum TransferChange {
     Inscription,
 }
 
-const MAX_TRANSACTIONS: usize = 89;
+pub(crate) const MAX_TRANSACTIONS: usize = 89;
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-const MAX_ANCESTORS: usize = 25;
-const MAX_DEPTH: usize = 25;
-const MAX_BODY: usize = 400_000;
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ANCESTORS: usize = 25;
+pub(crate) const MAX_DEPTH: usize = 25;
+pub(crate) const MAX_BODY: usize = 400_000;
+pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-const MAX_VBYTES: usize = 101_000;
+pub(crate) const MAX_VBYTES: usize = 101_000;
 const MAX_IO: usize = 2500;
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-const MAX_ROOTS: usize = 64;
-const LIFETIME: u64 = 120;
+pub(crate) const MAX_ROOTS: usize = 64;
+pub(crate) const LIFETIME: u64 = 120;
 fn unavailable() -> String {
     "cpfp.anchor_provenance_unavailable".into()
 }
@@ -40,18 +40,18 @@ fn witness_refusal() -> String {
     "cpfp.anchor_envelope_capable_input".into()
 }
 
-#[derive(PartialEq, Eq)]
-struct Context {
-    descriptors: Vec<String>,
-    account: u64,
-    chain: u64,
-    assets: u64,
-    reads: u64,
-    height: u32,
-    tip: bitcoin::BlockHash,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Context {
+    pub(crate) descriptors: Vec<String>,
+    pub(crate) account: u64,
+    pub(crate) chain: u64,
+    pub(crate) assets: u64,
+    pub(crate) reads: u64,
+    pub(crate) height: u32,
+    pub(crate) tip: bitcoin::BlockHash,
 }
 impl Context {
-    fn capture(wallet: &ZincWallet) -> Result<Self, String> {
+    pub(crate) fn capture(wallet: &ZincWallet) -> Result<Self, String> {
         let now = wasm_now_secs();
         if wallet.is_syncing
             || !wallet.asset_state_is_current()
@@ -279,7 +279,7 @@ impl ZincWallet {
         Ok(())
     }
 }
-fn check_body(tx: &Transaction) -> Result<(), String> {
+pub(crate) fn check_body(tx: &Transaction) -> Result<(), String> {
     if tx.total_size() > MAX_BODY
         || tx.input.is_empty()
         || tx.output.is_empty()
@@ -298,7 +298,7 @@ fn check_body(tx: &Transaction) -> Result<(), String> {
     Ok(())
 }
 #[cfg(feature = "network")]
-async fn json_read<T: DeserializeOwned>(
+pub(crate) async fn json_read<T: DeserializeOwned>(
     chain: &esplora_client::AsyncClient<SyncSleeper>,
     path: &str,
 ) -> Result<T, String> {
@@ -310,7 +310,7 @@ async fn json_read<T: DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| unavailable())
 }
 #[cfg(feature = "network")]
-async fn text_read(
+pub(crate) async fn text_read(
     chain: &esplora_client::AsyncClient<SyncSleeper>,
     path: &str,
 ) -> Result<String, String> {
@@ -588,7 +588,7 @@ impl CpfpAnchorCapture {
     }
 }
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-fn authenticate_parent(raw: &[u8], expected: Txid) -> Result<Transaction, String> {
+pub(crate) fn authenticate_parent(raw: &[u8], expected: Txid) -> Result<Transaction, String> {
     if raw.len() > MAX_BODY {
         return Err(limit());
     }
@@ -619,7 +619,7 @@ fn required_clean_inputs(
     Ok(inputs)
 }
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-fn source_intervals(
+pub(crate) fn source_intervals(
     tx: &Transaction,
     prevouts: &[TxOut],
     vout: usize,
@@ -663,7 +663,7 @@ fn source_intervals(
     Ok(result)
 }
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-fn has_envelope(script: &bitcoin::Script) -> bool {
+pub(crate) fn has_envelope(script: &bitcoin::Script) -> bool {
     use bitcoin::script::Instruction;
     let mut state = 0;
     for item in script.instructions() {
@@ -680,7 +680,7 @@ fn has_envelope(script: &bitcoin::Script) -> bool {
     false
 }
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-fn foreign_witness(input: &bitcoin::TxIn, prevout: &TxOut) -> Result<(), String> {
+pub(crate) fn foreign_witness(input: &bitcoin::TxIn, prevout: &TxOut) -> Result<(), String> {
     let script = &prevout.script_pubkey;
     if script.is_p2pkh() || script.is_p2pk() {
         return if input.witness.is_empty() {
@@ -731,7 +731,11 @@ fn foreign_witness(input: &bitcoin::TxIn, prevout: &TxOut) -> Result<(), String>
     Ok(())
 }
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-fn own_witness(tx: &Transaction, index: usize, prevouts: &[TxOut]) -> Result<(), String> {
+pub(crate) fn own_witness(
+    tx: &Transaction,
+    index: usize,
+    prevouts: &[TxOut],
+) -> Result<(), String> {
     use bitcoin::sighash::{Prevouts, SighashCache};
     let input = &tx.input[index];
     let prevout = &prevouts[index];

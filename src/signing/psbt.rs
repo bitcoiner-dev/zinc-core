@@ -950,7 +950,7 @@ impl ZincWallet {
         )
     }
 
-    fn sign_psbt_with_policy_and_batch_outputs(
+    pub(crate) fn sign_psbt_with_policy_and_batch_outputs(
         &mut self,
         psbt_base64: &str,
         options: Option<SignOptions>,
@@ -1017,13 +1017,61 @@ impl ZincWallet {
         &self,
         request: &crate::psbt_batch::PsbtBatchRequestV1,
     ) -> Result<(), String> {
-        self.preflight_psbt_batch_for_signer(request, false)
+        self.preflight_psbt_batch_for_signer(request, false, &[])
+    }
+
+    fn map_batch_unconfirmed_change_authorizations(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        authorizations: &[crate::unconfirmed_change::VerifiedUnconfirmedChangeAuthorization],
+    ) -> Result<Vec<std::collections::BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>>, String> {
+        let mut per_entry: Vec<std::collections::BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>> =
+            vec![std::collections::BTreeMap::new(); request.entries.len()];
+        if authorizations.is_empty() {
+            return Ok(per_entry);
+        }
+        let mut entry_bindings = Vec::with_capacity(request.entries.len());
+        for entry in &request.entries {
+            let options = entry.effective_options()?;
+            entry_bindings.push((
+                entry,
+                options.clone(),
+                crate::unconfirmed_change::canonical_child_binding(&entry.psbt, Some(&options))?,
+            ));
+        }
+        for auth in authorizations {
+            let mut matched = false;
+            for (pos, (entry, options, binding)) in entry_bindings.iter().enumerate() {
+                if auth.child_psbt_sha256_hex() == hex::encode(binding) {
+                    if entry.sale.is_some() {
+                        return Err("unconfirmed_change.child_mismatch".into());
+                    }
+                    let verified = self.verify_unconfirmed_change_authorizations_for_child(
+                        &entry.psbt,
+                        Some(options),
+                        std::slice::from_ref(auth),
+                    )?;
+                    for (op, txout) in verified {
+                        if per_entry[pos].insert(op, txout).is_some() {
+                            return Err("unconfirmed_change.child_mismatch".into());
+                        }
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Err("unconfirmed_change.child_mismatch".into());
+            }
+        }
+        Ok(per_entry)
     }
 
     fn preflight_psbt_batch_for_signer(
         &self,
         request: &crate::psbt_batch::PsbtBatchRequestV1,
         external: bool,
+        extra_per_entry: &[std::collections::BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>],
     ) -> Result<(), String> {
         request.validate()?;
         if external {
@@ -1062,11 +1110,15 @@ impl ZincWallet {
                 self.require_generic_review_if_foreign(entry)?;
             }
             let options = entry.effective_options()?;
+            let mut combined_clean = plain_batch_outputs.clone();
+            if let Some(extra) = extra_per_entry.get(index) {
+                combined_clean.extend(extra.iter().map(|(op, out)| (*op, out.clone())));
+            }
             let (_, psbt, indices) = self.prepare_selected_psbt_with_batch_outputs(
                 &entry.psbt,
                 Some(&options),
                 false,
-                &plain_batch_outputs,
+                &combined_clean,
             )?;
             let script_paths = self.batch_script_path_keys(&psbt, &indices, external)?;
             entry.verify_prepared_operations_with_script_paths(
@@ -1083,7 +1135,20 @@ impl ZincWallet {
         &self,
         request: &crate::psbt_batch::PsbtBatchRequestV1,
     ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
-        self.preflight_psbt_batch_plan_for_signer(request, false)
+        self.preflight_psbt_batch_plan_for_signer(request, false, &[])
+    }
+
+    /// Preflight a software batch plan with scoped, entry-bound unconfirmed-change
+    /// authorizations. Never mutates global `classified_outpoints`.
+    pub fn preflight_psbt_batch_plan_with_unconfirmed_change(
+        &self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        authorizations: &[crate::unconfirmed_change::VerifiedUnconfirmedChangeAuthorization],
+    ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
+        request.validate()?;
+        let per_entry =
+            self.map_batch_unconfirmed_change_authorizations(request, authorizations)?;
+        self.preflight_psbt_batch_plan_for_signer(request, false, &per_entry)
     }
 
     /// Resolve an exact hardware batch review without invoking any signer.
@@ -1092,19 +1157,20 @@ impl ZincWallet {
         &self,
         request: &crate::psbt_batch::PsbtBatchRequestV1,
     ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
-        self.preflight_psbt_batch_plan_for_signer(request, true)
+        self.preflight_psbt_batch_plan_for_signer(request, true, &[])
     }
 
     fn preflight_psbt_batch_plan_for_signer(
         &self,
         request: &crate::psbt_batch::PsbtBatchRequestV1,
         external: bool,
+        extra_per_entry: &[std::collections::BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>],
     ) -> Result<crate::psbt_batch::PsbtBatchSigningPlanV1, String> {
         use crate::psbt_batch::{
             input_key_sources, PsbtBatchSigningPlanV1, PsbtEntrySigningPlanV1,
             ResolvedPsbtOperationV1,
         };
-        self.preflight_psbt_batch_for_signer(request, external)?;
+        self.preflight_psbt_batch_for_signer(request, external, extra_per_entry)?;
         if request.entries.iter().all(|entry| entry.sale.is_some())
             && self.signature_authorization_binding(request)?.is_none()
         {
@@ -1133,11 +1199,15 @@ impl ZincWallet {
                 continue;
             }
             let options = entry.effective_options()?;
+            let mut combined_clean = plain_batch_outputs.clone();
+            if let Some(extra) = extra_per_entry.get(position) {
+                combined_clean.extend(extra.iter().map(|(op, out)| (*op, out.clone())));
+            }
             let (_, psbt, indices) = self.prepare_selected_psbt_with_batch_outputs(
                 &entry.psbt,
                 Some(&options),
                 false,
-                &plain_batch_outputs,
+                &combined_clean,
             )?;
             let script_paths = self.batch_script_path_inputs(&psbt, &indices, external)?;
             let mut operations = Vec::with_capacity(indices.len());
@@ -1735,10 +1805,25 @@ impl ZincWallet {
         &mut self,
         request: &crate::psbt_batch::PsbtBatchRequestV1,
     ) -> Result<Vec<crate::psbt_batch::SignedPsbtEntryV1>, String> {
+        self.sign_psbt_batch_with_unconfirmed_change(request, Vec::new())
+    }
+
+    /// Sign a software batch consuming one-shot entry-bound unconfirmed-change
+    /// authorizations by value. Never mutates global `classified_outpoints`.
+    pub fn sign_psbt_batch_with_unconfirmed_change(
+        &mut self,
+        request: &crate::psbt_batch::PsbtBatchRequestV1,
+        authorizations: Vec<crate::unconfirmed_change::VerifiedUnconfirmedChangeAuthorization>,
+    ) -> Result<Vec<crate::psbt_batch::SignedPsbtEntryV1>, String> {
         if request.review.is_none() {
             return Err("Security Violation: Batch signing review is required".into());
         }
-        self.preflight_psbt_batch_plan(request)?;
+        request.validate()?;
+        let per_entry =
+            self.map_batch_unconfirmed_change_authorizations(request, &authorizations)?;
+        self.preflight_psbt_batch_plan_for_signer(request, false, &per_entry)?;
+        // Authorizations are consumed by value here and dropped when this call finishes.
+        drop(authorizations);
         if request.entries.iter().all(|entry| entry.sale.is_some())
             && self.signature_authorization_binding(request)?.is_none()
         {
@@ -1767,11 +1852,15 @@ impl ZincWallet {
                 );
                 continue;
             }
+            let mut combined_clean = plain_batch_outputs.clone();
+            if let Some(extra) = per_entry.get(position) {
+                combined_clean.extend(extra.iter().map(|(op, out)| (*op, out.clone())));
+            }
             let psbt = self.sign_psbt_with_policy_and_batch_outputs(
                 &entry.psbt,
                 Some(entry.effective_options()?),
                 false,
-                &plain_batch_outputs,
+                &combined_clean,
             )?;
             results.push(crate::psbt_batch::SignedPsbtEntryV1 {
                 id: entry.id.clone(),

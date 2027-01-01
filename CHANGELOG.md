@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.4] - 2027-01-01
+
+### Added
+- Added `unconfirmed_change` scoped, one-shot authorizations (`capture_unconfirmed_change_authorization`, `UnconfirmedChangeCapture::resolve`, `VerifiedUnconfirmedChangeAuthorization::revalidate`, `sign_psbt_with_unconfirmed_change`, and batch/generic-review counterparts) for spending proven-clean unconfirmed wallet change outputs (including change from unconfirmed Rune purchases) without promoting them into global `classified_outpoints` or ordinary coin selection.
+- Added three explicit `UnconfirmedChangeWitnessPolicy` tiers (`Strict`, `ObservedSegwitV0`, `ObservedForeignWitness`) with exact `(txid, wtxid)` ancestor binding, child-PSBT + `SignOptions` binding, live pre-sign witness/unspent revalidation, FIFO sat-interval isolation, and full `AncestryEvidence::trace_runes` conservation checks.
+
 ## [0.17.3] - 2026-12-31
 
 ### Added
