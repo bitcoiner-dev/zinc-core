@@ -334,6 +334,31 @@ impl ZincWallet {
             self.network(),
             &script_paths,
         )?;
+        let analysis = self.run_shared_foreign_asset_analysis(
+            &prepared,
+            &capture.entry.psbt,
+            foreign_assets,
+            confirmations,
+            &capture.plain_wallet_outputs,
+            true,
+        )?;
+        Ok((prepared, analysis))
+    }
+
+    /// Single shared authenticated asset-analysis implementation used by signing
+    /// reviews (`generic`, `purchase`) and read-only PSBT inspection (`inspect`).
+    ///
+    /// Takes `&self`: strictly read-only and never grants signing authority or
+    /// mutates `classified_outpoints` or review caches.
+    pub(super) fn run_shared_foreign_asset_analysis(
+        &self,
+        prepared: &Psbt,
+        raw_psbt_base64: &str,
+        foreign_assets: &ResolvedAssets,
+        confirmations: &BTreeMap<Txid, crate::review_facts::InputConfirmationStatus>,
+        plain_wallet_outputs: &BTreeMap<OutPoint, bitcoin::TxOut>,
+        assets_verified: bool,
+    ) -> Result<AnalysisResult, String> {
         let mut known = HashMap::<(Txid, u32), Vec<(String, u64)>>::new();
         for inscription in self
             .inscriptions
@@ -393,7 +418,7 @@ impl ZincWallet {
             }
         }
         let mut analysis = analyze_psbt_with_context(
-            &prepared,
+            prepared,
             &ShieldContext {
                 known_inscriptions: &known,
                 known_runes: &runes,
@@ -401,7 +426,7 @@ impl ZincWallet {
                 input_scope: None,
                 network: self.network(),
                 mint_terms: &mint_terms,
-                assets_verified: true,
+                assets_verified,
             },
         )
         .map_err(|_| "purchase.analysis_failed")?;
@@ -417,10 +442,7 @@ impl ZincWallet {
                         .unwrap_or(crate::review_facts::InputConfirmationStatus::Unknown),
                 );
             } else if let Some(txin) = prepared.unsigned_tx.input.get(idx) {
-                if capture
-                    .plain_wallet_outputs
-                    .contains_key(&txin.previous_output)
-                {
+                if plain_wallet_outputs.contains_key(&txin.previous_output) {
                     input.confirmation =
                         Some(crate::review_facts::InputConfirmationStatus::Unconfirmed);
                 }
@@ -439,8 +461,144 @@ impl ZincWallet {
         // The resolver already fetched names for the counterparty's runes;
         // carry them so hosts need no second lookup.
         crate::ordinals::runes::annotate_analysis_runes(&mut analysis, &foreign_assets.rune_infos);
-        crate::review_facts::apply_encoding_findings(&mut analysis, &capture.entry.psbt)?;
-        Ok((prepared, analysis))
+        crate::review_facts::apply_encoding_findings(&mut analysis, raw_psbt_base64)?;
+        Ok(analysis)
+    }
+
+    /// Shared foreign prevout & asset-identity validation used by both generic
+    /// signing reviews and read-only PSBT inspection.
+    pub(super) fn validate_resolved_foreign_assets(
+        foreign: &BTreeMap<OutPoint, bitcoin::TxOut>,
+        foreign_transactions: &BTreeMap<Txid, Transaction>,
+        foreign_assets: &ResolvedAssets,
+    ) -> Result<(), &'static str> {
+        foreign_transactions
+            .values()
+            .try_fold(0usize, |total, parent| {
+                total
+                    .checked_add(parent.total_size())
+                    .filter(|bytes| *bytes <= MAX_GENERIC_PARENT_BYTES)
+            })
+            .ok_or("parent_resource_limit")?;
+        for (outpoint, expected) in foreign {
+            let parent = foreign_transactions
+                .get(&outpoint.txid)
+                .filter(|parent| parent.compute_txid() == outpoint.txid)
+                .ok_or("prevout_unverified")?;
+            if parent.output.get(outpoint.vout as usize) != Some(expected) {
+                return Err("prevout_unverified");
+            }
+        }
+        if foreign_assets.inscriptions.iter().any(|asset| {
+            foreign
+                .get(&asset.satpoint.outpoint)
+                .is_none_or(|out| asset.satpoint.offset >= out.value.to_sat())
+        }) || foreign_assets
+            .rare_sat_outpoints
+            .iter()
+            .any(|(outpoint, summary)| {
+                foreign.get(outpoint).is_none_or(|out| {
+                    summary
+                        .sats
+                        .iter()
+                        .any(|sat| sat.offset >= out.value.to_sat())
+                })
+            })
+            || foreign_assets
+                .outpoint_runes
+                .iter()
+                .any(|(outpoint, held)| {
+                    let mut seen = BTreeSet::new();
+                    !foreign.contains_key(outpoint)
+                        || held.is_empty()
+                        || held.iter().any(|(id, amount)| {
+                            *amount == 0
+                                || !seen.insert(id.as_str())
+                                || id.parse::<ordinals::RuneId>().ok().is_none_or(|parsed| {
+                                    parsed == ordinals::RuneId::default()
+                                        || parsed.to_string() != *id
+                                })
+                        })
+                })
+        {
+            return Err("asset_identity_unverified");
+        }
+        Ok(())
+    }
+
+    /// Shared foreign inscription postage-preservation check used by both generic
+    /// signing reviews and read-only PSBT inspection.
+    pub(super) fn check_foreign_inscription_postage(
+        &self,
+        prepared: &Psbt,
+        foreign_assets: &ResolvedAssets,
+        analysis: &AnalysisResult,
+    ) -> Result<(), &'static str> {
+        let mut start = 0u64;
+        for (index, input) in prepared.unsigned_tx.input.iter().enumerate() {
+            let value = prepared
+                .spend_utxo(index)
+                .map_err(|_| "missing_prevout")?
+                .value
+                .to_sat();
+            let end = start.checked_add(value).ok_or("money_overflow")?;
+            let mut dest_vouts = BTreeSet::new();
+            for asset in foreign_assets
+                .inscriptions
+                .iter()
+                .filter(|asset| asset.satpoint.outpoint == input.previous_output)
+            {
+                let destination = analysis
+                    .inscription_destinations
+                    .get(&asset.id)
+                    .and_then(|dest| dest.vout)
+                    .ok_or("asset_preservation_failed")? as usize;
+                dest_vouts.insert(destination);
+            }
+            if dest_vouts.len() == 1 {
+                let destination = *dest_vouts.iter().next().unwrap();
+                let output_start = prepared
+                    .unsigned_tx
+                    .output
+                    .iter()
+                    .take(destination)
+                    .try_fold(0u64, |total, output| {
+                        total.checked_add(output.value.to_sat())
+                    })
+                    .ok_or("money_overflow")?;
+                let output_end = output_start
+                    .checked_add(prepared.unsigned_tx.output[destination].value.to_sat())
+                    .ok_or("money_overflow")?;
+                if start < output_start || end > output_end {
+                    return Err("postage_not_preserved");
+                }
+            } else if dest_vouts.len() > 1 {
+                let mut output_start = 0u64;
+                let mut preserved = 0u64;
+                for (vout, output) in prepared.unsigned_tx.output.iter().enumerate() {
+                    let output_end = output_start
+                        .checked_add(output.value.to_sat())
+                        .ok_or("money_overflow")?;
+                    let overlap = end.min(output_end).saturating_sub(start.max(output_start));
+                    if overlap > 0 {
+                        if !dest_vouts.contains(&vout)
+                            || !self.vault_wallet.is_mine(output.script_pubkey.clone())
+                            || output.script_pubkey.is_op_return()
+                            || analysis.outputs.get(vout).is_none_or(|row| row.is_dust)
+                        {
+                            return Err("postage_not_preserved");
+                        }
+                        preserved = preserved.checked_add(overlap).ok_or("money_overflow")?;
+                    }
+                    output_start = output_end;
+                }
+                if preserved != value {
+                    return Err("postage_not_preserved");
+                }
+            }
+            start = end;
+        }
+        Ok(())
     }
     pub(super) fn apply_unconfirmed_delivery(
         &self,
@@ -1071,6 +1229,302 @@ pub(super) fn sources_hash(ord_url: &str, esplora_url: &str) -> String {
 fn context_current_fields(proof: &VerifiedPurchaseReview, now: u64) -> bool {
     review_evidence_is_fresh(proof.observed_at, now)
 }
+#[cfg(feature = "network")]
+pub(super) struct ForeignNetworkResolution {
+    pub(super) limited: bool,
+    pub(super) confirmations: BTreeMap<Txid, crate::review_facts::InputConfirmationStatus>,
+    pub(super) unconfirmed: Option<UnconfirmedEvidence>,
+    pub(super) foreign_transactions: BTreeMap<Txid, Transaction>,
+    pub(super) foreign_assets: ResolvedAssets,
+    pub(super) observed_at: u64,
+    pub(super) sources_sha256: String,
+}
+
+#[cfg(feature = "network")]
+pub(super) struct ForeignNetworkError {
+    pub(super) code: &'static str,
+    pub(super) origin: Option<OutPoint>,
+}
+
+/// Shared Esplora + Ord foreign-input resolution used by both signing reviews
+/// (`PurchaseReviewCapture`) and read-only PSBT inspection (`PsbtInspectionCapture`).
+#[cfg(feature = "network")]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_foreign_network_evidence(
+    psbt: &Psbt,
+    foreign: &BTreeMap<OutPoint, bitcoin::TxOut>,
+    plain_wallet_parent_txids: &BTreeSet<Txid>,
+    parent_evidence: Option<&crate::psbt_batch::ParentEvidenceV1>,
+    allow_limited_on_parent_unavailable: bool,
+    declared_inscriptions: &[String],
+    context_height: u32,
+    context_tip_hash: bitcoin::BlockHash,
+    network: bitcoin::Network,
+    ord: &crate::ordinals::OrdClient,
+    esplora_url: &str,
+) -> Result<ForeignNetworkResolution, ForeignNetworkError> {
+    let err = |code: &'static str, origin: Option<OutPoint>| ForeignNetworkError { code, origin };
+    let chain =
+        configured_esplora_client(esplora_url).map_err(|_| err("backend_unavailable", None))?;
+    let (chain_height, ord_height) =
+        crate::ancestry::indexed_chain_tip(&chain, ord, context_height)
+            .await
+            .map_err(|error| err(error.0, None))?;
+    if chain_height < context_height || chain_height > context_height.saturating_add(2) {
+        return Err(err("review_stale", None));
+    }
+    let read_hash = |height| crate::ancestry::block_hash(&chain, height);
+    let (genesis_res, context_tip_res) =
+        futures_util::future::join(read_hash(0), read_hash(context_height)).await;
+    if genesis_res.map_err(|error| err(error.0, None))?
+        != bitcoin::blockdata::constants::genesis_block(network).block_hash()
+        || context_tip_res.map_err(|error| err(error.0, None))? != context_tip_hash
+    {
+        return Err(err("chain_mismatch", None));
+    }
+    let stable_tip = Some(
+        read_hash(chain_height)
+            .await
+            .map_err(|error| err(error.0, None))?,
+    );
+    let supplied = crate::ancestry::SuppliedParents::collect(psbt, parent_evidence)
+        .map_err(|error| err(error.0, None))?;
+    let evidence = crate::ancestry::AncestryEvidence::resolve_with_exempt_required(
+        &chain,
+        foreign,
+        chain_height,
+        ord_height,
+        &supplied,
+        plain_wallet_parent_txids,
+    )
+    .await;
+    let evidence = match evidence {
+        Ok(evidence) => evidence,
+        Err(error) if error.code == "parent_unavailable" && allow_limited_on_parent_unavailable => {
+            let confirmations = crate::ancestry::AncestryEvidence::observe_direct_confirmations(
+                &chain,
+                foreign,
+                chain_height,
+            )
+            .await;
+            return Ok(ForeignNetworkResolution {
+                limited: true,
+                confirmations,
+                unconfirmed: None,
+                foreign_transactions: BTreeMap::new(),
+                foreign_assets: ResolvedAssets::default(),
+                observed_at: wasm_now_secs(),
+                sources_sha256: sources_hash(ord.configured_base_url(), esplora_url),
+            });
+        }
+        Err(error) => return Err(err(error.code, error.origin)),
+    };
+    if !evidence.unconfirmed.is_empty() {
+        for id in declared_inscriptions {
+            let reveal = id
+                .split_once('i')
+                .and_then(|(id, _)| id.parse::<Txid>().ok())
+                .ok_or_else(|| err("asset_identity_unverified", None))?;
+            evidence
+                .verify_named_reveal(&chain, reveal, chain_height, ord_height)
+                .await
+                .map_err(|error| err(error.0, None))?;
+        }
+    }
+    let utxos = evidence
+        .roots
+        .iter()
+        .map(|(op, out)| (op.to_string(), out.value.to_sat()))
+        .collect::<Vec<_>>();
+    let scripts = evidence
+        .roots
+        .iter()
+        .map(|(op, out)| (op.to_string(), out.script_pubkey.clone()))
+        .collect();
+    let mut assets = ord
+        .clone()
+        .with_bounded_ancestry_assets()
+        .resolve_assets_for_owned_utxos(&utxos, &scripts, network)
+        .await
+        .map_err(|_| err("asset_identity_unverified", None))?;
+    if let Some(id) = ordinals::Runestone::decipher(&psbt.unsigned_tx).and_then(|a| a.mint()) {
+        let id = id.to_string();
+        assets.rune_infos.remove(&id);
+        if let Ok(info) = ord
+            .clone()
+            .with_bounded_ancestry_assets()
+            .get_rune_info(&id)
+            .await
+        {
+            if info.id == id
+                && info.mintable
+                && info.divisibility <= 38
+                && info
+                    .terms_amount
+                    .as_ref()
+                    .is_some_and(|amount| amount.parse::<u128>().is_ok())
+            {
+                assets.rune_infos.insert(id, info);
+            }
+        }
+    }
+    let unconfirmed = if evidence.unconfirmed.is_empty() {
+        None
+    } else {
+        let remapped_runes = evidence
+            .trace_runes(&assets.outpoint_runes, foreign)
+            .map_err(|error| err(error.0, None))?;
+        if remapped_runes
+            .values()
+            .flat_map(|held| held.iter())
+            .any(|(id, _)| !assets.rune_infos.contains_key(id))
+        {
+            return Err(err("asset_identity_unverified", None));
+        }
+        if assets.inscriptions.len() > 128 {
+            return Err(err("parent_resource_limit", None));
+        }
+        let total_rare_sats: usize = assets
+            .rare_sat_outpoints
+            .values()
+            .try_fold(0usize, |sum, summary| sum.checked_add(summary.sats.len()))
+            .ok_or_else(|| err("parent_resource_limit", None))?;
+        if total_rare_sats > 128 {
+            return Err(err("parent_resource_limit", None));
+        }
+        let mut carried = Vec::new();
+        let mut reveals = BTreeSet::new();
+        for mut inscription in std::mem::take(&mut assets.inscriptions) {
+            if let Some((outpoint, offset)) = evidence
+                .trace(
+                    inscription.satpoint.outpoint,
+                    inscription.satpoint.offset,
+                    foreign,
+                )
+                .map_err(|error| err(error.0, None))?
+            {
+                let reveal = inscription
+                    .id
+                    .split_once('i')
+                    .and_then(|(id, _)| id.parse::<Txid>().ok())
+                    .ok_or_else(|| err("asset_identity_unverified", None))?;
+                if reveals.insert(reveal) {
+                    evidence
+                        .verify_named_reveal(&chain, reveal, chain_height, ord_height)
+                        .await
+                        .map_err(|error| err(error.0, None))?;
+                }
+                inscription.satpoint.outpoint = outpoint;
+                inscription.satpoint.offset = offset;
+                inscription.value = Some(foreign[&outpoint].value.to_sat());
+                carried.push(inscription);
+            } else {
+                return Err(err("unsupported_request", None));
+            }
+        }
+        if carried.is_empty() && remapped_runes.is_empty() {
+            return Err(err("asset_identity_unverified", None));
+        }
+        let mut carried_rare_sats: HashMap<OutPoint, Vec<crate::ordinals::types::RareSatLocation>> =
+            HashMap::new();
+        let mut seen_rare_sats = BTreeSet::new();
+        for (root_outpoint, summary) in std::mem::take(&mut assets.rare_sat_outpoints) {
+            if summary.sats.is_empty()
+                || u64::try_from(summary.sats.len()).ok() != Some(summary.count)
+            {
+                return Err(err("asset_identity_unverified", None));
+            }
+            for mut sat in summary.sats {
+                if !seen_rare_sats.insert(sat.number) {
+                    return Err(err("evidence_inconsistent", None));
+                }
+                if ordinals::Sat(sat.number).rarity() == ordinals::Rarity::Common {
+                    return Err(err("asset_identity_unverified", None));
+                }
+                if let Some((outpoint, offset)) = evidence
+                    .trace(root_outpoint, sat.offset, foreign)
+                    .map_err(|error| err(error.0, None))?
+                {
+                    sat.offset = offset;
+                    carried_rare_sats.entry(outpoint).or_default().push(sat);
+                } else {
+                    return Err(err("unsupported_request", None));
+                }
+            }
+        }
+        let mut remapped_rare_sats = HashMap::with_capacity(carried_rare_sats.len());
+        for (outpoint, mut sats) in carried_rare_sats {
+            sats.sort_unstable_by_key(|sat| (sat.offset, sat.number));
+            let highest = sats.iter().fold(ordinals::Rarity::Common, |highest, sat| {
+                let rarity = ordinals::Sat(sat.number).rarity();
+                if rarity > highest {
+                    rarity
+                } else {
+                    highest
+                }
+            });
+            let count = sats.len() as u64;
+            remapped_rare_sats.insert(
+                outpoint,
+                crate::ordinals::types::RareSatSummary {
+                    count,
+                    highest_rarity: highest.to_string(),
+                    sats,
+                },
+            );
+        }
+        assets.inscriptions = carried;
+        assets.outpoint_runes = remapped_runes;
+        assets.rare_sat_outpoints = remapped_rare_sats;
+        assets.protected_outpoints = assets
+            .inscriptions
+            .iter()
+            .map(|i| i.satpoint.outpoint)
+            .chain(assets.outpoint_runes.keys().copied())
+            .chain(assets.rare_sat_outpoints.keys().copied())
+            .collect();
+        Some(UnconfirmedEvidence {
+            ancestors: evidence
+                .unconfirmed
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            root_outpoints: evidence
+                .roots
+                .iter()
+                .map(|(op, out)| (*op, out.script_pubkey.clone()))
+                .collect(),
+        })
+    };
+    let confirmations = foreign
+        .keys()
+        .map(|op| (op.txid, evidence.confirmation(&op.txid)))
+        .collect();
+    let transactions = evidence.transactions;
+    if let Some(tip) = stable_tip {
+        if crate::ancestry::height(&chain)
+            .await
+            .map_err(|error| err(error.0, None))?
+            != chain_height
+            || crate::ancestry::block_hash(&chain, chain_height)
+                .await
+                .map_err(|error| err(error.0, None))?
+                != tip
+        {
+            return Err(err("review_stale", None));
+        }
+    }
+    Ok(ForeignNetworkResolution {
+        limited: false,
+        confirmations,
+        unconfirmed,
+        foreign_transactions: transactions,
+        foreign_assets: assets,
+        observed_at: wasm_now_secs(),
+        sources_sha256: sources_hash(ord.configured_base_url(), esplora_url),
+    })
+}
+
 impl PurchaseReviewCapture {
     pub(super) fn blocked(&self, code: &'static str, outpoint: Option<&OutPoint>) -> String {
         let index = outpoint.and_then(|point| {
@@ -1109,305 +1563,39 @@ impl PurchaseReviewCapture {
         ord: &crate::ordinals::OrdClient,
         esplora_url: &str,
     ) -> Result<ResolvedPurchaseReview, String> {
-        let chain = configured_esplora_client(esplora_url)
-            .map_err(|_| self.blocked("backend_unavailable", None))?;
-        let (chain_height, ord_height) =
-            crate::ancestry::indexed_chain_tip(&chain, ord, self.context.height)
-                .await
-                .map_err(|error| self.blocked(error.0, None))?;
-        if chain_height < self.context.height
-            || chain_height > self.context.height.saturating_add(2)
-        {
-            return Err(self.blocked("review_stale", None));
-        }
-        // Both explicit and generic reviews use the same network/tip anchors.
-        let read_hash = |height| crate::ancestry::block_hash(&chain, height);
-        let (genesis_res, context_tip_res) =
-            futures_util::future::join(read_hash(0), read_hash(self.context.height)).await;
-        if genesis_res.map_err(|error| self.blocked(error.0, None))?
-            != bitcoin::blockdata::constants::genesis_block(self.network).block_hash()
-            || context_tip_res.map_err(|error| self.blocked(error.0, None))?
-                != self.context.tip_hash
-        {
-            return Err(self.blocked("chain_mismatch", None));
-        }
-        let stable_tip = Some(
-            read_hash(chain_height)
-                .await
-                .map_err(|error| self.blocked(error.0, None))?,
-        );
-        let supplied = crate::ancestry::SuppliedParents::collect(
+        let allow_limited = self.entry.purchase.is_none()
+            && self.entry.sale.is_none()
+            && self.entry.parent_evidence.is_none();
+        let declared_inscriptions: Vec<String> = self
+            .entry
+            .purchase
+            .iter()
+            .flat_map(|declaration| declaration.inscription_ids.iter().cloned())
+            .collect();
+        let res = resolve_foreign_network_evidence(
             &self.psbt,
-            self.entry.parent_evidence.as_ref(),
-        )
-        .map_err(|error| self.blocked(error.0, None))?;
-        let evidence = crate::ancestry::AncestryEvidence::resolve_with_exempt_required(
-            &chain,
             &self.foreign,
-            chain_height,
-            ord_height,
-            &supplied,
             &self.plain_wallet_parent_txids,
+            self.entry.parent_evidence.as_ref(),
+            allow_limited,
+            &declared_inscriptions,
+            self.context.height,
+            self.context.tip_hash,
+            self.network,
+            ord,
+            esplora_url,
         )
-        .await;
-        let evidence = match evidence {
-            Ok(evidence) => evidence,
-            Err(error)
-                if error.code == "parent_unavailable"
-                    && self.entry.purchase.is_none()
-                    && self.entry.sale.is_none()
-                    && self.entry.parent_evidence.is_none() =>
-            {
-                let confirmations =
-                    crate::ancestry::AncestryEvidence::observe_direct_confirmations(
-                        &chain,
-                        &self.foreign,
-                        chain_height,
-                    )
-                    .await;
-                return Ok(ResolvedPurchaseReview {
-                    limited: true,
-                    confirmations,
-                    unconfirmed: None,
-                    capture: self,
-                    foreign_transactions: BTreeMap::new(),
-                    foreign_assets: ResolvedAssets::default(),
-                    observed_at: wasm_now_secs(),
-                    sources_sha256: sources_hash(ord.configured_base_url(), esplora_url),
-                });
-            }
-            Err(error) => return Err(self.blocked(error.code, error.origin.as_ref())),
-        };
-        // An explicit name is only a constraint, never permission to interpret
-        // an unconfirmed reveal witness as stable inscription identity.
-        if !evidence.unconfirmed.is_empty() {
-            for id in self
-                .entry
-                .purchase
-                .iter()
-                .flat_map(|declaration| &declaration.inscription_ids)
-            {
-                let reveal = id
-                    .split_once('i')
-                    .and_then(|(id, _)| id.parse::<Txid>().ok())
-                    .ok_or_else(|| self.blocked("asset_identity_unverified", None))?;
-                evidence
-                    .verify_named_reveal(&chain, reveal, chain_height, ord_height)
-                    .await
-                    .map_err(|error| self.blocked(error.0, None))?;
-            }
-        }
-        let utxos = evidence
-            .roots
-            .iter()
-            .map(|(op, out)| (op.to_string(), out.value.to_sat()))
-            .collect::<Vec<_>>();
-        let scripts = evidence
-            .roots
-            .iter()
-            .map(|(op, out)| (op.to_string(), out.script_pubkey.clone()))
-            .collect();
-        let mut assets = ord
-            .clone()
-            .with_bounded_ancestry_assets()
-            .resolve_assets_for_owned_utxos(&utxos, &scripts, self.network)
-            .await
-            .map_err(|_| self.blocked("asset_identity_unverified", None))?;
-        // A mint can involve only wallet-owned inputs, so it has no foreign
-        // holdings from which to discover the rune. Fetch its immutable terms
-        // explicitly within this review's existing time/source/state bounds.
-        // A failed or mismatched response never becomes a quantity claim.
-        if let Some(id) =
-            ordinals::Runestone::decipher(&self.psbt.unsigned_tx).and_then(|a| a.mint())
-        {
-            let id = id.to_string();
-            assets.rune_infos.remove(&id);
-            if let Ok(info) = ord
-                .clone()
-                .with_bounded_ancestry_assets()
-                .get_rune_info(&id)
-                .await
-            {
-                if info.id == id
-                    && info.mintable
-                    && info.divisibility <= 38
-                    && info
-                        .terms_amount
-                        .as_ref()
-                        .is_some_and(|amount| amount.parse::<u128>().is_ok())
-                {
-                    assets.rune_infos.insert(id, info);
-                }
-            }
-        }
-        let unconfirmed = if evidence.unconfirmed.is_empty() {
-            None
-        } else {
-            // Unconditionally inspect every unconfirmed ancestor for Runestones
-            // (refusing cenotaphs, etchings, mints, burns, overflow and edict
-            // overruns) and trace confirmed root runes in topological order to
-            // `self.foreign`. Pure rune transfers depend only on txid-committed
-            // inputs/outputs, never on witnesses.
-            let remapped_runes = evidence
-                .trace_runes(&assets.outpoint_runes, &self.foreign)
-                .map_err(|error| self.blocked(error.0, None))?;
-            if remapped_runes
-                .values()
-                .flat_map(|held| held.iter())
-                .any(|(id, _)| !assets.rune_infos.contains_key(id))
-            {
-                return Err(self.blocked("asset_identity_unverified", None));
-            }
-            if assets.inscriptions.len() > 128 {
-                return Err(self.blocked("parent_resource_limit", None));
-            }
-            let total_rare_sats: usize = assets
-                .rare_sat_outpoints
-                .values()
-                .try_fold(0usize, |sum, summary| sum.checked_add(summary.sats.len()))
-                .ok_or_else(|| self.blocked("parent_resource_limit", None))?;
-            if total_rare_sats > 128 {
-                return Err(self.blocked("parent_resource_limit", None));
-            }
-            let mut carried = Vec::new();
-            let mut reveals = BTreeSet::new();
-            for mut inscription in std::mem::take(&mut assets.inscriptions) {
-                if let Some((outpoint, offset)) = evidence
-                    .trace(
-                        inscription.satpoint.outpoint,
-                        inscription.satpoint.offset,
-                        &self.foreign,
-                    )
-                    .map_err(|error| self.blocked(error.0, None))?
-                {
-                    let reveal = inscription
-                        .id
-                        .split_once('i')
-                        .and_then(|(id, _)| id.parse::<Txid>().ok())
-                        .ok_or_else(|| self.blocked("asset_identity_unverified", None))?;
-                    if reveals.insert(reveal) {
-                        evidence
-                            .verify_named_reveal(&chain, reveal, chain_height, ord_height)
-                            .await
-                            .map_err(|error| self.blocked(error.0, None))?;
-                    }
-                    inscription.satpoint.outpoint = outpoint;
-                    inscription.satpoint.offset = offset;
-                    inscription.value = Some(self.foreign[&outpoint].value.to_sat());
-                    carried.push(inscription);
-                } else {
-                    // Counterparty disposal permission covers unknown assets,
-                    // not silently dropping an indexed asset from this narrow
-                    // proof. Broader known-asset outcomes need separate policy.
-                    return Err(self.blocked("unsupported_request", None));
-                }
-            }
-            if carried.is_empty() && remapped_runes.is_empty() {
-                return Err(self.blocked("asset_identity_unverified", None));
-            }
-            let mut carried_rare_sats: HashMap<
-                OutPoint,
-                Vec<crate::ordinals::types::RareSatLocation>,
-            > = HashMap::new();
-            let mut seen_rare_sats = BTreeSet::new();
-            for (root_outpoint, summary) in std::mem::take(&mut assets.rare_sat_outpoints) {
-                if summary.sats.is_empty()
-                    || u64::try_from(summary.sats.len()).ok() != Some(summary.count)
-                {
-                    return Err(self.blocked("asset_identity_unverified", None));
-                }
-                for mut sat in summary.sats {
-                    if !seen_rare_sats.insert(sat.number) {
-                        return Err(self.blocked("evidence_inconsistent", None));
-                    }
-                    if ordinals::Sat(sat.number).rarity() == ordinals::Rarity::Common {
-                        return Err(self.blocked("asset_identity_unverified", None));
-                    }
-                    if let Some((outpoint, offset)) = evidence
-                        .trace(root_outpoint, sat.offset, &self.foreign)
-                        .map_err(|error| self.blocked(error.0, None))?
-                    {
-                        sat.offset = offset;
-                        carried_rare_sats.entry(outpoint).or_default().push(sat);
-                    } else {
-                        // Never silently drop an indexed rare sat that leaves the
-                        // reviewed input closure (fees, OP_RETURN, or unspent branch).
-                        return Err(self.blocked("unsupported_request", None));
-                    }
-                }
-            }
-            let mut remapped_rare_sats = HashMap::with_capacity(carried_rare_sats.len());
-            for (outpoint, mut sats) in carried_rare_sats {
-                sats.sort_unstable_by_key(|sat| (sat.offset, sat.number));
-                let highest = sats.iter().fold(ordinals::Rarity::Common, |highest, sat| {
-                    let rarity = ordinals::Sat(sat.number).rarity();
-                    if rarity > highest {
-                        rarity
-                    } else {
-                        highest
-                    }
-                });
-                let count = sats.len() as u64;
-                remapped_rare_sats.insert(
-                    outpoint,
-                    crate::ordinals::types::RareSatSummary {
-                        count,
-                        highest_rarity: highest.to_string(),
-                        sats,
-                    },
-                );
-            }
-            assets.inscriptions = carried;
-            assets.outpoint_runes = remapped_runes;
-            assets.rare_sat_outpoints = remapped_rare_sats;
-            assets.protected_outpoints = assets
-                .inscriptions
-                .iter()
-                .map(|i| i.satpoint.outpoint)
-                .chain(assets.outpoint_runes.keys().copied())
-                .chain(assets.rare_sat_outpoints.keys().copied())
-                .collect();
-            Some(UnconfirmedEvidence {
-                ancestors: evidence
-                    .unconfirmed
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-                root_outpoints: evidence
-                    .roots
-                    .iter()
-                    .map(|(op, out)| (*op, out.script_pubkey.clone()))
-                    .collect(),
-            })
-        };
-        let confirmations = self
-            .foreign
-            .keys()
-            .map(|op| (op.txid, evidence.confirmation(&op.txid)))
-            .collect();
-        let transactions = evidence.transactions;
-        if let Some(tip) = stable_tip {
-            if crate::ancestry::height(&chain)
-                .await
-                .map_err(|error| self.blocked(error.0, None))?
-                != chain_height
-                || crate::ancestry::block_hash(&chain, chain_height)
-                    .await
-                    .map_err(|error| self.blocked(error.0, None))?
-                    != tip
-            {
-                return Err(self.blocked("review_stale", None));
-            }
-        }
+        .await
+        .map_err(|error| self.blocked(error.code, error.origin.as_ref()))?;
         Ok(ResolvedPurchaseReview {
-            limited: false,
-            confirmations,
-            unconfirmed,
+            limited: res.limited,
+            confirmations: res.confirmations,
+            unconfirmed: res.unconfirmed,
             capture: self,
-            foreign_transactions: transactions,
-            foreign_assets: assets,
-            observed_at: wasm_now_secs(),
-            sources_sha256: sources_hash(ord.configured_base_url(), esplora_url),
+            foreign_transactions: res.foreign_transactions,
+            foreign_assets: res.foreign_assets,
+            observed_at: res.observed_at,
+            sources_sha256: res.sources_sha256,
         })
     }
 }

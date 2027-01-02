@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.5] - 2027-01-02
+
+### Added
+- Added strictly read-only PSBT inspection API (`review::inspect`: `ZincWallet::capture_psbt_inspection(&self)`, `PsbtInspectionCapture::resolve`, `PsbtInspectionCapture::resolve_local`, `ZincWallet::apply_psbt_inspection(&self)`, and `PsbtInspectionV1`):
+  - Shares the exact authenticated Esplora/Ord foreign-input resolver, Shield asset-analysis engine, and foreign inscription postage-preservation checks with signing reviews (`review::generic` and `review::purchase`).
+  - Works across all wallet modes (Seed, Watch xpub, WatchAddress, Hardware) and all PSBT states (unsigned, partially signed, and fully finalized).
+  - Enforces compile-time separation (`&self` only): never mutates wallet state, `classified_outpoints`, or signing review bindings, and cannot authorize `sign_psbt` or `sign_psbt_batch`.
+  - Fails closed on unverifiable evidence (`evidence_status: "unverified"` with explicit `unverified_reason`, `assets_verified: false`, `sat_flow_reliable: false`, suppressed fee/asset claims).
+
 ## [0.17.4] - 2027-01-01
 
 ### Added

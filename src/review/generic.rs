@@ -2,7 +2,7 @@
 
 use super::purchase::{
     context_current, entry_hash, sources_hash, PurchaseContext, PurchaseReviewCapture,
-    ResolvedPurchaseReview, MAX_GENERIC_PARENT_BYTES,
+    ResolvedPurchaseReview,
 };
 use crate::builder::{wasm_now_secs, ZincWallet};
 #[cfg(test)]
@@ -185,62 +185,12 @@ impl ZincWallet {
         if resolved.limited {
             return self.apply_wallet_bounded_review(resolved, known_account_indices);
         }
-        resolved
-            .foreign_transactions
-            .values()
-            .try_fold(0usize, |total, parent| {
-                total
-                    .checked_add(parent.total_size())
-                    .filter(|bytes| *bytes <= MAX_GENERIC_PARENT_BYTES)
-            })
-            .ok_or("generic.parent_resource_limit")?;
-        for (outpoint, expected) in &capture.foreign {
-            let parent = resolved
-                .foreign_transactions
-                .get(&outpoint.txid)
-                .filter(|parent| parent.compute_txid() == outpoint.txid)
-                .ok_or("generic.prevout_unverified")?;
-            if parent.output.get(outpoint.vout as usize) != Some(expected) {
-                return Err("generic.prevout_unverified".into());
-            }
-        }
-        if resolved.foreign_assets.inscriptions.iter().any(|asset| {
-            capture
-                .foreign
-                .get(&asset.satpoint.outpoint)
-                .is_none_or(|out| asset.satpoint.offset >= out.value.to_sat())
-        }) || resolved
-            .foreign_assets
-            .rare_sat_outpoints
-            .iter()
-            .any(|(outpoint, summary)| {
-                capture.foreign.get(outpoint).is_none_or(|out| {
-                    summary
-                        .sats
-                        .iter()
-                        .any(|sat| sat.offset >= out.value.to_sat())
-                })
-            })
-            || resolved
-                .foreign_assets
-                .outpoint_runes
-                .iter()
-                .any(|(outpoint, held)| {
-                    let mut seen = BTreeSet::new();
-                    !capture.foreign.contains_key(outpoint)
-                        || held.is_empty()
-                        || held.iter().any(|(id, amount)| {
-                            *amount == 0
-                                || !seen.insert(id.as_str())
-                                || id.parse::<ordinals::RuneId>().ok().is_none_or(|parsed| {
-                                    parsed == ordinals::RuneId::default()
-                                        || parsed.to_string() != *id
-                                })
-                        })
-                })
-        {
-            return Err("generic.asset_identity_unverified".into());
-        }
+        Self::validate_resolved_foreign_assets(
+            &capture.foreign,
+            &resolved.foreign_transactions,
+            &resolved.foreign_assets,
+        )
+        .map_err(|code| format!("generic.{code}"))?;
         if let Some((account, input)) =
             self.generic_review_account_mismatch(capture, known_account_indices)?
         {
@@ -277,74 +227,8 @@ impl ZincWallet {
         // splitting a multi-inscription lot into separate buyer vault outputs,
         // require every sat of the lot interval to land in non-dust vault
         // outputs that each receive an inscription from that lot.
-        let mut start = 0u64;
-        for (index, input) in prepared.unsigned_tx.input.iter().enumerate() {
-            let value = prepared
-                .spend_utxo(index)
-                .map_err(|_| "generic.missing_prevout")?
-                .value
-                .to_sat();
-            let end = start.checked_add(value).ok_or("generic.money_overflow")?;
-            let mut dest_vouts = BTreeSet::new();
-            for asset in resolved
-                .foreign_assets
-                .inscriptions
-                .iter()
-                .filter(|asset| asset.satpoint.outpoint == input.previous_output)
-            {
-                let destination = analysis
-                    .inscription_destinations
-                    .get(&asset.id)
-                    .and_then(|dest| dest.vout)
-                    .ok_or("generic.asset_preservation_failed")?
-                    as usize;
-                dest_vouts.insert(destination);
-            }
-            if dest_vouts.len() == 1 {
-                let destination = *dest_vouts.iter().next().unwrap();
-                let output_start = prepared
-                    .unsigned_tx
-                    .output
-                    .iter()
-                    .take(destination)
-                    .try_fold(0u64, |total, output| {
-                        total.checked_add(output.value.to_sat())
-                    })
-                    .ok_or("generic.money_overflow")?;
-                let output_end = output_start
-                    .checked_add(prepared.unsigned_tx.output[destination].value.to_sat())
-                    .ok_or("generic.money_overflow")?;
-                if start < output_start || end > output_end {
-                    return Err("generic.postage_not_preserved".into());
-                }
-            } else if dest_vouts.len() > 1 {
-                let mut output_start = 0u64;
-                let mut preserved = 0u64;
-                for (vout, output) in prepared.unsigned_tx.output.iter().enumerate() {
-                    let output_end = output_start
-                        .checked_add(output.value.to_sat())
-                        .ok_or("generic.money_overflow")?;
-                    let overlap = end.min(output_end).saturating_sub(start.max(output_start));
-                    if overlap > 0 {
-                        if !dest_vouts.contains(&vout)
-                            || !self.vault_wallet.is_mine(output.script_pubkey.clone())
-                            || output.script_pubkey.is_op_return()
-                            || analysis.outputs.get(vout).is_none_or(|row| row.is_dust)
-                        {
-                            return Err("generic.postage_not_preserved".into());
-                        }
-                        preserved = preserved
-                            .checked_add(overlap)
-                            .ok_or("generic.money_overflow")?;
-                    }
-                    output_start = output_end;
-                }
-                if preserved != value {
-                    return Err("generic.postage_not_preserved".into());
-                }
-            }
-            start = end;
-        }
+        self.check_foreign_inscription_postage(&prepared, &resolved.foreign_assets, &analysis)
+            .map_err(|code| format!("generic.{code}"))?;
         self.store_generic_review(resolved, analysis)
     }
     fn store_generic_review(
